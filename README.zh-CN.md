@@ -378,6 +378,10 @@ Windows 发布流程准备基础 Python 和指定后端环境，构建 Tauri 可
 
 贡献方式与当前 Pull Request 接受范围见 [CONTRIBUTING.md](./CONTRIBUTING.md)。欢迎通过问题复现、兼容性验证、文档和使用经验帮助完善项目。
 
+## 友情链接
+
+- [LINUX DO](https://linux.do/)：新的理想型社区。
+
 ## 许可证
 
 Pymss Studio 使用 GNU Affero General Public License v3.0，详见 [LICENSE](./LICENSE)。依赖、模型权重和第三方工具遵循各自的许可证与使用条件。

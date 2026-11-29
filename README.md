@@ -378,6 +378,10 @@ Use [GitHub Issues](https://github.com/pymss-project/pymss-studio/issues) for bu
 
 See [CONTRIBUTING.md](./CONTRIBUTING.md) for contribution options and the current policy on external pull requests. Reproduction reports, compatibility checks, documentation, and shared usage experience help improve the project.
 
+## Friendly links
+
+- [LINUX DO](https://linux.do/): A new ideal community.
+
 ## License
 
 Pymss Studio is licensed under the GNU Affero General Public License v3.0. See [LICENSE](./LICENSE). Dependencies, model weights, and third-party tools retain their own licenses and usage terms.
