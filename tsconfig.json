@@ -18,5 +18,5 @@
       "@tauri-core-native": ["node_modules/@tauri-apps/api/core"]
     }
   },
-  "include": ["src/**/*.ts", "src/**/*.d.ts", "src/**/*.tsx", "src/**/*.vue"]
+  "include": ["src/**/*.ts", "src/**/*.d.ts", "src/**/*.tsx", "src/**/*.vue", ".storybook/**/*.ts"]
 }

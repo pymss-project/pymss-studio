@@ -50,7 +50,7 @@ def scope_for_path(path: str) -> frozenset[str]:
     if path == "vite.config.ts":
         # Python also checks that generated plugin resources are excluded from Vite's watcher.
         return frozenset({"frontend", "backend"})
-    if path.startswith(("src/", "tests/fixtures/")) or path in {"index.html", "tsconfig.json"}:
+    if path.startswith(("src/", ".storybook/", "tests/fixtures/")) or path in {"index.html", "tsconfig.json"}:
         return frozenset({"frontend"})
     if re.fullmatch(r"tests/[^/]+\.(?:ts|mjs|js)", path):
         return frozenset({"frontend"})

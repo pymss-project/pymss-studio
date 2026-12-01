@@ -1,0 +1,40 @@
+html,
+body {
+  height: auto;
+  min-height: 100%;
+  overflow: auto;
+}
+
+body.sb-show-main {
+  background: var(--surface);
+  color: var(--on-surface);
+}
+
+.sb-studio-canvas {
+  min-height: 100vh;
+  background: var(--surface);
+  color: var(--on-surface);
+}
+
+.sb-studio-canvas--padded {
+  padding: 24px;
+}
+
+.sb-studio-canvas--fullscreen {
+  padding: 0;
+  height: 100vh;
+  overflow: hidden;
+}
+
+.sb-page-shell {
+  width: 100%;
+  height: 100vh;
+}
+
+.sb-page-shell__body {
+  grid-template-columns: 1fr !important;
+}
+
+.sb-story-hydrating {
+  min-height: 240px;
+}

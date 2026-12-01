@@ -6,7 +6,7 @@ import { NaiveUiResolver } from 'unplugin-vue-components/resolvers'
 
 // Runtime environments, generated plugin pages and build artifacts are not frontend sources.
 const devIgnoredRoots = [
-  'src-tauri', 'native', 'data', 'artifacts', 'vst', 'release', 'dist',
+  'src-tauri', 'native', 'data', 'artifacts', 'vst', 'release', 'dist', 'storybook-static',
   '.tmp', '.cache', '.playwright-mcp', '.pytest_cache', '.ruff_cache', '.venv', 'venv',
   'promo', 'promo-v*', '.omc', '.claude', '.serena', '.memory', '.spec-workflow',
   'python-runtime', 'python/preinstalled_plugins',

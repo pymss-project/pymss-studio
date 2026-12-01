@@ -7,6 +7,7 @@ import test from 'node:test'
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const srcDir = path.join(root, 'src')
 const i18nDir = path.join(srcDir, 'i18n')
+const storiesDir = path.join(srcDir, 'stories')
 
 /**
  * Keys built at runtime instead of written out in full. The scans below cannot see these,
@@ -71,7 +72,7 @@ function collectSourceFiles(dir: string): string[] {
   const files: string[] = []
   for (const entry of readdirSync(dir)) {
     const full = path.join(dir, entry)
-    if (full.startsWith(i18nDir)) continue
+    if (full.startsWith(i18nDir) || full.startsWith(storiesDir)) continue
     if (statSync(full).isDirectory()) files.push(...collectSourceFiles(full))
     else if (full.endsWith('.vue') || full.endsWith('.ts')) files.push(full)
   }

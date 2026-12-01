@@ -38,6 +38,8 @@ class CiTestScopeTests(unittest.TestCase):
     def test_unclassified_paths_still_run_every_check(self):
         for path in ("python/runtime-manifest.json", "scripts/prepare-python-runtime.ps1", "src-tauri/src/main.rs"):
             self.assertEqual(scope.scope_for_path(path), scope.ALL, path)
+        for path in (".storybook/main.ts", ".storybook/preview.ts", "src/stories/AppShell.stories.ts"):
+            self.assertEqual(scope.scope_for_path(path), {"frontend"}, path)
         self.assertEqual(scope.scope_for_path("README.md"), frozenset())
 
 

@@ -35,6 +35,7 @@ test('all application select call sites use the common component and an accessib
   function walkFiles(directory: string) {
     for (const entry of readdirSync(directory, { withFileTypes: true })) {
       const path = `${directory}/${entry.name}`
+      if (path === 'src/stories') continue
       if (entry.isDirectory()) { walkFiles(path); continue }
       if (!path.endsWith('.vue') || path.endsWith('/AppSelect.vue')) continue
       const root = parse(readFileSync(path, 'utf8')).descriptor.template?.ast

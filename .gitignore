@@ -4,6 +4,7 @@ node_modules/
 
 # Frontend build
 dist/
+storybook-static/
 
 # Tauri / Rust build
 src-tauri/target/

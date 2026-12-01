@@ -14,6 +14,8 @@
     "test:rust": "cargo test --manifest-path src-tauri/Cargo.toml",
     "test:all": "pnpm test:frontend && pnpm test:python && pnpm test:rust",
     "preview": "vite preview",
+    "storybook": "storybook dev -p 6006",
+    "build-storybook": "storybook build",
     "tauri": "node scripts/tauri.mjs",
     "plugins:prepare": "python -X utf8 scripts/prepare-preinstalled-plugins.py",
     "tauri:preview": "node scripts/tauri.mjs dev --config src-tauri/tauri.preview.conf.json",
@@ -39,10 +41,12 @@
     "vue-router": "^4.6.3"
   },
   "devDependencies": {
+    "@storybook/vue3-vite": "^10.6.9",
     "@tauri-apps/cli": "^2.12.4",
     "@vitejs/plugin-vue": "^6.0.2",
     "happy-dom": "^20.11.2",
     "sass": "^1.94.2",
+    "storybook": "^10.6.9",
     "typescript": "^5.9.3",
     "unplugin-vue-components": "^32.1.0",
     "vite": "^7.2.4",

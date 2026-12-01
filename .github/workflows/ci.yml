@@ -210,6 +210,10 @@ jobs:
         if: needs.scope.outputs.frontend != 'false'
         run: pnpm build
 
+      - name: Build Storybook
+        if: needs.scope.outputs.frontend != 'false'
+        run: pnpm build-storybook
+
       - name: Check Tauri backend
         if: needs.scope.outputs.backend != 'false'
         run: cargo check --manifest-path src-tauri/Cargo.toml
