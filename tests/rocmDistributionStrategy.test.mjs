@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { rocmDeviceTargets, rocmDefaultDeviceIds, rocmStableDeviceIds, rocmProfileSelectable, rocmPreferredProfileId, rocmInstallAction, runtimeInstallPlanMatches, runtimeInstallOptionsFromPlan, runtimeGpuStatus } from '../src/utils/runtime.ts'
+import { rocmDeviceTargets, rocmDefaultDeviceIds, rocmStableDeviceIds, rocmSupportNotice, rocmProfileSelectable, rocmPreferredProfileId, rocmInstallAction, runtimeInstallPlanMatches, runtimeInstallOptionsFromPlan, runtimeGpuStatus } from '../src/utils/runtime.ts'
 
 const profile = { id: 'multi', revision: 2, releaseState: 'preview', installationEnabled: true, availableTargets: ['all', 'gfx1030', 'gfx1100'], validatedTargets: [] }
 const device = (id, gfx, extra = {}) => ({ id, vendor: 'amd', name: 'AMD adapter', gfx, architectureSource: 'native', architectureConfidence: 'confirmed', ...extra })
@@ -20,6 +20,19 @@ test('only confirmed device architectures automatically select deduplicated targ
   assert.deepEqual(rocmDeviceTargets(devices, ['one'], ['gfx1030']), ['gfx1030', 'gfx1100'])
   assert.deepEqual(rocmDeviceTargets(devices, ['one'], ['all']), ['all'])
   assert.deepEqual(rocmDeviceTargets([], [], ['device-all', 'bad', 'gfx1030']), ['gfx1030'])
+})
+
+test('support notices compare the selection with the vendor record without guessing unknown hardware', () => {
+  const devices = [device('listed', 'gfx1100'), device('unlisted', 'gfx1030'), device('unknown', null)]
+  const supported = { ...profile, officialTargets: ['gfx1100'], minimumDriverRelease: '26.8.1', deviceDrivers: { listed: 'current', unlisted: 'outdated', unknown: 'unknown' } }
+  assert.deepEqual(rocmSupportNotice(supported, devices, ['listed']), { driver: 'current', unlistedTargets: [] })
+  assert.deepEqual(rocmSupportNotice(supported, devices, ['listed', 'unlisted']), { driver: 'outdated', unlistedTargets: ['gfx1030'] })
+  assert.deepEqual(rocmSupportNotice(supported, devices, ['listed', 'unknown']), { driver: 'unknown', unlistedTargets: [] })
+  assert.deepEqual(rocmSupportNotice(supported, devices, ['unknown'], ['gfx1030', 'gfx1100']), { driver: 'unknown', unlistedTargets: ['gfx1030'] })
+  assert.deepEqual(rocmSupportNotice(supported, devices, ['listed'], ['all']), { driver: 'current', unlistedTargets: [] })
+  assert.deepEqual(rocmSupportNotice(supported, devices, []), { driver: 'unknown', unlistedTargets: [] })
+  assert.deepEqual(rocmSupportNotice(profile, devices, ['unlisted']), { driver: 'unknown', unlistedTargets: [] })
+  assert.deepEqual(rocmSupportNotice(undefined, devices, ['unlisted']), { driver: 'unknown', unlistedTargets: [] })
 })
 
 test('stable device IDs survive enumeration reordering and unknown multi-card systems have no guessed selection', () => {

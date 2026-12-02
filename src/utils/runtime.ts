@@ -272,6 +272,18 @@ export function rocmDeviceTargets(devices: RuntimeHardwareDevice[], selectedIds:
   return [...new Set([...targets, ...manualTargets.filter(target => /^gfx[0-9a-f]+$/.test(target))])].sort()
 }
 
+/** Compare the selection with the vendor support record of a profile; neither finding blocks installation. */
+export function rocmSupportNotice(profile: RuntimeHardwareProfile | undefined, devices: RuntimeHardwareDevice[], selectedIds: string[], manualTargets: string[] = []): { driver: 'current' | 'outdated' | 'unknown'; unlistedTargets: string[] } {
+  if (!profile) return { driver: 'unknown', unlistedTargets: [] }
+  const official = profile.officialTargets || []
+  const targets = rocmDeviceTargets(devices, selectedIds, manualTargets.filter(target => target !== 'all'))
+  const drivers = selectedIds.map(id => profile.deviceDrivers?.[id] || 'unknown')
+  return {
+    driver: drivers.includes('outdated') ? 'outdated' : drivers.length && drivers.every(status => status === 'current') ? 'current' : 'unknown',
+    unlistedTargets: official.length ? targets.filter(target => !official.includes(target)) : [],
+  }
+}
+
 export function rocmDefaultDeviceIds(devices: RuntimeHardwareDevice[], savedIds: string[]): string[] {
   const amd = devices.filter(device => device.vendor.toLowerCase() === 'amd')
   const saved = amd.filter(device => !device.id.startsWith('session:') && savedIds.includes(device.id)).map(device => device.id)

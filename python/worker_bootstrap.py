@@ -33,6 +33,7 @@ from worker_runtime_profiles import (
     BASE_ACCELERATOR_PACKAGES,
     BASE_ACCELERATOR_PREFIXES,
     FINGERPRINT_SCHEMA_VERSION,
+    RuntimeProfileError,
     assert_profile_installable,
     accelerator_constraints,
     accelerator_source_records,
@@ -1555,7 +1556,8 @@ def _verify_runtime_operation_identity(payload: dict[str, Any], plan: dict[str, 
         return
     for key in ("expectedProfileId", "expectedProfileRevision", "expectedBaseFingerprint", "expectedTargetFingerprint"):
         if not plan.get(key) or payload.get(key) != plan[key]:
-            raise ValueError("The installed runtime changed. Prepare and confirm a new installation plan")
+            raise RuntimeProfileError("RUNTIME_PROFILE_STATE_CHANGED",
+                                      "The installed runtime changed. Prepare and confirm a new installation plan")
 
 
 def _recorded_runtime_profile(state: dict[str, Any]) -> dict[str, Any] | None:
@@ -2694,7 +2696,8 @@ def cmd_install_runtime(payload: dict[str, Any]) -> int:
         install_plan = _runtime_operation_plan(payload, manifest)
         assert_profile_installable(install_plan, accept_preview=payload.get("acceptPreview") is True)
         if install_plan["installMode"] == "multiarch" and install_plan.get("resolutionStatus") not in {"locked", "bundledSeed"}:
-            raise ValueError("The runtime binary artifact lock is unavailable; this profile cannot be installed")
+            raise RuntimeProfileError("RUNTIME_LOCK_UNAVAILABLE",
+                                      "The runtime binary artifact lock is unavailable; this profile cannot be installed")
         _recover_runtime_transactions()
         install_plan = _runtime_operation_plan(payload, manifest)
         _verify_runtime_operation_identity(payload, install_plan)
@@ -2757,7 +2760,8 @@ def cmd_install_runtime(payload: dict[str, Any]) -> int:
         extra: dict[str, Any] = {"backend": backend, "stage": "plan"}
         if backend == "rocm":
             extra["runtimeDiagnostics"] = _rocm_failure_context(None, install_plan, "plan")
-        return emit_error("RUNTIME_PROFILE_INVALID", str(error), task_id=task_id, recoverable=True, extra=extra)
+        return emit_error(error.code if isinstance(error, RuntimeProfileError) else "RUNTIME_PROFILE_INVALID",
+                          str(error), task_id=task_id, recoverable=True, extra=extra)
     index_url = None
     mirror, index_url = _resolve_pypi_mirror(mirror, locale)
     env_dir = _env_dir(backend)
@@ -2769,7 +2773,8 @@ def cmd_install_runtime(payload: dict[str, Any]) -> int:
             RUNTIME_ENVS_DIR.mkdir(parents=True, exist_ok=True)
             previous = transaction.previous_manifest()
             if previous and payload.get("replacePrevious") is not True:
-                raise ValueError("The existing rollback version must be explicitly selected for replacement")
+                raise RuntimeProfileError("RUNTIME_PREVIOUS_EXISTS",
+                                          "The existing rollback version must be explicitly selected for replacement")
             downloads = install_plan.get("artifacts", []) if install_plan.get("resolutionStatus") == "locked" else []
             if action == "addTargets":
                 installed_names = set(cached.get("acceleratorPackageArtifacts") or {})
@@ -2782,7 +2787,8 @@ def cmd_install_runtime(payload: dict[str, Any]) -> int:
             )
         except (OSError, ValueError, RuntimeSpaceError) as error:
             from worker_protocol import emit_error
-            return emit_error("RUNTIME_INSUFFICIENT_SPACE" if isinstance(error, RuntimeSpaceError) else "RUNTIME_INSTALL_FAILED",
+            return emit_error("RUNTIME_INSUFFICIENT_SPACE" if isinstance(error, RuntimeSpaceError)
+                              else error.code if isinstance(error, RuntimeProfileError) else "RUNTIME_INSTALL_FAILED",
                               str(error), task_id=task_id, recoverable=True,
                               extra={"backend": backend, "action": action,
                                      "runtimeDiagnostics": _rocm_failure_context(None, install_plan, "preflight")})

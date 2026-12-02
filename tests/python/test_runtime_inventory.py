@@ -88,6 +88,27 @@ class RuntimeInventoryTests(unittest.TestCase):
         self.assertEqual(report["profiles"][1]["releaseState"], "disabled")
         self.assertFalse(report["profiles"][1]["installationEnabled"])
 
+    def test_inventory_reports_official_support_and_driver_status_per_profile(self):
+        self.manifest["backends"]["rocm"]["profiles"]["next"]["officialSupport"] = {
+            "targets": ["gfx1100"], "minimumDriver": {"release": "26.8.1", "storeVersion": "32.0.31041.1004"}}
+        system = [{"id": "pnp:a", "vendor": "amd", "name": "AMD", "driverVersion": "32.0.23017.1001"},
+                  {"id": "pnp:b", "vendor": "nvidia", "name": "NVIDIA", "driverVersion": "32.0.15.6094"}]
+        with mock.patch.object(inventory.sys, "platform", "win32"), \
+             mock.patch.object(inventory, "system_inventory", return_value=system):
+            report = inventory.hardware_inventory(self.manifest, self.root)
+        legacy, following = report["profiles"]
+        self.assertEqual((legacy["officialTargets"], legacy["minimumDriverRelease"]), ([], None))
+        self.assertEqual(legacy["deviceDrivers"], {"pnp:a": "unknown"})
+        self.assertEqual((following["officialTargets"], following["minimumDriverRelease"]), (["gfx1100"], "26.8.1"))
+        self.assertEqual(following["deviceDrivers"], {"pnp:a": "outdated"})
+
+        self.manifest["backends"]["rocm"]["profiles"]["next"]["officialSupport"] = {"targets": ["all"]}
+        with mock.patch.object(inventory.sys, "platform", "win32"), \
+             mock.patch.object(inventory, "system_inventory", return_value=system):
+            report = inventory.hardware_inventory(self.manifest, self.root)
+        self.assertEqual([profile["id"] for profile in report["profiles"]], ["legacy"])
+        self.assertEqual(report["errors"][0]["code"], "RUNTIME_PROFILE_INVALID")
+
     def test_inventory_child_is_bounded_and_cleans_up(self):
         result = inventory._child([sys.executable, "-I", "-c", "print('{\"ok\":true}')"], timeout=10)
         self.assertEqual(result, {"ok": True})

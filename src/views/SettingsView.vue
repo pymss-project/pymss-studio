@@ -33,7 +33,7 @@ import {
   runtimeGpuReportForEnvironment,
   runtimeGpuStatus,
   isKnownRuntimeBackend,
-  rocmDeviceTargets, rocmDefaultDeviceIds, rocmProfileSelectable, rocmPreferredProfileId, rocmInstallAction, rocmStableDeviceIds,
+  rocmDeviceTargets, rocmDefaultDeviceIds, rocmProfileSelectable, rocmPreferredProfileId, rocmInstallAction, rocmStableDeviceIds, rocmSupportNotice,
   runtimeInstallPlanMatches, runtimeInstallOptionsFromPlan,
 } from '@/utils/runtime'
 import { useModelStore } from '@/stores/model'
@@ -259,7 +259,9 @@ const rocmProfileOptions = computed(() => rocmProfiles.value.map(profile => ({
   disabled: !rocmProfileSelectable(profile),
 })))
 const rocmTargetOptions = computed(() => (rocmProfile.value?.availableTargets || []).map(target => ({ value: target, label: target })))
-const rocmPlanReady = computed(() => Boolean(rocmPlan.value && rocmPlan.value.installationEnabled
+const rocmSupport = computed(() => rocmSupportNotice(rocmProfile.value, rocmDevices.value, app.selectedRocmDeviceIds, rocmManualTargets.value))
+const rocmLockUnavailable = computed(() => rocmPlan.value?.resolutionStatus === 'lockMissing')
+const rocmPlanReady = computed(() => Boolean(rocmPlan.value && rocmPlan.value.installationEnabled && !rocmLockUnavailable.value
   && (!rocmPlan.value.requiresPreviewAcceptance || rocmAcceptPreview.value)))
 watch([rocmProfileId, rocmManualTargets, () => app.selectedRocmDeviceIds], () => {
   rocmPlan.value = null
@@ -2592,6 +2594,9 @@ onMounted(async () => {
           <p class="text-muted text-sm">{{ t('settings.runtimeRocmSelectedTargets', { targets: rocmTargets.join(', ') || t('common.unknown') }) }}</p>
           <n-alert v-if="rocmUnconfirmed && !rocmManualTargets.length" type="warning">{{ t('settings.runtimeRocmUnknownHint') }}</n-alert>
         </template>
+        <n-alert v-if="rocmSupport.driver === 'outdated'" type="warning">{{ t('settings.runtimeRocmDriverOutdated', { release: rocmProfile?.minimumDriverRelease }) }}</n-alert>
+        <p v-else-if="rocmSupport.driver === 'unknown' && rocmProfile?.minimumDriverRelease" class="text-muted text-sm">{{ t('settings.runtimeRocmDriverRequirement', { release: rocmProfile.minimumDriverRelease }) }}</p>
+        <n-alert v-if="rocmSupport.unlistedTargets.length" type="warning">{{ t('settings.runtimeRocmUnlistedTargets', { targets: rocmSupport.unlistedTargets.join(', ') }) }}</n-alert>
         <n-alert v-if="rocmAction === 'useInstalled'" type="success">{{ t('settings.runtimeRocmAlreadyCovered') }}</n-alert>
         <n-alert v-if="rocmAction === 'prepareSeed'" type="info">{{ t('settings.runtimePrepareSeedHint') }}</n-alert>
         <div v-if="rocmPlan" class="rocm-plan-summary">
@@ -2599,7 +2604,8 @@ onMounted(async () => {
           <p v-if="(rocmPlan.resolvedTargets || rocmPlan.targets || []).length">{{ t('settings.runtimeRocmResolvedTargets', { targets: (rocmPlan.resolvedTargets || rocmPlan.targets || []).join(', ') }) }}</p>
           <p v-if="rocmPlan.downloadBytes !== null && rocmPlan.downloadBytes !== undefined">{{ t('settings.runtimeInstallSizeHint', { size: rocmPlan.downloadBytes === 0 ? '0 B' : formatBytes(rocmPlan.downloadBytes) }) }}</p>
           <n-alert v-if="!rocmPlan.installationEnabled" type="warning">{{ t('settings.runtimeProfileUnavailable') }}</n-alert>
-          <n-checkbox v-if="rocmPlan.requiresPreviewAcceptance" v-model:checked="rocmAcceptPreview" :disabled="rocmProfile?.releaseState !== 'preview' || !rocmPlan.installationEnabled">{{ t('settings.runtimeRocmAcceptPreview') }}</n-checkbox>
+          <n-alert v-else-if="rocmLockUnavailable" type="warning">{{ t('settings.runtimeLockUnavailable') }}</n-alert>
+          <n-checkbox v-if="rocmPlan.requiresPreviewAcceptance && !rocmLockUnavailable" v-model:checked="rocmAcceptPreview" :disabled="rocmProfile?.releaseState !== 'preview' || !rocmPlan.installationEnabled">{{ t('settings.runtimeRocmAcceptPreview') }}</n-checkbox>
         </div>
         <n-alert v-if="rocmActionError" type="error">{{ rocmActionError }}</n-alert>
       </div>

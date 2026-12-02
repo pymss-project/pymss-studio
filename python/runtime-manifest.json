@@ -87,6 +87,20 @@
               "installationEnabled": true,
               "upstreamChannel": "stable",
               "validationStatus": "legacy",
+              "officialSupport": {
+                "matrixUrl": "https://rocm.docs.amd.com/projects/radeon-ryzen/en/docs-7.2.1/docs/compatibility/compatibilityrad/windows/windows_compatibility.html",
+                "targets": [
+                  "gfx1100",
+                  "gfx1101",
+                  "gfx1150",
+                  "gfx1151",
+                  "gfx1200",
+                  "gfx1201"
+                ],
+                "minimumDriver": {
+                  "release": "26.2.2"
+                }
+              },
               "packages": {
                 "torch": "2.9.1+rocm7.2.1",
                 "torchaudio": "2.9.1+rocm7.2.1",
@@ -129,6 +143,29 @@
               "releaseState": "preview",
               "upstreamChannel": "stable",
               "validationStatus": "preview",
+              "officialSupport": {
+                "matrixUrl": "https://rocm.docs.amd.com/en/docs-10.0.0/compatibility/compatibility-matrix.html",
+                "targets": [
+                  "gfx1030",
+                  "gfx1100",
+                  "gfx1101",
+                  "gfx1102",
+                  "gfx1103",
+                  "gfx1150",
+                  "gfx1151",
+                  "gfx1152",
+                  "gfx1153",
+                  "gfx1200",
+                  "gfx1201"
+                ],
+                "minimumDriver": {
+                  "release": "26.8.1",
+                  "storeVersion": "32.0.31041.1004",
+                  "branchStoreVersions": [
+                    "32.0.21045.5002"
+                  ]
+                }
+              },
               "packages": {
                 "torch": "2.13.0+rocm10.0.0",
                 "torchvision": "0.28.0+rocm10.0.0",

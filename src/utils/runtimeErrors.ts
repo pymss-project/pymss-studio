@@ -32,6 +32,7 @@ const SUMMARY_KEYS: Record<string, string> = {
   RUNTIME_PROFILE_DISABLED: 'settings.runtimeProfileUnavailable',
   RUNTIME_PREVIEW_ACCEPTANCE_REQUIRED: 'settings.runtimeRocmAcceptPreview',
   RUNTIME_PREVIOUS_EXISTS: 'settings.runtimePreviousExists',
+  RUNTIME_LOCK_UNAVAILABLE: 'settings.runtimeLockUnavailable',
   RUNTIME_RECOVERY_REQUIRED: 'settings.runtimeRecoveryRequired',
   RUNTIME_RECOVERY_FAILED: 'settings.runtimeRecoveryFailed',
   RUNTIME_ROLLBACK_FAILED: 'settings.runtimeEnvironmentRollbackFailed',

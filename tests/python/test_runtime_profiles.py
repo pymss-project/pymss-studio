@@ -44,11 +44,44 @@ class RuntimeProfileTests(unittest.TestCase):
         self.assertTrue(preview["installationEnabled"])
         self.assertEqual(preview["releaseState"], "preview")
         self.assertTrue(preview["requiresPreviewAcceptance"])
-        with self.assertRaises(ValueError):
+        with self.assertRaises(profiles.RuntimeProfileError) as rejected:
             profiles.assert_profile_installable(preview)
+        self.assertEqual(rejected.exception.code, "RUNTIME_PREVIEW_ACCEPTANCE_REQUIRED")
         profiles.assert_profile_installable(preview, accept_preview=True)
         self.assertFalse(preview["torch"]["noDeps"])
         self.assertEqual(preview["resolutionStatus"], "unresolved")
+
+    def test_official_support_records_stay_within_each_profile(self):
+        recipes = self.manifest["backends"]["rocm"]["platformOverrides"]["win32"]["profiles"]
+        for profile_id, recipe in recipes.items():
+            with self.subTest(profile=profile_id):
+                support = profiles.profile_official_support(recipe)
+                self.assertTrue(support["targets"])
+                self.assertTrue(support["driverRelease"])
+                if recipe.get("availableTargets"):
+                    self.assertLessEqual(set(support["targets"]), set(recipe["availableTargets"]))
+        self.assertEqual(profiles.profile_official_support({}),
+                         {"targets": [], "driverRelease": None, "storeVersion": None, "branchStoreVersions": []})
+        for invalid in ({"targets": ["all"]}, {"targets": "gfx1100"}, {"minimumDriver": {"release": "latest"}},
+                        {"minimumDriver": {"release": "26.8.1", "storeVersion": "32.0.31041"}},
+                        {"minimumDriver": {"storeVersion": "32.0.31041.1004"}},
+                        {"minimumDriver": {"branchStoreVersions": ["32.0.21045.5002"]}}):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                profiles.profile_official_support({"officialSupport": invalid})
+
+    def test_driver_status_compares_within_the_installed_release_branch(self):
+        recipes = self.manifest["backends"]["rocm"]["platformOverrides"]["win32"]["profiles"]
+        support = profiles.profile_official_support(recipes["win-rocm100-multiarch"])
+        for installed, expected in (
+            ("32.0.31041.1004", "current"), ("32.0.32029.2010", "current"), ("32.0.31041.1003", "outdated"),
+            ("32.0.23017.1001", "outdated"), ("32.0.21045.5002", "current"), ("32.0.21045.29003", "current"),
+            ("32.0.21045.5001", "outdated"), ("31.0.24033.1003", "outdated"),
+            ("", "unknown"), (None, "unknown"), ("26.8.1", "unknown"), ("32.0.x.1", "unknown"),
+        ):
+            with self.subTest(installed=installed):
+                self.assertEqual(profiles.driver_status(support, installed), expected)
+        legacy = profiles.profile_official_support(recipes["win-rocm721"])
+        self.assertEqual(profiles.driver_status(legacy, "32.0.31041.1004"), "unknown")
 
     def test_release_states_have_consistent_installation_gates(self):
         self.assertEqual(profiles.profile_release_state({"installationEnabled": True}), "legacy")
@@ -139,11 +172,13 @@ class RuntimeProfileTests(unittest.TestCase):
             state.write_text(json.dumps({"torchVersion": "2.13.0+rocm10.0.0"}), encoding="utf-8")
             pointer = root / "active-runtime.json"
             pointer.write_bytes(b"original pointer")
-            for payload in [
-                {"profileId": "win-rocm100-multiarch", "targets": ["gfx1031"]},
-                {"profileId": "unknown"}, {},
+            for payload, code in [
+                ({"profileId": "win-rocm100-multiarch", "targets": ["gfx1031"]}, "RUNTIME_PREVIEW_ACCEPTANCE_REQUIRED"),
+                ({"profileId": "win-rocm100-multiarch", "targets": ["gfx1031"], "acceptPreview": True}, "RUNTIME_LOCK_UNAVAILABLE"),
+                ({"profileId": "unknown"}, "RUNTIME_PROFILE_INVALID"), ({}, "RUNTIME_PROFILE_INVALID"),
             ]:
                 with self.subTest(payload=payload), \
+                     mock.patch("worker_protocol.emit_error", return_value=1) as error, \
                      mock.patch.object(bootstrap, "RUNTIME_ENVS_DIR", root), \
                      mock.patch.object(bootstrap, "ACTIVE_RUNTIME_FILE", pointer), \
                      mock.patch.object(bootstrap, "_manifest", return_value=self.manifest), \
@@ -154,6 +189,7 @@ class RuntimeProfileTests(unittest.TestCase):
                      mock.patch.object(bootstrap.subprocess, "Popen") as popen, \
                      contextlib.redirect_stdout(io.StringIO()):
                     self.assertEqual(bootstrap.cmd_install_runtime({"backend": "rocm", **payload}), 1)
+                    self.assertEqual(error.call_args.args[0], code)
                     create.assert_not_called()
                     popen.assert_not_called()
                     self.assertEqual(marker.read_bytes(), b"retained")

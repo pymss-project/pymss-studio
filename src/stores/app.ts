@@ -81,6 +81,8 @@ export type RuntimeHardwareDevice = {
 export type RuntimeHardwareProfile = {
   id: string; revision: string | number; releaseState: 'legacy' | 'disabled' | 'preview' | 'stable' | 'revoked'
   installationEnabled: boolean; validationStatus?: string; availableTargets: string[]; validatedTargets: string[]; torchVersion?: string
+  officialTargets?: string[]; minimumDriverRelease?: string | null
+  deviceDrivers?: Record<string, 'current' | 'outdated' | 'unknown'>
 }
 export type RuntimeHardwareInventory = {
   schemaVersion: number; platform: string; devices: RuntimeHardwareDevice[]; profiles: RuntimeHardwareProfile[]
@@ -92,7 +94,7 @@ export type RuntimeInstallPlan = RuntimeInstallOptions & {
   installationEnabled: boolean; requiresPreviewAcceptance?: boolean
   validationStatus?: string; packages?: Record<string, string>; requiresPreviousReplacement?: boolean
   requestedTargets?: string[]; resolvedTargets?: string[]; installedTargets?: string[]; missingTargets?: string[]
-  seedPreparationRequired?: boolean; downloadBytes?: number | null
+  seedPreparationRequired?: boolean; downloadBytes?: number | null; resolutionStatus?: string
   environmentRollbackAvailable?: boolean; previousProfile?: { id?: string; packages?: Record<string, string> } | null
 }
 export type RuntimeActivationValidation = {

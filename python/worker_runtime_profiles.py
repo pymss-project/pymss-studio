@@ -37,12 +37,82 @@ def profile_release_state(profile: dict[str, Any]) -> str:
     return state
 
 
+class RuntimeProfileError(ValueError):
+    """A plan rejection the client reports by code, without parsing its message."""
+
+    def __init__(self, code: str, message: str) -> None:
+        super().__init__(message)
+        self.code = code
+
+
 def assert_profile_installable(plan: dict[str, Any], *, accept_preview: bool = False) -> None:
     state = profile_release_state(plan)
     if state in {"disabled", "revoked"}:
-        raise ValueError("This runtime profile is not available for installation")
+        raise RuntimeProfileError("RUNTIME_PROFILE_DISABLED", "This runtime profile is not available for installation")
     if state == "preview" and accept_preview is not True:
-        raise ValueError("Explicit acceptance is required to install a preview runtime")
+        raise RuntimeProfileError("RUNTIME_PREVIEW_ACCEPTANCE_REQUIRED",
+                                  "Explicit acceptance is required to install a preview runtime")
+
+
+_GPU_TARGET = re.compile(r"gfx[0-9a-f]{3,5}\Z")
+_DRIVER_RELEASE = re.compile(r"\d{1,3}(?:\.\d{1,3}){1,3}\Z")
+
+
+def _driver_store_version(value: Any) -> tuple[int, int, int, int] | None:
+    parts = str(value or "").strip().split(".")
+    if len(parts) != 4 or any(not part.isdecimal() or len(part) > 6 for part in parts):
+        return None
+    return tuple(int(part) for part in parts)
+
+
+def profile_official_support(profile: dict[str, Any]) -> dict[str, Any]:
+    """Read the vendor compatibility record a profile was checked against.
+
+    ``targets`` are the architectures in AMD's matrix for the profile's ROCm
+    release. ``minimumDriver`` names the required driver release and, where AMD
+    publishes them, its Windows driver-store versions: ``storeVersion`` for the
+    current branch and ``branchStoreVersions`` for maintenance branches that
+    ship in the same release under lower numbers.
+    """
+    support = profile.get("officialSupport") or {}
+    if not isinstance(support, dict):
+        raise ValueError("Runtime officialSupport must be an object")
+    targets = support.get("targets", [])
+    if not isinstance(targets, list) or any(not isinstance(target, str) or not _GPU_TARGET.fullmatch(target) for target in targets):
+        raise ValueError("Runtime officialSupport targets must be GPU architectures")
+    driver = support.get("minimumDriver") or {}
+    if not isinstance(driver, dict):
+        raise ValueError("Runtime officialSupport minimumDriver must be an object")
+    release = driver.get("release")
+    if release is not None and (not isinstance(release, str) or not _DRIVER_RELEASE.fullmatch(release)):
+        raise ValueError("Runtime officialSupport driver release is invalid")
+    store = driver.get("storeVersion")
+    branches = driver.get("branchStoreVersions", [])
+    if not isinstance(branches, list) or any(_driver_store_version(value) is None for value in [*branches, *([store] if store is not None else [])]):
+        raise ValueError("Runtime officialSupport driver-store versions are invalid")
+    if branches and store is None:
+        raise ValueError("Runtime officialSupport branch versions require a current driver-store version")
+    if store is not None and release is None:
+        raise ValueError("Runtime officialSupport driver-store versions require a driver release")
+    return {"targets": sorted(set(targets)), "driverRelease": release,
+            "storeVersion": _driver_store_version(store) if store is not None else None,
+            "branchStoreVersions": [_driver_store_version(value) for value in branches]}
+
+
+def driver_status(support: dict[str, Any], installed: Any) -> str:
+    """Classify an installed Windows driver-store version as current, outdated or unknown.
+
+    A version on a listed maintenance branch is compared within that branch.
+    Every other version is compared with the current branch's minimum.
+    """
+    minimum = support.get("storeVersion")
+    version = _driver_store_version(installed)
+    if minimum is None or version is None:
+        return "unknown"
+    for branch in support.get("branchStoreVersions", []):
+        if version[:3] == branch[:3]:
+            return "current" if version >= branch else "outdated"
+    return "current" if version >= minimum else "outdated"
 
 
 BASE_ACCELERATOR_PACKAGES = ("torch", "torchaudio", "torchvision", "triton", "mlx", "rocm")

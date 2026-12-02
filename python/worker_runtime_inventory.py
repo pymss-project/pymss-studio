@@ -216,7 +216,7 @@ def native_inventory(root: Path) -> list[dict[str, Any]]:
 
 
 def hardware_inventory(manifest: dict[str, Any], detector_root: Path | None = None) -> dict[str, Any]:
-    from worker_runtime_profiles import backend_spec, profile_release_state
+    from worker_runtime_profiles import backend_spec, driver_status, profile_official_support, profile_release_state
     errors = []
     try:
         system = system_inventory()
@@ -253,14 +253,19 @@ def hardware_inventory(manifest: dict[str, Any], detector_root: Path | None = No
     for profile in (spec.get("profiles") or {}).values():
         try:
             state = profile_release_state(profile)
+            support = profile_official_support(profile)
             profiles.append({"id": profile["id"], "revision": profile.get("revision", 1),
                              "releaseState": state, "installationEnabled": profile.get("installationEnabled", False),
                              "validationStatus": profile.get("validationStatus", "unknown"),
                              "availableTargets": profile.get("availableTargets", []),
                              "validatedTargets": profile.get("validatedTargets", []),
+                             "officialTargets": support["targets"],
+                             "minimumDriverRelease": support["driverRelease"],
+                             "deviceDrivers": {device["id"]: driver_status(support, device.get("driverVersion"))
+                                               for device in devices if device["vendor"] == "amd"},
                              "torchVersion": (profile.get("packages") or {}).get("torch")})
         except (ValueError, KeyError):
-            errors.append({"code": "RUNTIME_PROFILE_INVALID", "message": "A ROCm profile has inconsistent release policy"})
+            errors.append({"code": "RUNTIME_PROFILE_INVALID", "message": "A ROCm profile has an inconsistent release policy or support record"})
     return {"schemaVersion": 1, "platform": sys.platform, "defaultProfileId": spec.get("defaultProfile"),
             "devices": devices, "systemAdapters": system,
             "profiles": profiles, "detectorStatus": detector_status, "errors": errors}
