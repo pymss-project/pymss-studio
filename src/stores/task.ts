@@ -621,7 +621,11 @@ function resolveTaskErrorMessage(code: unknown, message: unknown, input?: string
     return i18n.global.t('separate.inputMediaUnsupported', { path })
   }
   if (code === 'RUNTIME_OUTDATED') return i18n.global.t('separate.runtimeOutdated')
-  if (code === 'WORKER_NATIVE_CRASH') return i18n.global.t('separate.workerNativeCrash', { detail })
+  if (code === 'WORKER_NATIVE_CRASH') {
+    // worker.rs names the Windows status in the message. An illegal instruction has its own
+    // remedy: the OS can disable instruction sets that the CPU still reports to libraries.
+    return i18n.global.t(detail.includes('0xC000001D') ? 'separate.workerIllegalInstruction' : 'separate.workerNativeCrash', { detail })
+  }
   if (['ROCM_CONTEXT_LOST', 'ROCM_OUT_OF_MEMORY', 'ROCM_TARGET_MISSING', 'ROCM_RUNTIME_INCOMPATIBLE', 'ROCM_NATIVE_CHECK_FAILED'].includes(String(code))) {
     return [runtimeErrorSummary({ code, message: detail }, key => i18n.global.t(key)), detail].filter(Boolean).join('\n')
   }

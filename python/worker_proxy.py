@@ -43,7 +43,10 @@ def _normalize_url(value: str) -> str:
         value = f"http://{value}"
     if not value:
         return ""
-    parts = urlsplit(value)
+    try:
+        parts = urlsplit(value)
+    except ValueError as exc:
+        raise ProxyConfigError("INVALID_PROXY_URL", "Proxy URL is invalid") from exc
     return urlunsplit((parts.scheme.lower(), parts.netloc, parts.path, parts.query, parts.fragment))
 
 
@@ -70,7 +73,7 @@ def parse_proxy_config(value: Any) -> ProxyConfig:
         value = {}
     mode = str(value.get("mode") or "system").strip().lower()
     if mode not in {"system", "none", "custom"}:
-        raise ProxyConfigError("INVALID_PROXY_MODE", f"Unsupported proxy mode: {mode}")
+        raise ProxyConfigError("INVALID_PROXY_MODE", "Unsupported proxy mode")
     url = _normalize_url(str(value.get("url") or "")) if mode == "custom" else ""
     bypass = _normalize_bypass(value.get("bypass"))
     if mode == "custom":
@@ -78,7 +81,7 @@ def parse_proxy_config(value: Any) -> ProxyConfig:
             raise ProxyConfigError("INVALID_PROXY_URL", "Proxy URL is empty")
         parts = urlsplit(url)
         if parts.scheme not in SUPPORTED_SCHEMES:
-            raise ProxyConfigError("UNSUPPORTED_PROXY_SCHEME", f"Unsupported proxy scheme: {parts.scheme}")
+            raise ProxyConfigError("UNSUPPORTED_PROXY_SCHEME", "Unsupported proxy scheme")
         if not parts.hostname:
             raise ProxyConfigError("INVALID_PROXY_URL", "Proxy host is missing")
         try:
@@ -344,4 +347,5 @@ def redacted_proxy(config: ProxyConfig) -> str:
         return config.mode
     parts = urlsplit(config.url)
     host = parts.hostname or "?"
-    return f"{parts.scheme}://{host}:{parts.port}"
+    authority = f"[{host}]" if ":" in host else host
+    return f"{parts.scheme}://{authority}:{parts.port}"

@@ -3,12 +3,17 @@ import { readFileSync } from 'node:fs'
 import test from 'node:test'
 import vm from 'node:vm'
 import ts from 'typescript'
+import { ref, watch } from 'vue'
 import { detectRuntimePlatform, runtimeInstallOptionsFromPlan } from '../src/utils/runtime.ts'
 import { runtimeErrorSummary, runtimeOperationError } from '../src/utils/runtimeErrors.ts'
 
-function componentFunction(file, name, scope) {
+function componentScript(file) {
   const source = readFileSync(new URL(file, import.meta.url), 'utf8').match(/<script setup lang="ts">([\s\S]*?)<\/script>/)[1]
-  const parsed = ts.createSourceFile(file, source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS)
+  return ts.createSourceFile(file, source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS)
+}
+
+function componentFunction(file, name, scope) {
+  const parsed = componentScript(file)
   const declaration = parsed.statements.find(node => ts.isFunctionDeclaration(node) && node.name?.text === name)
   assert.ok(declaration, `${name} must exist`)
   const code = ts.transpileModule(declaration.getText(parsed), { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText
@@ -16,8 +21,7 @@ function componentFunction(file, name, scope) {
 }
 
 function componentComputed(file, name, scope) {
-  const source = readFileSync(new URL(file, import.meta.url), 'utf8').match(/<script setup lang="ts">([\s\S]*?)<\/script>/)[1]
-  const parsed = ts.createSourceFile(file, source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS)
+  const parsed = componentScript(file)
   const declaration = parsed.statements
     .filter(ts.isVariableStatement)
     .flatMap(node => [...node.declarationList.declarations])
@@ -26,6 +30,70 @@ function componentComputed(file, name, scope) {
   const code = ts.transpileModule(`const ${name} = ${declaration.initializer.getText(parsed)}`, { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText
   return vm.runInNewContext(`${code}\n${name}`, { computed: fn => fn(), ...scope })
 }
+
+const settingsFile = '../src/views/SettingsView.vue'
+
+function proxyTestScope(invoke) {
+  const t = key => key
+  const scope = {
+    t, invoke, proxyTestGeneration: 0,
+    proxyMode: ref('custom'), proxyUrl: ref('first'), proxyBypass: ref(''), downloadSource: ref('huggingface'),
+    proxyTestStatus: {}, proxyTestMessage: {}, proxyTestSuggestion: {}, proxyTestElapsed: {},
+  }
+  for (const name of ['buildProxyTestSuggestion', 'formatConnectionInfo', 'testProxyConnection', 'resetProxyTest']) {
+    scope[name] = componentFunction(settingsFile, name, scope)
+  }
+  return scope
+}
+
+test('settings uses the worker authentication code even if the diagnostic has no proxy keywords', async () => {
+  const scope = proxyTestScope(async () => ({ ok: false, code: 'PROXY_AUTH_REQUIRED', error: 'Access denied', elapsedMs: 1, mode: 'custom' }))
+  await scope.testProxyConnection()
+  assert.equal(scope.proxyTestStatus.value, 'error')
+  assert.equal(scope.proxyTestSuggestion.value, 'settings.proxySuggestionAuthRequired')
+  assert.equal(scope.buildProxyTestSuggestion('Connection timed out', 'custom'), 'settings.proxySuggestionTimeout')
+})
+
+test('a delayed proxy result or IPC rejection cannot overwrite a newer success', async () => {
+  for (const rejectOld of [false, true]) {
+    const pending = []
+    const scope = proxyTestScope(() => new Promise((resolve, reject) => pending.push({ resolve, reject })))
+    const first = scope.testProxyConnection()
+    scope.proxyUrl.value = 'second'
+    scope.resetProxyTest()
+    const second = scope.testProxyConnection()
+    pending[1].resolve({ ok: true, status: 200, elapsedMs: 4 })
+    await second
+    if (rejectOld) pending[0].reject('late IPC error')
+    else pending[0].resolve({ ok: false, code: 'PROXY_AUTH_REQUIRED', error: 'Access denied', elapsedMs: 77 })
+    await first
+    assert.equal(scope.proxyTestStatus.value, 'success')
+    assert.equal(scope.proxyTestMessage.value, 'HTTP 200  ·  4ms')
+    assert.equal(scope.proxyTestSuggestion.value, '')
+    assert.equal(scope.proxyTestElapsed.value, 4)
+  }
+})
+
+test('editing any tested connection setting invalidates the pending result without a second test', async () => {
+  const parsed = componentScript(settingsFile)
+  const binding = parsed.statements.find(node => ts.isExpressionStatement(node) && ts.isCallExpression(node.expression)
+    && node.expression.expression.getText(parsed) === 'watch' && node.expression.arguments[1]?.getText(parsed) === 'resetProxyTest')
+  assert.ok(binding, 'the component must observe connection settings')
+  let finish
+  const scope = proxyTestScope(() => new Promise(resolve => { finish = resolve }))
+  const stop = vm.runInNewContext(binding.getText(parsed), { ...scope, watch })
+  try {
+    for (const [field, value] of Object.entries({ proxyMode: 'system', proxyUrl: 'new', proxyBypass: 'localhost', downloadSource: 'modelscope' })) {
+      const test = scope.testProxyConnection()
+      scope[field].value = value
+      finish({ ok: true, status: 200, elapsedMs: 50 })
+      await test
+      assert.equal(scope.proxyTestStatus.value, 'idle', field)
+      assert.equal(scope.proxyTestMessage.value, '', field)
+      assert.equal(scope.proxyTestElapsed.value, 0, field)
+    }
+  } finally { stop() }
+})
 
 test('official macOS release exposes application maintenance using its published target', () => {
   const workflow = readFileSync(new URL('../.github/workflows/release-macos.yml', import.meta.url), 'utf8')

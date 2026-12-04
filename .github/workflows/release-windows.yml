@@ -42,14 +42,20 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          function Get-BundledFile([string]$Uri, [string]$Destination) {
+          function Get-BundledFile([string]$Uri, [string]$Destination, [string]$ExpectedSha256) {
             & curl.exe --location --fail --retry 2 --retry-all-errors --retry-delay 5 --connect-timeout 30 --max-time 300 --output $Destination $Uri
             if ($LASTEXITCODE -ne 0) { throw "Bundled tool download failed with exit code $LASTEXITCODE" }
             if ((Get-Item -LiteralPath $Destination).Length -eq 0) { throw "Bundled tool download is empty: $Destination" }
+            $actualSha256 = (Get-FileHash -LiteralPath $Destination -Algorithm SHA256).Hash
+            if (-not [string]::Equals($actualSha256, $ExpectedSha256, [System.StringComparison]::OrdinalIgnoreCase)) {
+              throw "Bundled tool checksum mismatch: $Destination"
+            }
           }
           $bin = "release/bin"
           New-Item -ItemType Directory -Force -Path $bin | Out-Null
-          Get-BundledFile "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip" "release/ffmpeg.zip"
+          # Archive digests: Gyan publishes a versioned .zip.sha256 alongside the ZIP;
+          # aria2.aria2 and Microsoft.VCRedist.2015+.x64 use the x64 winget installer manifests.
+          Get-BundledFile "https://www.gyan.dev/ffmpeg/builds/packages/ffmpeg-9.1-essentials_build.zip" "release/ffmpeg.zip" "b9bbbb3acece000cbeec994f856649354e52c773807841e78908374b24d658fd"
           Expand-Archive -Path "release/ffmpeg.zip" -DestinationPath "release/ffmpeg" -Force
           $ffmpegBin = Get-ChildItem -Path "release/ffmpeg" -Recurse -Directory -Filter "bin" |
             Where-Object { Test-Path (Join-Path $_.FullName "ffmpeg.exe") } |
@@ -58,12 +64,12 @@ jobs:
           foreach ($toolName in @("ffmpeg.exe", "ffprobe.exe")) {
             Copy-Item -LiteralPath (Join-Path $ffmpegBin.FullName $toolName) -Destination "$bin/$toolName" -Force
           }
-          Get-BundledFile "https://github.com/aria2/aria2/releases/download/release-1.37.0/aria2-1.37.0-win-64bit-build1.zip" "release/aria2.zip"
+          Get-BundledFile "https://github.com/aria2/aria2/releases/download/release-1.37.0/aria2-1.37.0-win-64bit-build1.zip" "release/aria2.zip" "67D015301EEF0B612191212D564C5BB0A14B5B9C4796B76454276A4D28D9B288"
           Expand-Archive -Path "release/aria2.zip" -DestinationPath "release/aria2" -Force
           $aria2 = Get-ChildItem -Path "release/aria2" -Recurse -File -Filter "aria2c.exe" | Select-Object -First 1
           if (-not $aria2) { throw "aria2c.exe not found" }
           Copy-Item -LiteralPath $aria2.FullName -Destination "$bin/aria2c.exe" -Force
-          Get-BundledFile "https://aka.ms/vs/17/release/vc_redist.x64.exe" "$bin/VC_redist.x64.exe"
+          Get-BundledFile "https://download.visualstudio.microsoft.com/download/pr/78d061c5-9ef3-42ab-98ed-3309d1095dc4/9C02C9ED120F671B900E6B9471D890E3B2414117A7E53F4AE2E855466FA2B7C9/VC_redist.x64.exe" "$bin/VC_redist.x64.exe" "9C02C9ED120F671B900E6B9471D890E3B2414117A7E53F4AE2E855466FA2B7C9"
           foreach ($toolName in @("ffmpeg.exe", "ffprobe.exe", "aria2c.exe")) {
             $versionFlag = if ($toolName -eq "aria2c.exe") { "--version" } else { "-version" }
             $versionOutput = & (Join-Path $bin $toolName) $versionFlag

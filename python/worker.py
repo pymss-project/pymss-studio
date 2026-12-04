@@ -7,7 +7,7 @@ import sys
 
 from worker_cancel import TaskCancelled, cancellation_requested, finish_device_work, watch as watch_cancellation
 from worker_protocol import bind_request_id, debug_log, emit, emit_error, load_payload, protocol_logging
-from worker_proxy import ProxyConfigError, configure_process_proxy, load_proxy_config, parse_proxy_config
+from worker_proxy import ProxyConfigError, configure_process_proxy, load_proxy_config
 from worker_rocm import RocmWorkerAbort, rocm_worker_poisoned
 
 
@@ -86,15 +86,10 @@ def run_command(command: str, payload: dict) -> int:
         from worker_custom_models import cmd_remap_custom_model_paths
         return cmd_remap_custom_model_paths(payload)
     if command == "test_connection":
-        configure_process_proxy(parse_proxy_config({
-            "mode": payload.get("mode"),
-            "url": payload.get("url"),
-            "bypass": payload.get("bypass"),
-        }))
-    else:
-        # Only non-runtime commands reach this: the runtime ones above have already
-        # returned, having set up their own proxy when they need the network.
-        configure_process_proxy(load_proxy_config())
+        from worker_connection import cmd_test_connection
+        return cmd_test_connection(payload)
+    # Runtime commands above configure a proxy only when they need the network.
+    configure_process_proxy(load_proxy_config())
     if command == "health":
         from worker_models import cmd_health
         return cmd_health()
@@ -146,9 +141,6 @@ def run_command(command: str, payload: dict) -> int:
     if command == "download_model":
         from worker_download import cmd_download_model
         return cmd_download_model(payload)
-    if command == "test_connection":
-        from worker_connection import cmd_test_connection
-        return cmd_test_connection(payload)
     if command == "audio_metadata":
         from worker_audio import cmd_audio_metadata
         return cmd_audio_metadata(payload)

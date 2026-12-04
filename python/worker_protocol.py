@@ -12,6 +12,7 @@ import warnings
 from contextlib import contextmanager, redirect_stdout
 from contextvars import ContextVar
 from datetime import datetime, timezone
+from itertools import chain, islice
 from pathlib import Path
 from threading import RLock, local
 from typing import Any, Iterator, TextIO
@@ -430,7 +431,8 @@ def _redact_sensitive_text(value: str, *, _depth: int = 0) -> str:
     # Decode complete JSON/repr string layers before scanning assignments. Counting
     # backslashes in an encoded layer cannot identify its inner credential boundary.
     value = _redact_serialized_strings(value, _depth)
-    value = URL_CREDENTIALS_RE.sub(r"\1", value)
+    if "://" in value:
+        value = URL_CREDENTIALS_RE.sub(r"\1", value)
     output = []
     copied = 0
     search_at = 0
@@ -470,8 +472,156 @@ def _write_debug_line(path: str | None, line: str, max_bytes: int) -> None:
         file.write(line + "\n")
 
 
+# Published file records are result data; only diagnostics have a byte budget.
+_MAX_ERROR_DIAGNOSTIC_BYTES = 64 * 1024
+
+
+def _json_bytes(value: Any) -> int:
+    # Match the UTF-8 transport rather than charging six ASCII bytes per CJK character.
+    return len(json.dumps(value, ensure_ascii=False, allow_nan=False).encode("utf-8", errors="replace"))
+
+
+# Bounds redaction time per text field. Longer text is omitted, never cut before redaction.
+_MAX_DIAGNOSTIC_TEXT_CHARS = 512 * 1024
+
+
+def _json_char_bytes(character: str) -> int:
+    # Bytes of one character inside a JSON string written by _json_bytes.
+    if character in '"\\\b\f\n\r\t':
+        return 2
+    if character < " ":
+        return 6
+    return len(character.encode("utf-8", errors="replace"))
+
+
+def _json_prefix(text: str, limit: int) -> tuple[int, int]:
+    """Length and serialized byte cost of the longest prefix within ``limit`` bytes."""
+    used = 0
+    for index, character in enumerate(text):
+        cost = _json_char_bytes(character)
+        if used + cost > limit:
+            return index, used
+        used += cost
+    return len(text), used
+
+
+def _trim_json_text(text: str, limit: int, *, keep_tail: bool) -> str:
+    """Trim redacted text to ``limit`` serialized bytes, keeping its start and optionally its end."""
+    marker = "\n…\n" if keep_tail else " …"
+    budget = limit - 2 - sum(map(_json_char_bytes, marker))
+    # A chained traceback opens with the original exception and ends with the final one.
+    head_length, head_bytes = _json_prefix(text, budget // 4 if keep_tail else budget)
+    if not keep_tail:
+        return text[:head_length] + marker
+    tail_length, _ = _json_prefix(text[head_length:][::-1], budget - head_bytes)
+    return text[:head_length] + marker + text[len(text) - tail_length:]
+
+
+def _safe_error_diagnostics(payload: dict[str, Any], *, exclude: tuple[str, ...] = ()) -> dict[str, Any]:
+    safe: dict[str, Any] = {}
+    truncated = False
+    remaining_nodes = 256
+
+    def clean(value: Any, key: str = "", depth: int = 0) -> Any:
+        nonlocal remaining_nodes
+        remaining_nodes -= 1
+        if remaining_nodes < 0 or depth > 8:
+            raise ValueError("Diagnostic context limit")
+        if SENSITIVE_KEY_RE.search(key):
+            return "<redacted>"
+        if isinstance(value, dict):
+            if len(value) > 128 or any(not isinstance(k, str) or len(k) > 128 for k in value):
+                raise ValueError("Diagnostic field limit")
+            return {_redact_sensitive_text(k): clean(v, k, depth + 1) for k, v in value.items()}
+        if isinstance(value, (list, tuple)):
+            if len(value) > 128:
+                raise ValueError("Diagnostic item limit")
+            return [clean(v, depth=depth + 1) for v in value]
+        if isinstance(value, str):
+            if len(value) > 8192:
+                raise ValueError("Diagnostic text limit")
+            return _redact_sensitive_text(value)
+        if value is None or isinstance(value, (bool, float, int)):
+            return value
+        raise ValueError("Unsupported diagnostic value")
+
+    if "recoverable" in payload:
+        safe["recoverable"] = payload["recoverable"] is True
+    limits = {"code": 128, "message": 4096, "detail": 16384}
+    for key, limit in limits.items():
+        if key not in payload:
+            continue
+        value = payload[key]
+        if not isinstance(value, str):
+            safe[key] = None
+            continue
+        # Redact the whole text before trimming: a cut can separate a credential from its key.
+        if len(value) > _MAX_DIAGNOSTIC_TEXT_CHARS:
+            safe[key] = "UNKNOWN_ERROR" if key == "code" else "[diagnostic text omitted]"
+            truncated = True
+            continue
+        text = _redact_sensitive_text(value)
+        if _json_bytes(text) <= limit:
+            safe[key] = text
+            continue
+        truncated = True
+        safe[key] = "UNKNOWN_ERROR" if key == "code" else _trim_json_text(text, limit, keep_tail=key == "detail")
+
+    # Keep recovery flags ahead of optional diagnostic context.
+    priority = ("workerRestartRequired", "recoveryRequired", "outputPolicy", "nodeId", "files", "outputs")
+    reserved = {*limits, *priority, "recoverable", "contextTruncated"}
+    extras = (k for k in islice(payload, 256) if k not in reserved)
+    truncated |= len(payload) > 256
+    budget = _MAX_ERROR_DIAGNOSTIC_BYTES - _json_bytes(safe) - 64
+    for key in chain((k for k in priority if k in payload), extras):
+        if key in exclude:
+            continue
+        if remaining_nodes <= 0:
+            truncated = True
+            break
+        if not isinstance(key, str) or len(key) > 128:
+            truncated = True
+            continue
+        try:
+            name = _redact_sensitive_text(key)
+            item = clean(payload[key], key)
+            cost = _json_bytes({name: item}) + 2
+        except (ValueError, RecursionError):
+            truncated = True
+            continue
+        if cost <= budget:
+            safe[name] = item
+            budget -= cost
+        else:
+            truncated = True
+    if truncated:
+        safe["contextTruncated"] = True
+    return safe
+
+
+def _safe_error_payload(payload: dict[str, Any]) -> dict[str, Any]:
+    published = payload.get("outputs")
+    if payload.get("code") != "WORKFLOW_RUN_FAILED" or not isinstance(published, list):
+        return _safe_error_diagnostics(payload)
+
+    # The workbench publisher has already written these local files. Their addresses
+    # identify results in Studio and must not be redacted or charged to the log budget.
+    safe = _safe_error_diagnostics(payload, exclude=("outputs", "files", "nodeId"))
+    if isinstance(payload.get("nodeId"), str):
+        safe["nodeId"] = payload["nodeId"]
+    outputs = [
+        {key: item[key] for key in ("path", "stem", "nodeId") if isinstance(item.get(key), str)}
+        for item in published if isinstance(item, dict) and isinstance(item.get("path"), str)
+    ]
+    safe["outputs"] = outputs
+    safe["files"] = [item["path"] for item in outputs]
+    return safe
+
+
 def emit(event_type: str, payload: dict[str, Any] | None = None, *, request_id: str | None = None, task_id: str | None = None) -> None:
     payload = payload or {}
+    if event_type == "error":
+        payload = _safe_error_payload(payload)
     if event_type in _LOG_EVENTS and payload.get("schemaVersion") != 1:
         source, logger = _LOG_EVENTS[event_type]
         context = {key: value for key, value in payload.items() if key not in {"message", "level", "detail", "nodeId"}}
@@ -535,13 +685,12 @@ def emit_error(
     extra: dict[str, Any] | None = None,
 ) -> int:
     payload: dict[str, Any] = {
+        **(extra or {}),
         "code": code,
         "message": message,
         "detail": detail,
         "recoverable": recoverable,
     }
-    if extra:
-        payload.update(extra)
     emit("error", payload, request_id=request_id, task_id=task_id)
     return 1
 

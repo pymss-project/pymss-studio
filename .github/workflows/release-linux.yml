@@ -63,6 +63,8 @@ jobs:
           mkdir -p src-tauri/resources/python
           rsync -a --exclude '__pycache__' --exclude '*.pyc' python/ src-tauri/resources/python/
           cp -a python-runtime src-tauri/resources/python-runtime
+          # The ownership marker authorizes rebuilding a local build output, not an installed runtime.
+          rm -f src-tauri/resources/python-runtime/.pymss-studio-runtime
           bash scripts/prepare-linux-bundled-tools.sh src-tauri/resources/bin
       - name: Build AppImage runtime with isolated extraction
         run: |

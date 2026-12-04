@@ -1,4 +1,5 @@
 import base64
+import hashlib
 import contextlib
 import importlib.util
 from importlib import metadata
@@ -18,6 +19,57 @@ from unittest.mock import patch
 
 
 class PrepareRuntimeProbeTests(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("bash"), "Runtime packaging requires Bash")
+    def test_standalone_checksum_gates_extraction_and_preserves_old_runtime(self):
+        root = Path(__file__).resolve().parents[2]
+        content_hash = hashlib.sha256(b"fixture archive").hexdigest()
+        for platform, target, tag, digest, expected, reaches_curl, reaches_tar in (
+            ("darwin", "aarch64-apple-darwin", "20260602", "", "mismatch", True, False),
+            ("linux", "x86_64-unknown-linux-gnu", "20260602", "", "mismatch", True, False),
+            ("darwin", "aarch64-apple-darwin", "20260602", content_hash, "pinned", False, False),
+            ("linux", "x86_64-unknown-linux-gnu", "fixture", "", "PBS_SHA256", False, False),
+            ("darwin", "aarch64-apple-darwin", "fixture", content_hash.upper(), "", True, True),
+        ):
+            with self.subTest(platform=platform, tag=tag, digest=digest), tempfile.TemporaryDirectory() as d:
+                repo = Path(d)
+                (repo / "scripts").mkdir()
+                for name in ("prepare-python-runtime.sh", "runtime-build-guard.sh"):
+                    source = (root / "scripts" / name).read_text(encoding="utf-8")
+                    (repo / "scripts" / name).write_text(source, encoding="utf-8", newline="\n")
+                (repo / "python").mkdir()
+                shutil.copyfile(root / "python/runtime-manifest.json", repo / "python/runtime-manifest.json")
+                old = repo / "owned runtime"
+                old.mkdir()
+                (old / ".pymss-studio-runtime").write_bytes(b"pymss-studio-runtime-v1\n")
+                (old / "sentinel").write_bytes(b"old runtime")
+                hooks = repo / "fixture.sh"
+                hooks.write_bytes(b'''curl() {
+  printf '%s' "${!#}" > curl-url
+  while [[ "$1" != -o ]]; do shift; done
+  printf 'fixture archive' > "$2"
+}
+uname() { if [[ "$1" == -m ]]; then echo x86_64; else command uname "$@"; fi; }
+tar() { echo called > tar-called; return 44; }
+''')
+                env = {**os.environ, "OSTYPE": platform, "BASH_ENV": hooks.as_posix(),
+                       "RUNTIME_DIR": old.name, "PYTHON_BIN": Path(sys.executable).as_posix(),
+                       "PBS_TAG": tag, "PBS_PYTHON_VERSION": "3.12.13"}
+                env.pop("PBS_SHA256", None)
+                if digest:
+                    env["PBS_SHA256"] = digest
+                result = subprocess.run([shutil.which("bash"), "scripts/prepare-python-runtime.sh", "minimal"],
+                                        cwd=repo, env=env, capture_output=True, text=True, timeout=30)
+                self.assertNotEqual(result.returncode, 0)  # Even a match stops at the tar fixture.
+                self.assertIn(expected, result.stderr, result.stderr)
+                self.assertEqual((repo / "curl-url").exists(), reaches_curl, result.stderr)
+                if reaches_curl:
+                    url = (repo / "curl-url").read_text()
+                    self.assertTrue(url.endswith(f"/cpython-3.12.13%2B{tag}-{target}-install_only_stripped.tar.gz"), url)
+                self.assertEqual((repo / "tar-called").exists(), reaches_tar, result.stderr)
+                if reaches_tar:
+                    self.assertEqual(result.returncode, 44)
+                self.assertEqual((old / "sentinel").read_bytes(), b"old runtime")
+
     @unittest.skipUnless(shutil.which("robocopy"), "Windows robocopy is required")
     def test_windows_bootstrap_copy_does_not_inherit_host_runtime_state(self):
         script = (Path(__file__).resolve().parents[2] / "scripts/prepare-python-runtime.ps1").read_text(encoding="utf-8")

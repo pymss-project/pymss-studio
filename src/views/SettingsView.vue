@@ -202,6 +202,7 @@ const languageOptions = computed(() => [
 ])
 
 type ProxyTestStatus = 'idle' | 'testing' | 'success' | 'error'
+let proxyTestGeneration = 0
 const proxyTestStatus = ref<ProxyTestStatus>('idle')
 const proxyTestMessage = ref('')
 const proxyTestSuggestion = ref('')
@@ -880,7 +881,8 @@ const downloadMethodOptions = computed(() => [
   { value: 'urllib' as const, label: t('settings.downloadMethodUrllib') },
 ])
 
-function buildProxyTestSuggestion(error: string, mode: string): string {
+function buildProxyTestSuggestion(error: string, mode: string, code?: string): string {
+  if (code === 'PROXY_AUTH_REQUIRED') return t('settings.proxySuggestionAuthRequired')
   const lower = error.toLowerCase()
   if (lower.includes('invalid_proxy_url')) {
     return t('settings.proxySuggestionBadScheme')
@@ -921,6 +923,7 @@ function buildProxyTestSuggestion(error: string, mode: string): string {
 }
 
 async function testProxyConnection() {
+  const request = ++proxyTestGeneration
   proxyTestStatus.value = 'testing'
   proxyTestMessage.value = t('settings.proxyTesting')
   proxyTestSuggestion.value = ''
@@ -931,6 +934,7 @@ async function testProxyConnection() {
       status?: number
       ip?: string
       filesCount?: number
+      code?: string
       error?: string
       elapsedMs: number
       mode: string
@@ -944,6 +948,7 @@ async function testProxyConnection() {
         timeout: 15,
       },
     })
+    if (request !== proxyTestGeneration) return
     proxyTestElapsed.value = result.elapsedMs
     if (result.ok) {
       proxyTestStatus.value = 'success'
@@ -953,9 +958,10 @@ async function testProxyConnection() {
       proxyTestStatus.value = 'error'
       const error = result.error || t('settings.proxyTestUnknownError')
       proxyTestMessage.value = error
-      proxyTestSuggestion.value = buildProxyTestSuggestion(error, result.mode || proxyMode.value)
+      proxyTestSuggestion.value = buildProxyTestSuggestion(error, result.mode || proxyMode.value, result.code)
     }
   } catch (err) {
+    if (request !== proxyTestGeneration) return
     proxyTestStatus.value = 'error'
     const error = err instanceof Error ? err.message : String(err)
     proxyTestMessage.value = error
@@ -980,11 +986,14 @@ function formatConnectionInfo(info: {
 }
 
 function resetProxyTest() {
+  ++proxyTestGeneration
   proxyTestStatus.value = 'idle'
   proxyTestMessage.value = ''
   proxyTestSuggestion.value = ''
   proxyTestElapsed.value = 0
 }
+watch([proxyMode, proxyUrl, proxyBypass, downloadSource], resetProxyTest, { flush: 'sync' })
+
 const settingsSections = computed(() => [
   { key: 'appearance' as const, label: t('settings.appearance'), icon: ColorPaletteOutline, hint: t('settings.appearanceNavHint') },
   { key: 'runtime' as const, label: t('settings.runtime'), icon: TerminalOutline, hint: t('settings.runtimeDesc') },
@@ -2434,7 +2443,6 @@ onMounted(async () => {
                 <AppSelect :aria-label="t('settings.proxyMode')"
                   v-model:value="proxyMode"
                   :options="proxyModeOptions"
-                  @update:value="resetProxyTest"
                 />
                 <p class="text-muted text-sm setting-field__hint">{{ t('settings.proxyModeHint') }}</p>
               </div>
@@ -2446,7 +2454,6 @@ onMounted(async () => {
                     :placeholder="t('settings.proxyUrlPlaceholder')"
                     clearable
                     size="small"
-                    @update:value="resetProxyTest"
                   />
                 </div>
                 <div class="setting-field">

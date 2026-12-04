@@ -444,8 +444,9 @@ fn collect_job(
                 continue;
             }
             Err(error) => {
-                log_worker_parse_error(app, "infer", Some(task_id), operation_id, &error, &line);
-                return Err(AppError::Worker(format!("Invalid worker event: {error}")));
+                let record =
+                    log_worker_parse_error(app, "infer", Some(task_id), operation_id, &error, line.len());
+                return Err(AppError::Worker(record.message));
             }
         };
         validate_request_event(&envelope, operation_id)?;

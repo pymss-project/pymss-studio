@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import os
 import sys
 import traceback
@@ -261,7 +260,7 @@ def configure_rocm_runtime(
     """Keep a verified native backend after an actual failure or explicit request.
 
     Automatic startup leaves the selected model's capabilities untouched. The
-    full normalization matrix is available only through diagnose_rocm().
+    full operator matrix is checked by the isolated GPU probe in worker_rocm_probe.
     """
     requested = str(device or "auto").strip().lower()
     assert_rocm_worker_healthy()
@@ -364,41 +363,3 @@ def run_rocm_inference(inference: Callable[[], Any], device: Any, device_ids: An
             if recorded is error:
                 raise
             raise recorded from error
-
-
-def diagnose_rocm() -> dict[str, Any]:
-    import torch
-    result: dict[str, Any] = {
-        "platform": sys.platform, "torchVersion": torch.__version__,
-        "hipVersion": getattr(torch.version, "hip", None),
-        "gpuAvailable": bool(torch.cuda.is_available()), "probeVersion": 2, "checks": [],
-    }
-    if sys.platform != "win32" or not result["hipVersion"] or not result["gpuAvailable"]:
-        result["message"] = "An available Windows ROCm GPU runtime is required"
-        return result
-    previous = torch.backends.cudnn.enabled
-    try:
-        for index in range(torch.cuda.device_count()):
-            target = torch.device("cuda", index)
-            entry: dict[str, Any] = {"device": str(target), "name": torch.cuda.get_device_name(index)}
-            for mode, enabled in (("miopen", True), ("nativeHip", False)):
-                torch.backends.cudnn.enabled = enabled
-                cases = []
-                for name in ("batchNormFp32", "instanceNormFp32", "instanceNormFp16"):
-                    try:
-                        if name == "batchNormFp32":
-                            _probe_batch_norm(torch, target, verify_reference=True)
-                        else:
-                            _probe_instance_norm(torch, target, amp=name == "instanceNormFp16", verify_reference=True)
-                        cases.append({"name": name, "passed": True})
-                    except Exception as error:
-                        cases.append({"name": name, "passed": False, "error": str(error)})
-                entry[mode] = {"passed": all(case["passed"] for case in cases), "cases": cases}
-            result["checks"].append(entry)
-    finally:
-        torch.backends.cudnn.enabled = previous
-    return result
-
-
-if __name__ == "__main__":
-    print(json.dumps(diagnose_rocm(), ensure_ascii=False, indent=2))

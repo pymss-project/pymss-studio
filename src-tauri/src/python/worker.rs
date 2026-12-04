@@ -1318,21 +1318,29 @@ fn log_worker_parse_error(
     task_id: Option<&str>,
     operation_id: &str,
     err: &serde_json::Error,
-    line: &str,
+    line_bytes: usize,
 ) -> LogRecord {
+    // Serde's data errors can quote the offending value. Keep only the error
+    // class and position, not stdout contents, in both the IPC error and log.
     let mut record = LogRecord::new(
         "studio",
         Some("error"),
         "studio.worker",
         "worker.invalid_stdout",
-        "Invalid worker event",
+        &worker_parse_error_message(err),
     );
     record.task_id = task_id.map(str::to_string);
-    record.detail = Some(err.to_string());
     record.context.insert("command".into(), command.into());
     record.context.insert("operationId".into(), operation_id.into());
-    record.context.insert("raw".into(), line.into());
+    record.context.insert("lineBytes".into(), line_bytes.into());
     session_log::append_record(app, record)
+}
+
+fn worker_parse_error_message(err: &serde_json::Error) -> String {
+    format!(
+        "Invalid worker event: {:?} at line {}, column {}",
+        err.classify(), err.line(), err.column()
+    )
 }
 
 fn is_background_terminal_event(command: &str, event_type: &str) -> bool {
@@ -1643,13 +1651,14 @@ fn execute_worker_with_payload(
             }
             Err(err) => {
                 if is_rocm_offload_arch_diagnostic(&line) {
-                    session_log::append_record(app, worker_stdout_diagnostic(command, operation_id, &line));
-                    emit_worker_stdout(app, line);
+                    let record = session_log::append_record(
+                        app, worker_stdout_diagnostic(command, operation_id, &line),
+                    );
+                    emit_worker_stdout(app, record.message);
                 } else {
-                    log_worker_parse_error(app, command, None, operation_id, &err, &line);
-                    worker_error = Some(AppError::Worker(format!(
-                        "Invalid worker event: {err}; raw={line}"
-                    )));
+                    let record =
+                        log_worker_parse_error(app, command, None, operation_id, &err, line.len());
+                    worker_error = Some(AppError::Worker(record.message));
                 }
             }
         }
@@ -1977,16 +1986,17 @@ fn spawn_worker_background_inner(
                             Some(&task_id),
                             &operation_id,
                             &err,
-                            &line,
+                            line.len(),
                         );
+                        let message = record.message.clone();
                         let record = serde_json::to_value(record).ok();
                         if command_name == "runtime_gpu_probe" {
-                            core_terminal_error = Some((format!("Invalid worker event: {err}"), record));
+                            core_terminal_error = Some((message, record));
                         } else {
                             broadcast_existing_task_error(
                                 &app,
                                 &registered_task_ids,
-                                format!("Invalid worker event: {err}"),
+                                message,
                                 record.as_ref(),
                             );
                         }
@@ -2229,6 +2239,16 @@ mod tests {
     use serde_json::json;
     use std::fs;
     use std::path::Path;
+
+    #[test]
+    fn invalid_worker_event_does_not_quote_the_offending_value() {
+        let err = serde_json::from_str::<super::WorkerEnvelope>(r#""private-diagnostic-value""#)
+            .unwrap_err();
+        assert_eq!(
+            super::worker_parse_error_message(&err),
+            format!("Invalid worker event: Data at line {}, column {}", err.line(), err.column())
+        );
+    }
 
     #[cfg(unix)]
     #[test]
@@ -3795,6 +3815,21 @@ trigger_worker_native_fault()
         assert_eq!(record.detail.as_deref(), Some("Traceback\nMemoryError"));
         assert_eq!(record.node_id.as_deref(), Some("node-a"));
         assert_eq!(record.context["code"], "OOM");
+    }
+
+    #[test]
+    fn failed_workbench_publication_logs_output_count_not_paths() {
+        let path = "D:/Music/token=take-02/stem-0.wav";
+        let envelope: super::WorkerEnvelope = serde_json::from_value(serde_json::json!({
+            "type": "error", "payload": {
+                "code": "WORKFLOW_RUN_FAILED", "message": "Output directory unavailable",
+                "files": [path], "outputs": [{"nodeId": "save-a", "stem": "track-a", "path": path}]
+            }
+        })).unwrap();
+        let record = super::record_worker_event("infer_workflow", &envelope, "ERROR");
+        assert_eq!(record.context["outputCount"], 1);
+        assert!(!serde_json::to_string(&record).unwrap().contains("take-02"));
+        assert_eq!(envelope.payload["outputs"][0]["path"], path);
     }
 
     #[test]

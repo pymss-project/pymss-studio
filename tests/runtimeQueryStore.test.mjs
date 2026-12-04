@@ -1650,9 +1650,9 @@ test('GPU diagnostic error and late completions remain isolated from installatio
   const app = appStore(async command => command === 'runtime_info' ? { ready: true } : true)
   app.runtimeInfo = { ready: true }
   const taskId = await app.startRuntimeGpuProbe()
-  app.handleRuntimeEvent({ type: 'error', taskId, payload: { code: 'RUNTIME_GPU_PROBE_TIMEOUT', message: 'Operator timed out' } })
+  app.handleRuntimeEvent({ type: 'error', taskId, payload: { code: 'ROCM_PROBE_FAILED', message: 'The isolated GPU diagnostic could not be started' } })
   assert.equal(app.runtimeGpuProbeStatus, 'error')
-  assert.equal(app.runtimeGpuProbeError.code, 'RUNTIME_GPU_PROBE_TIMEOUT')
+  assert.equal(app.runtimeGpuProbeError.code, 'ROCM_PROBE_FAILED')
   assert.equal(app.runtimeInfo.ready, true)
   app.handleRuntimeEvent({ type: 'runtime_gpu_probe_finished', taskId, payload: gpuReport })
   assert.equal(app.runtimeGpuProbeReport, null)

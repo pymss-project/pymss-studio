@@ -100,6 +100,8 @@ jobs:
           mkdir -p src-tauri/resources/python
           rsync -a --exclude '__pycache__' --exclude '*.pyc' python/ src-tauri/resources/python/
           cp -R python-runtime src-tauri/resources/python-runtime
+          # The ownership marker authorizes rebuilding a local build output, not an installed runtime.
+          rm -f src-tauri/resources/python-runtime/.pymss-studio-runtime
           bash scripts/prepare-macos-bundled-tools.sh src-tauri/resources/bin
           test -s src-tauri/resources/bin/THIRD_PARTY_TOOLS.txt
           PREPARED_ARIA2=src-tauri/resources/bin/aria2c

@@ -345,10 +345,8 @@ def _emit_workflow_failure(task_id: str, exc: Exception) -> int:
         return emit_error(exc.code, str(exc), detail, task_id=task_id,
                           extra={"workerRestartRequired": rocm_worker_poisoned(), "outputPolicy": "preserve_completed"})
     if isinstance(exc, WorkbenchPublishError):
-        emit("error", {"code": "WORKFLOW_RUN_FAILED", "message": str(exc), "detail": traceback.format_exc(),
-                       "nodeId": exc.node_id, "outputs": exc.outputs,
-                       "files": [item["path"] for item in exc.outputs]}, task_id=task_id)
-        return 1
+        return emit_error("WORKFLOW_RUN_FAILED", str(exc), traceback.format_exc(), task_id=task_id,
+                          extra={"nodeId": exc.node_id, "outputs": exc.outputs})
     return emit_error("WORKFLOW_RUN_FAILED", str(exc), traceback.format_exc(), task_id=task_id)
 
 

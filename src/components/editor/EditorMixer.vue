@@ -1736,6 +1736,8 @@ defineExpose({
   width: max-content;
   min-width: 100%;
   min-height: calc(100% - var(--ruler-height));
+  /* Do not let the last resize handle extend the scroll area beyond the tracks. */
+  overflow-y: clip;
   background-image:
     linear-gradient(90deg, transparent calc(var(--track-head-width) - 1px), color-mix(in srgb, var(--outline) 82%, transparent) calc(var(--track-head-width) - 1px) var(--track-head-width), transparent var(--track-head-width)),
     linear-gradient(90deg, transparent 0 calc(var(--lane-step) - 1px), color-mix(in srgb, var(--outline) 18%, transparent) calc(var(--lane-step) - 1px) var(--lane-step));

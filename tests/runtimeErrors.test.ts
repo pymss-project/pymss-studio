@@ -23,7 +23,8 @@ for (const locale of ['zh-CN', 'en']) {
   })
 
   test(`${locale} translates runtime state and cancellation codes`, () => {
-    for (const code of ['RUNTIME_UPDATE_PLAN_INVALID', 'RUNTIME_UPDATE_PLAN_STALE', 'RUNTIME_CORE_UPDATE_INACTIVE', 'RUNTIME_NOT_INSTALLED', 'RUNTIME_BUSY', 'RUNTIME_PERMISSION_DENIED', 'TASK_CANCELLED']) {
+    for (const code of ['RUNTIME_UPDATE_PLAN_INVALID', 'RUNTIME_UPDATE_PLAN_STALE', 'RUNTIME_CORE_UPDATE_INACTIVE', 'RUNTIME_NOT_INSTALLED', 'RUNTIME_BUSY', 'RUNTIME_PERMISSION_DENIED', 'TASK_CANCELLED',
+      'RUNTIME_PROFILE_DISABLED', 'RUNTIME_PREVIEW_ACCEPTANCE_REQUIRED', 'RUNTIME_PREVIOUS_EXISTS', 'RUNTIME_LOCK_UNAVAILABLE']) {
       const summary = runtimeErrorSummary({ code, message: 'raw worker error' }, translate(locale))
       assert.equal(typeof summary, 'string', code)
       assert.notEqual(summary, 'raw worker error')
@@ -76,6 +77,13 @@ for (const locale of ['zh-CN', 'en']) {
     assert.match(message, /CPU/)
     assert.doesNotMatch(message, /AMD|ROCm/)
     assert.equal(resolve('UNKNOWN', 'original detail'), 'original detail')
+  })
+
+  test(`${locale} points an illegal instruction crash at the boot setting that disables CPU extensions`, () => {
+    const message = resolve('WORKER_NATIVE_CRASH', 'Windows illegal instruction (0xC000001D)')
+    assert.match(message, /0xC000001D/)
+    for (const setting of ['bcdedit', 'xsaveremovefeature', 'xsavedisable', 'CPU']) assert.ok(message.includes(setting), setting)
+    assert.doesNotMatch(resolve('WORKER_NATIVE_CRASH', 'Windows access violation (0xC0000005)'), /xsaveremovefeature/)
   })
 
   test(`${locale} task errors explain ROCm failures and preserve the original diagnostic`, () => {

@@ -23,6 +23,112 @@ import worker_protocol
 
 
 class WorkerProtocolTests(unittest.TestCase):
+    def test_error_events_redact_fields_and_keep_the_original_contract(self) -> None:
+        output = io.StringIO()
+        with redirect_stdout(output):
+            worker_protocol.emit_error("MODEL_FAILED", "Cannot use https://user:sample@host/file",
+                "Authorization: Bearer sample", task_id="t1", request_id="r1", recoverable=True,
+                extra={"code": "wrong", "message": "wrong", "recoverable": False,
+                       "context": {"token": "sample", "counts": [1, 2]}, "workerRestartRequired": True})
+        event = json.loads(output.getvalue())
+        self.assertNotIn("sample", output.getvalue())
+        self.assertEqual((event["requestId"], event["taskId"]), ("r1", "t1"))
+        body = event["payload"]
+        self.assertEqual((body["code"], body["message"]), ("MODEL_FAILED", "Cannot use https://host/file"))
+        self.assertEqual(body["context"], {"token": "<redacted>", "counts": [1, 2]})
+        self.assertTrue(body["recoverable"] and body["workerRestartRequired"])
+
+    def test_direct_workflow_error_and_large_context_use_same_transport_boundary(self) -> None:
+        output = io.StringIO()
+        with redirect_stdout(output):
+            worker_protocol.emit("error", {"code": "WORKFLOW_RUN_FAILED", "message": "Node failed",
+                "detail": "x" * 100_000, "outputs": [{"path": "out.wav", "token": "private-value"}],
+                "files": ["obsolete.wav"], "context": {"password": "private-value"}, "large": ["x" * 3000] * 100,
+                "nodeId": "node-1"})
+        raw = output.getvalue()
+        body = json.loads(raw)["payload"]
+        self.assertNotIn("private-value", raw)
+        self.assertLess(len(raw.encode()), 67_000)
+        self.assertTrue(body["contextTruncated"])
+        self.assertEqual((body["nodeId"], body["outputs"], body["files"]),
+                         ("node-1", [{"path": "out.wav"}], ["out.wav"]))
+
+    def test_publish_failure_retains_all_completed_artifacts_outside_diagnostic_limits(self) -> None:
+        from worker_workflows import WorkbenchPublishError, _emit_workflow_failure
+
+        for count in (0, 1, 50, 51, 129):
+            with self.subTest(count=count):
+                # Real output fields. The largest case also exceeds the diagnostic byte budget.
+                directory = "token=take-02" + ("/album" * 45 if count == 129 else "")
+                rows = [{"nodeId": f"save-{i}", "stem": f"track-{i}",
+                         "path": f"D:/Music/{directory}/track-{i}.wav"} for i in range(count)]
+                output = io.StringIO()
+                with redirect_stdout(output):
+                    try:
+                        raise WorkbenchPublishError("Authorization: Bearer private-test-value", "save-failed", rows)
+                    except WorkbenchPublishError as exc:
+                        self.assertEqual(_emit_workflow_failure("workbench-1", exc), 1)
+                event = json.loads(output.getvalue())
+                self.assertEqual((event["type"], event["taskId"]), ("error", "workbench-1"))
+                body = event["payload"]
+                self.assertEqual((body["code"], body["nodeId"]), ("WORKFLOW_RUN_FAILED", "save-failed"))
+                self.assertEqual(body.get("outputs"), rows)
+                self.assertEqual(body.get("files"), [row["path"] for row in rows])
+                self.assertNotIn("private-test-value", output.getvalue())
+                self.assertNotIn("contextTruncated", body)
+
+    def test_large_diagnostics_preserve_control_flags_and_unicode_root_cause(self) -> None:
+        output = io.StringIO()
+        message = "读取失败" * 240  # Fits the UTF-8 byte limit but not ASCII-escaped JSON.
+        detail = "调用记录\n" * 3000 + "根因：文件不存在；Authorization: Bearer private-token"
+        with redirect_stdout(output):
+            worker_protocol.emit("error", {
+                "context": [[{}] * 100 for _ in range(10)], "code": "IO_ERROR",
+                "message": message, "detail": detail, "files": ["完成.wav"],
+                "outputPolicy": "preserve_completed", "workerRestartRequired": True,
+            })
+        raw = output.getvalue()
+        payload = json.loads(raw)["payload"]
+        self.assertEqual(payload["message"], message)
+        self.assertIn("根因：文件不存在", payload["detail"])
+        self.assertNotIn("private-token", raw)
+        self.assertEqual(payload["files"], ["完成.wav"])
+        self.assertTrue(payload["contextTruncated"] and payload["workerRestartRequired"])
+        self.assertEqual(payload["outputPolicy"], "preserve_completed")
+        self.assertLessEqual(len(json.dumps(payload, ensure_ascii=False).encode()), 64 * 1024)
+
+    def test_long_traceback_keeps_root_and_final_causes_within_the_byte_limit(self) -> None:
+        frames = "".join(f'  File "C:/Pymss/pymss/module_{i}.py", line {i} in run\n    call_{i}()\n' for i in range(2000))
+        cases = {
+            # A ROCm failure prepends the original MIOpen traceback to the retry traceback.
+            "chained": ("MIOpen root cause\n" + frames + "RuntimeError: retry failed", "MIOpen root cause", "retry failed"),
+            "unicode": ("调用记录\n" * 9000 + "根因：文件不存在", "调用记录", "根因：文件不存在"),
+            "escaped": ('"\\\t\x01' * 20000 + "END", '"\\\t\x01', "END"),
+        }
+        for name, (detail, head, tail) in cases.items():
+            with self.subTest(name=name):
+                output = io.StringIO()
+                with redirect_stdout(output):
+                    worker_protocol.emit_error("INFERENCE_FAILED", "Inference failed",
+                                               detail + " Authorization: Bearer private-token")
+                payload = json.loads(output.getvalue())["payload"]
+                size = len(json.dumps(payload["detail"], ensure_ascii=False).encode())
+                self.assertLessEqual(size, 16384)
+                self.assertGreater(size, 16000)
+                self.assertTrue(payload["detail"].startswith(head))
+                self.assertIn(tail, payload["detail"])
+                self.assertNotIn("private-token", output.getvalue())
+                self.assertTrue(payload["contextTruncated"])
+
+    def test_text_beyond_the_redaction_bound_is_omitted_not_cut(self) -> None:
+        output = io.StringIO()
+        with redirect_stdout(output):
+            worker_protocol.emit_error("INFERENCE_FAILED", "x" * 5000, "x" * (512 * 1024 + 1))
+        payload = json.loads(output.getvalue())["payload"]
+        self.assertEqual(payload["detail"], "[diagnostic text omitted]")
+        self.assertTrue(payload["message"].endswith(" …"))
+        self.assertLessEqual(len(json.dumps(payload["message"], ensure_ascii=False).encode()), 4096)
+
     def test_emit_keeps_json_on_protocol_stream_during_stdout_redirect(self) -> None:
         protocol_stdout = io.StringIO()
         incidental_stdout = io.StringIO()

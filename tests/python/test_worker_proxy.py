@@ -1,9 +1,12 @@
 import json
 import os
+import socket
 import subprocess
 import sys
 import tempfile
 import unittest
+from concurrent.futures import ThreadPoolExecutor
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from unittest import mock
 
@@ -42,6 +45,92 @@ class ProxyConfigTests(unittest.TestCase):
         self.assertIn("modelscope.cn", _test_url_for_source("modelscope"))
         self.assertIn("huggingface.co", _test_url_for_source("huggingface"))
         self.assertIn("hf-mirror.com", _test_url_for_source("hf-mirror"))
+
+    def test_invalid_proxy_returns_a_connection_result_without_echoing_input(self):
+        worker = _worker_test_bootstrap.WORKER_DIR / "worker.py"
+        for mode, url, code in (
+            ("custom", "https://private-name:private-pass@[broken", "INVALID_PROXY_URL"),
+            ("custom", "https://private-name:private-pass@host:invalid", "INVALID_PROXY_PORT"),
+            ("private-mode", "", "INVALID_PROXY_MODE"),
+        ):
+            with self.subTest(code=code):
+                result = subprocess.run(
+                    [sys.executable, "-S", str(worker), "test_connection", "--payload",
+                     json.dumps({"mode": mode, "url": url})],
+                    capture_output=True, text=True, timeout=15,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertNotIn("private-", result.stdout + result.stderr)
+                event = json.loads(result.stdout.splitlines()[-1])
+                self.assertEqual(event["type"], "test_connection_result")
+                self.assertFalse(event["payload"]["ok"])
+                self.assertEqual((event["payload"]["code"], event["payload"]["proxy"]), (code, ""))
+
+    def test_configure_and_network_failures_keep_diagnostics_but_not_credentials(self):
+        import worker_connection as connection
+        from urllib.error import HTTPError, URLError
+
+        url = "http://private-name:private-pass@[::1]:8000/path?token=private-token"
+        for stage, failure, expected in (
+            ("configure", ProxyConfigError("INVALID_PROXY_CONFIG", url), "Cannot apply proxy settings"),
+            ("network", HTTPError(url, 407, "private-pass", {}, None), "HTTP 407"),
+            ("network", URLError(OSError("unrelated 407 private-reason")), "OSError"),
+            ("network", HTTPError(url, 403, "private-pass", {}, None), "HTTP 403"),
+            ("network", URLError(ConnectionRefusedError(111, url)), "Connection refused"),
+            ("network", RuntimeError("could not authenticate private-name:private-pass"), "RuntimeError"),
+        ):
+            with (
+                self.subTest(stage=stage, failure=type(failure).__name__),
+                mock.patch.object(connection, "configure_process_proxy",
+                                  side_effect=failure if stage == "configure" else None),
+                mock.patch.object(connection, "proxy_urlopen", side_effect=failure) as request,
+                mock.patch.object(connection, "emit") as emit,
+            ):
+                self.assertEqual(connection.cmd_test_connection({"mode": "custom", "url": url}), 0)
+                event, payload = emit.call_args.args
+                self.assertEqual(event, "test_connection_result")
+                self.assertEqual(payload["proxy"], "http://[::1]:8000")
+                self.assertFalse(payload["ok"])
+                self.assertIn(expected, payload["error"])
+                self.assertNotIn("private-", json.dumps(payload))
+                if stage == "configure":
+                    request.assert_not_called()
+                else:
+                    self.assertEqual(payload.get("code"), "PROXY_AUTH_REQUIRED" if expected == "HTTP 407" else None)
+
+    def test_https_connect_407_returns_auth_code_without_proxy_credentials_or_reason(self):
+        targets = []
+
+        class AuthProxy(BaseHTTPRequestHandler):
+            def do_CONNECT(self):
+                targets.append(self.path)
+                self.send_response(407, "private-reason")
+                self.send_header("Proxy-Authenticate", 'Basic realm="proxy"')
+                self.end_headers()
+
+            def log_message(self, *_):
+                pass
+
+        worker = _worker_test_bootstrap.WORKER_DIR / "worker.py"
+        with HTTPServer(("127.0.0.1", 0), AuthProxy) as proxy:
+            proxy.timeout = 5
+            payload = {"mode": "custom", "url": f"http://private-user:private-pass@127.0.0.1:{proxy.server_port}",
+                       "source": "huggingface", "timeout": 3}
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                serving = pool.submit(proxy.handle_request)
+                result = subprocess.run(
+                    [sys.executable, "-S", str(worker), "test_connection", "--payload", json.dumps(payload)],
+                    capture_output=True, text=True, timeout=10,
+                )
+                serving.result()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(targets, ["huggingface.co:443"])
+        self.assertNotIn("private-", result.stdout + result.stderr)
+        event = json.loads(result.stdout.splitlines()[-1])
+        self.assertEqual(event["type"], "test_connection_result")
+        self.assertFalse(event["payload"]["ok"])
+        self.assertEqual(event["payload"].get("code"), "PROXY_AUTH_REQUIRED")
+        self.assertIn("HTTP 407", event["payload"]["error"])
 
     def test_connection_command_runs_without_site_packages(self):
         worker = _worker_test_bootstrap.WORKER_DIR / "worker.py"
@@ -82,26 +171,47 @@ class ProxyConfigTests(unittest.TestCase):
         self.assertEqual(event["type"], "custom_models_remapped")
         self.assertTrue(event["payload"]["committed"])
 
-    def test_connection_command_has_socks_transport_dependencies(self):
+    def test_socks_probe_classifies_only_authentication_failures(self):
         worker = _worker_test_bootstrap.WORKER_DIR / "worker.py"
-        payload = json.dumps({
-            "mode": "custom",
-            "url": "socks5://127.0.0.1:1",
-            "timeout": 1,
-        })
-        result = subprocess.run(
-            [sys.executable, str(worker), "test_connection", "--payload", payload],
-            capture_output=True,
-            check=False,
-            text=True,
-        )
-        self.assertEqual(result.returncode, 0, result.stderr)
-        event = json.loads(result.stdout.strip().splitlines()[-1])
-        self.assertEqual(event["type"], "test_connection_result")
-        self.assertFalse(event["payload"]["ok"])
-        error = event["payload"].get("error", "")
-        self.assertNotIn("No module named", error)
-        self.assertNotIn("Missing dependencies for SOCKS support", error)
+        for scheme, credentials, reply, auth_required in (
+            ("socks5h", "private-user:private-pass@", b"\x05\x02", True),  # wrong credentials
+            ("socks5", "", b"\x05\xff", True),  # no acceptable authentication method
+            ("socks5h", "", b"", False),  # connection closed before negotiation
+        ):
+            with self.subTest(scheme=scheme, reply=reply), socket.create_server(("127.0.0.1", 0)) as proxy:
+                proxy.settimeout(5)
+
+                def respond():
+                    connection, _ = proxy.accept()
+                    with connection, connection.makefile("rb") as stream:
+                        connection.settimeout(3)
+                        self.assertEqual(stream.read(1), b"\x05")
+                        methods = stream.read(stream.read(1)[0])
+                        self.assertEqual(methods, b"\x00\x02" if credentials else b"\x00")
+                        if reply:
+                            connection.sendall(reply)
+                        if credentials:
+                            self.assertEqual(stream.read(1), b"\x01")
+                            self.assertEqual(stream.read(stream.read(1)[0]), b"private-user")
+                            self.assertEqual(stream.read(stream.read(1)[0]), b"private-pass")
+                            connection.sendall(b"\x01\x01")
+
+                payload = {"mode": "custom", "url": f"{scheme}://{credentials}127.0.0.1:{proxy.getsockname()[1]}",
+                           "source": "huggingface", "timeout": 3}
+                with ThreadPoolExecutor(max_workers=1) as pool:
+                    serving = pool.submit(respond)
+                    result = subprocess.run([sys.executable, str(worker), "test_connection", "--payload", json.dumps(payload)],
+                                            capture_output=True, text=True, timeout=10)
+                    serving.result()
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertNotIn("private-", result.stdout + result.stderr)
+                event = json.loads(result.stdout.splitlines()[-1])
+                self.assertEqual(event["type"], "test_connection_result")
+                self.assertFalse(event["payload"]["ok"])
+                self.assertEqual(event["payload"].get("code"), "PROXY_AUTH_REQUIRED" if auth_required else None)
+                if auth_required:
+                    self.assertIn("SOCKS5", event["payload"]["error"])
+                    self.assertNotIn("407", event["payload"]["error"])
 
 
 class SocksRoutingTests(unittest.TestCase):

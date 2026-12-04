@@ -20,6 +20,25 @@ VARIANTS = ("cuda", "cpu", "online", "rocm")
 SEVEN_ZIP = Path(r"C:\Program Files\7-Zip\7z.exe")
 
 
+def _find_usable_powershell() -> str | None:
+    candidates = [shutil.which("pwsh"), shutil.which("powershell")]
+    for candidate in candidates:
+        if not candidate:
+            continue
+        try:
+            result = subprocess.run(
+                [candidate, "-NoProfile", "-NonInteractive", "-Command", "$PSVersionTable.PSVersion.Major"],
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+        if result.returncode == 0:
+            return candidate
+    return None
+
+
 class WindowsReleaseTests(unittest.TestCase):
     def setUp(self):
         self.windows = yaml.safe_load(
@@ -251,8 +270,26 @@ class WindowsReleaseTests(unittest.TestCase):
         budget = downloads * ((retries + 1) * seconds + retries * delay)
         self.assertLess(budget + 5 * 60, job["timeout-minutes"] * 60)
 
-    @unittest.skipUnless(shutil.which("pwsh"), "PowerShell is required for the bundled download guard check")
-    def test_download_guard_rejects_failed_or_empty_downloads(self):
+    def test_bundled_tools_use_pinned_urls_and_checksums(self):
+        source = self.windows["windows-bundled-tools"]["steps"][0]["run"]
+        expected = {
+            "https://www.gyan.dev/ffmpeg/builds/packages/ffmpeg-9.1-essentials_build.zip":
+                "b9bbbb3acece000cbeec994f856649354e52c773807841e78908374b24d658fd",
+            "https://github.com/aria2/aria2/releases/download/release-1.37.0/aria2-1.37.0-win-64bit-build1.zip":
+                "67D015301EEF0B612191212D564C5BB0A14B5B9C4796B76454276A4D28D9B288",
+            "https://download.visualstudio.microsoft.com/download/pr/78d061c5-9ef3-42ab-98ed-3309d1095dc4/9C02C9ED120F671B900E6B9471D890E3B2414117A7E53F4AE2E855466FA2B7C9/VC_redist.x64.exe":
+                "9C02C9ED120F671B900E6B9471D890E3B2414117A7E53F4AE2E855466FA2B7C9",
+        }
+        for uri, digest in expected.items():
+            with self.subTest(uri=uri):
+                self.assertRegex(source, rf'Get-BundledFile "{re.escape(uri)}".*"{digest}"')
+        self.assertNotIn("ffmpeg-release-essentials.zip", source)
+        self.assertNotIn("aka.ms/vs/17/release", source)
+
+    def test_download_guard_rejects_failed_empty_or_mismatched_downloads(self):
+        powershell = _find_usable_powershell()
+        if not powershell:
+            self.skipTest("No usable PowerShell executable for the bundled download guard")
         source = self.windows["windows-bundled-tools"]["steps"][0]["run"]
         harness = r'''
 param([string]$Source, [string]$Mode)
@@ -272,11 +309,12 @@ function curl.exe {
         [IO.File]::WriteAllText($destination, 'partial download')
         $global:LASTEXITCODE = 22
     } else {
-        [IO.File]::WriteAllText($destination, $(if ($Mode -eq 'empty') { '' } else { 'downloaded bytes' }))
+        [IO.File]::WriteAllText($destination, $(if ($Mode -eq 'empty') { '' } elseif ($Mode -eq 'mismatch') { 'different bytes' } else { 'downloaded bytes' }))
         $global:LASTEXITCODE = 0
     }
 }
-Get-BundledFile 'https://example.invalid/archive' (Join-Path $PSScriptRoot 'tool archive.zip')
+# SHA-256 of UTF-8 'downloaded bytes'; only the network is mocked.
+Get-BundledFile 'https://example.invalid/archive' (Join-Path $PSScriptRoot 'tool archive.zip') '7b13421e5997dd03f43e4cfbbb79dd42eddbe73112928f65cac1f64eca1f96f4'
 '''
         with tempfile.TemporaryDirectory() as temporary:
             folder = Path(temporary)
@@ -284,10 +322,10 @@ Get-BundledFile 'https://example.invalid/archive' (Join-Path $PSScriptRoot 'tool
             production.write_text(source, encoding="utf-8")
             runner = folder / "guard.ps1"
             runner.write_text(harness, encoding="utf-8")
-            for mode, expected in [("valid", None), ("failed", "Bundled tool download failed"), ("empty", "Bundled tool download is empty")]:
+            for mode, expected in [("match", None), ("failed", "Bundled tool download failed"), ("empty", "Bundled tool download is empty"), ("mismatch", "Bundled tool checksum mismatch")]:
                 with self.subTest(mode=mode):
                     result = subprocess.run(
-                        [shutil.which("pwsh"), "-NoProfile", "-NonInteractive", "-File", str(runner), str(production), mode],
+                        [powershell, "-NoProfile", "-NonInteractive", "-File", str(runner), str(production), mode],
                         capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=20,
                     )
                     if expected is None:

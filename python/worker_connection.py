@@ -1,8 +1,12 @@
 from __future__ import annotations
 
 import json
+import re
+import socket
+import ssl
 import time
 from typing import Any
+from urllib.error import HTTPError, URLError
 
 from worker_protocol import emit
 from worker_proxy import (
@@ -30,8 +34,66 @@ def _test_url_for_source(source: str) -> str:
     return urls.get(source, urls["modelscope"])
 
 
+def _socks_authentication_failed(error: BaseException) -> bool:
+    # Requests and urllib3 wrap PySocks failures several times. Classify by type;
+    # exception messages may contain proxy credentials or the destination URL.
+    try:
+        from socks import SOCKS5AuthError
+    except ImportError:
+        return False
+    seen: set[int] = set()
+    cause: BaseException | None = error
+    while cause is not None and id(cause) not in seen:
+        if isinstance(cause, SOCKS5AuthError):
+            return True
+        seen.add(id(cause))
+        cause = cause.__cause__ or (None if cause.__suppress_context__ else cause.__context__)
+    return False
+
+
+def _connection_error_details(exc: Exception) -> dict[str, str]:
+    # Transport exception text can include proxy credentials or an entire URL.
+    reason = exc
+    if isinstance(exc, URLError) and not isinstance(exc, HTTPError):
+        if isinstance(exc.reason, Exception):
+            reason = exc.reason
+        elif exc.__cause__ is not None:
+            # proxy_urlopen preserves the requests exception as the cause of URLError.
+            reason = exc.__cause__
+            if _socks_authentication_failed(reason):
+                return {"error": "SOCKS5 proxy authentication failed", "code": "PROXY_AUTH_REQUIRED"}
+    # urllib uses HTTPError.code; the SOCKS transport wraps a requests exception.
+    status = reason.code if isinstance(reason, HTTPError) else getattr(getattr(reason, "response", None), "status_code", None)
+    if status is None and isinstance(exc, URLError) and isinstance(reason, OSError):
+        # http.client reports a refused CONNECT as OSError, without a status attribute.
+        # Only the numeric status in that specific format is safe to return.
+        tunnel = re.match(r"Tunnel connection failed: ([1-5][0-9]{2})(?: |$)", str(reason))
+        if tunnel:
+            status = int(tunnel[1])
+    if isinstance(status, int):
+        details = {"error": f"Connection test failed (HTTP {status})"}
+        if status == 407:
+            details["code"] = "PROXY_AUTH_REQUIRED"
+        return details
+    if isinstance(reason, socket.gaierror):
+        return {"error": "DNS lookup failed (getaddrinfo)"}
+    if isinstance(reason, TimeoutError):
+        return {"error": "Connection timed out"}
+    if isinstance(reason, ConnectionRefusedError):
+        return {"error": "Connection refused"}
+    if isinstance(reason, ConnectionResetError):
+        return {"error": "Connection reset"}
+    if isinstance(reason, ssl.SSLCertVerificationError):
+        return {"error": "TLS certificate verification failed"}
+    errno = reason.errno if isinstance(reason, OSError) else None
+    category = type(reason).__name__
+    if isinstance(errno, int):
+        category += f", errno {errno}"
+    return {"error": f"Connection test failed ({category})"}
+
+
 def cmd_test_connection(payload: dict[str, Any]) -> int:
-    mode = str(payload.get("mode") or "system").strip()
+    mode = str(payload.get("mode") or "system").strip().lower()
     raw_url = str(payload.get("url") or "")
     bypass = payload.get("bypass") or ""
     source = str(payload.get("source") or "modelscope").strip()
@@ -42,10 +104,10 @@ def cmd_test_connection(payload: dict[str, Any]) -> int:
         emit("test_connection_result", {
             "ok": False,
             "code": exc.code,
-            "error": str(exc),
+            "error": f"{exc.code}: {exc}",
             "elapsedMs": 0,
-            "mode": mode,
-            "proxy": raw_url,
+            "mode": mode if mode in {"custom", "none", "system"} else "unknown",
+            "proxy": "",
         })
         return 0
 
@@ -53,14 +115,14 @@ def cmd_test_connection(payload: dict[str, Any]) -> int:
         # The test payload is authoritative even if the debounced settings sync
         # has not reached Rust yet.
         configure_process_proxy(config)
-    except ProxyConfigError as exc:
+    except (ValueError, OSError) as exc:
         emit("test_connection_result", {
             "ok": False,
-            "code": exc.code,
-            "error": str(exc),
+            "code": exc.code if isinstance(exc, ProxyConfigError) else "PROXY_CONFIGURATION_FAILED",
+            "error": f"Cannot apply proxy settings ({type(exc).__name__})",
             "elapsedMs": 0,
-            "mode": mode,
-            "proxy": raw_url,
+            "mode": config.mode,
+            "proxy": redacted_proxy(config),
         })
         return 0
 
@@ -88,7 +150,7 @@ def cmd_test_connection(payload: dict[str, Any]) -> int:
                 "ip": ip_addr,
                 "filesCount": files_count,
                 "elapsedMs": int(elapsed * 1000),
-                "mode": mode,
+                "mode": config.mode,
                 "proxy": redacted_proxy(config),
             })
             return 0
@@ -96,9 +158,9 @@ def cmd_test_connection(payload: dict[str, Any]) -> int:
         elapsed = time.time() - started
         emit("test_connection_result", {
             "ok": False,
-            "error": str(exc),
+            **_connection_error_details(exc),
             "elapsedMs": int(elapsed * 1000),
-            "mode": mode,
+            "mode": config.mode,
             "proxy": redacted_proxy(config),
         })
         return 0

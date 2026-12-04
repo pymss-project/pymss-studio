@@ -69,6 +69,15 @@ class RuntimeProfileTests(unittest.TestCase):
             with self.subTest(invalid=invalid), self.assertRaises(ValueError):
                 profiles.profile_official_support({"officialSupport": invalid})
 
+    def test_windows_100_official_matrix_is_distinct_from_downloadable_architectures(self):
+        plan = self.plan(targets=["gfx1030"])
+        support = profiles.profile_official_support(plan["profileSnapshot"])
+        self.assertEqual(set(support["targets"]), {"gfx1100", "gfx1101", "gfx1102", "gfx1103", "gfx1150",
+                                                   "gfx1151", "gfx1152", "gfx1153", "gfx1200", "gfx1201"})
+        self.assertEqual(plan["resolvedTargets"], ["gfx1030"])
+        self.assertNotIn("gfx1030", plan["validatedTargets"])
+        self.assertIn("gfx1030", self.plan(targets=["all"])["resolvedTargets"])
+
     def test_driver_status_compares_within_the_installed_release_branch(self):
         recipes = self.manifest["backends"]["rocm"]["platformOverrides"]["win32"]["profiles"]
         support = profiles.profile_official_support(recipes["win-rocm100-multiarch"])

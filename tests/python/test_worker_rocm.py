@@ -225,13 +225,6 @@ class RocmCompatibilityTests(unittest.TestCase):
             mock.call(self.torch, "cuda:1", verify_reference=True),
         ])
 
-    def test_diagnostics_compare_both_backends_and_restore_the_setting(self):
-        self.probe.side_effect = [RuntimeError("miopenStatusUnknownError"), None, None, None]
-        report = worker_rocm.diagnose_rocm()
-        self.assertFalse(report["checks"][0]["miopen"]["passed"])
-        self.assertTrue(report["checks"][0]["nativeHip"]["passed"])
-        self.assertTrue(self.torch.backends.cudnn.enabled)
-
     def test_optional_instance_norm_half_failure_cannot_block_automatic_startup(self):
         def instance_probe(torch, _device, *, amp, verify_reference):
             if amp and torch.backends.cudnn.enabled:
@@ -241,20 +234,6 @@ class RocmCompatibilityTests(unittest.TestCase):
         self.assertFalse(worker_rocm.configure_rocm_runtime("cuda", [0], self.logger))
         self.assertTrue(self.torch.backends.cudnn.enabled)
         self.instance_probe.assert_not_called()
-
-    def test_diagnostics_report_the_failing_instance_norm_case(self):
-        def instance_probe(torch, _device, *, amp, verify_reference):
-            if amp and torch.backends.cudnn.enabled:
-                raise RuntimeError("HIPRTC_ERROR_COMPILATION")
-
-        self.instance_probe.side_effect = instance_probe
-        report = worker_rocm.diagnose_rocm()
-        self.assertEqual(report["probeVersion"], 2)
-        self.assertFalse(report["checks"][0]["miopen"]["passed"])
-        self.assertEqual(report["checks"][0]["miopen"]["cases"][-1]["name"], "instanceNormFp16")
-        self.assertIn("HIPRTC_ERROR_COMPILATION", report["checks"][0]["miopen"]["cases"][-1]["error"])
-        self.assertTrue(report["checks"][0]["nativeHip"]["passed"])
-        self.assertTrue(self.torch.backends.cudnn.enabled)
 
 
 class NormalizationProbeTests(unittest.TestCase):

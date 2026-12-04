@@ -235,6 +235,25 @@ test('clearing the simple workbench directory restores the default for new runs'
   assert.equal(submitted.tasks[0].jobOutput, settings.outputDir)
 })
 
+test('a failed workbench task retains every published output and its original path', async () => {
+  storage()
+  const task = await newStore()
+  const { tasks: [submitted] } = await task.startWorkbenchInference(workflow, {
+    inputs: { input: { files: ['D:/Audio/song.wav'] } }, outputs: {}, primaryInput: 'input', outputLayout: 'flat',
+  })
+  const outputs = Array.from({ length: 51 }, (_, i) => ({
+    nodeId: `save-${i}`, stem: `track-${i}`, path: `D:/Music/token=take-02/track-${i}.wav`,
+  }))
+  const files = outputs.map(output => output.path)
+  task.handleWorkerEvent({ type: 'error', taskId: submitted.id, payload: {
+    code: 'WORKFLOW_RUN_FAILED', message: 'Output directory unavailable', nodeId: 'save-failed', outputs, files,
+  } })
+  const failed = task.tasks.find(item => item.id === submitted.id)
+  assert.equal(failed.status, 'failed')
+  assert.deepEqual(failed.outputs, outputs)
+  assert.deepEqual(failed.files, files)
+})
+
 test('simple workbench batches retain the selected file order when tasks share a timestamp', async () => {
   storage()
   const task = await newStore()
