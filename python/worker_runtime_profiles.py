@@ -68,8 +68,9 @@ def _driver_store_version(value: Any) -> tuple[int, int, int, int] | None:
 def profile_official_support(profile: dict[str, Any]) -> dict[str, Any]:
     """Read the vendor compatibility record a profile was checked against.
 
-    ``targets`` are the architectures in AMD's matrix for the profile's ROCm
-    release. ``minimumDriver`` names the required driver release and, where AMD
+    ``targets`` are the architectures AMD's compatibility matrix supports on
+    the profile's platform for its ROCm release. Downloadable architectures
+    may go beyond them. ``minimumDriver`` names the required driver release and, where AMD
     publishes them, its Windows driver-store versions: ``storeVersion`` for the
     current branch and ``branchStoreVersions`` for maintenance branches that
     ship in the same release under lower numbers.

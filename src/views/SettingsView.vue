@@ -896,9 +896,6 @@ function buildProxyTestSuggestion(error: string, mode: string, code?: string): s
   if (lower.includes('unsupported proxy scheme')) {
     return t('settings.proxySuggestionBadScheme')
   }
-  if (lower.includes('pysocks')) {
-    return t('settings.proxySuggestionPySocks')
-  }
   if (lower.includes('getaddrinfo') || lower.includes('name or service not known') || lower.includes('nodename nor servname')) {
     if (mode === 'none') {
       return t('settings.proxySuggestionDnsNone')
