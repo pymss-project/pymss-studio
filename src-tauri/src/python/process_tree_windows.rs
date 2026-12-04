@@ -350,7 +350,9 @@ mod tests {
         job.terminate_and_wait(Duration::from_secs(10)).unwrap();
         child.wait().unwrap();
         for handle in handles {
-            assert_eq!(unsafe { WaitForSingleObject(handle.as_raw_handle(), 0) }, WAIT_OBJECT_0);
+            // A process leaves the job's active count during exit, shortly before its
+            // process object is signaled, so allow that final step to complete.
+            assert_eq!(unsafe { WaitForSingleObject(handle.as_raw_handle(), 5_000) }, WAIT_OBJECT_0);
         }
         // Confirmation is idempotent after the job has drained.
         job.terminate_and_wait(Duration::ZERO).unwrap();
