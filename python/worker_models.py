@@ -200,6 +200,55 @@ def _model_catalog_path() -> Path:
     raise FileNotFoundError("Unable to locate pymss/resources/model_catalog.json")
 
 
+@lru_cache(maxsize=1)
+def _catalog_remote_module():
+    """Load ``pymss.catalog_remote`` without importing the inference stack.
+
+    ``pymss.__init__`` is lazy, so the package import is cheap and preferred.
+    When ``pymss`` itself is not importable (packaged layouts without installed
+    metadata), load the module as a sibling file of the packaged catalog. The
+    module is stdlib-only and has no relative imports, so this is safe.
+    """
+    try:
+        from pymss import catalog_remote  # type: ignore
+
+        return catalog_remote
+    except Exception:
+        pass
+    try:
+        import importlib.util
+
+        catalog = _model_catalog_path()
+        candidates = (
+            catalog.parent.parent / "catalog_remote.py",
+            catalog.parent / "catalog_remote.py",
+        )
+        for candidate in candidates:
+            if not candidate.is_file():
+                continue
+            spec = importlib.util.spec_from_file_location("pymss_studio_catalog_remote", candidate)
+            if spec is None or spec.loader is None:
+                continue
+            module = importlib.util.module_from_spec(spec)
+            # dataclasses resolves string annotations via sys.modules, so the
+            # module must be registered before execution.
+            sys.modules["pymss_studio_catalog_remote"] = module
+            try:
+                spec.loader.exec_module(module)
+            except Exception:
+                sys.modules.pop("pymss_studio_catalog_remote", None)
+                raise
+            return module
+    except Exception:
+        pass
+    return None
+
+
+def _packaged_catalog_loader() -> dict[str, Any]:
+    with _model_catalog_path().open(encoding="utf-8") as handle:
+        return json.load(handle)
+
+
 def _debug_dir() -> Path:
     return Path(
         os.environ.get("PYMSS_STUDIO_DEBUG_DIR")
@@ -453,8 +502,18 @@ def _debug_catalog_has_changes(overlay: dict[str, Any]) -> bool:
 
 
 def _base_catalog_data() -> dict[str, Any]:
-    with _model_catalog_path().open(encoding="utf-8") as handle:
-        return json.load(handle)
+    loader = _packaged_catalog_loader
+    try:
+        remote = _catalog_remote_module()
+        if remote is not None:
+            data, _ = remote.resolve_catalog(loader)
+            if isinstance(data, dict) and isinstance(data.get("models"), list):
+                return data
+    except Exception:
+        # Import, cache, network, and malformed-payload failures are silent:
+        # the packaged catalog keeps startup working.
+        pass
+    return loader()
 
 
 def _debug_catalog_raw() -> dict[str, Any]:
@@ -557,11 +616,6 @@ def reset_model_catalog_cache() -> None:
     """Forget the cached catalog so a long-lived worker sees catalog and model changes."""
     load_model_catalog.cache_clear()
     _model_index.cache_clear()
-    # Custom models are imported, relinked and remapped by other worker processes; pymss caches
-    # its registry per process. Only a module that was already imported can hold a stale copy.
-    user_models = sys.modules.get("pymss.user_models")
-    if user_models is not None:
-        user_models.clear_user_model_caches()
 
 
 @lru_cache(maxsize=1)

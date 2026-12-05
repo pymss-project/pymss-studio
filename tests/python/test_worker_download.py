@@ -456,7 +456,7 @@ class DownloadCacheIntegrityTest(unittest.TestCase):
     def test_command_redownloads_unverifiable_cache_after_index_failure(self):
         self.dest.write_bytes(b"truncated")
 
-        result = self.command()
+        result = self.command(verifyRemote=True)
 
         self.assertEqual(result, 0)
         self.fetch.assert_called_once_with(timeout=30, proxy="")
@@ -467,12 +467,21 @@ class DownloadCacheIntegrityTest(unittest.TestCase):
     def test_direct_download_redownloads_unverifiable_cache_after_index_failure(self):
         self.dest.write_bytes(b"truncated")
 
-        result = download_studio_model(self.module, "model", self.files, proxy="")
+        result = download_studio_model(self.module, "model", self.files, proxy="", verify_remote=True)
 
         self.fetch.assert_called_once_with(timeout=30, proxy="")
         self.assertEqual(self.download_calls, [self.dest])
         self.assertEqual(self.dest.read_bytes(), self.payload)
         self.assertEqual(result["downloaded"], [str(self.dest)])
+
+    def test_default_download_does_not_fetch_remote_index(self):
+        self.dest.write_bytes(b"truncated")
+
+        self.assertEqual(self.command(), 0)
+
+        self.fetch.assert_not_called()
+        self.assertEqual(self.download_calls, [self.dest])
+        self.assertEqual(self.dest.read_bytes(), self.payload)
 
     def test_catalog_cache_is_reused_without_a_metadata_request(self):
         self.entry.size_bytes = len(self.payload)
@@ -548,7 +557,7 @@ class DownloadCacheIntegrityTest(unittest.TestCase):
             "Size": len(self.payload), "Sha256": hashlib.sha256(self.payload).hexdigest(),
         }}
 
-        result = download_studio_model(self.module, "model", self.files, proxy="")
+        result = download_studio_model(self.module, "model", self.files, proxy="", verify_remote=True)
 
         self.assertEqual(result, {"downloaded": [], "skipped": [str(self.dest)]})
         self.assertEqual(self.download_calls, [])
@@ -651,7 +660,7 @@ class DownloadCommandProgressTest(unittest.TestCase):
 
         self.enterContext(mock.patch("worker_download.emit", side_effect=emit))
 
-    def run_command(self, files, downloader, *, legacy=False):
+    def run_command(self, files, downloader, *, legacy=False, verify_remote=False):
         def with_callback(_name, progress_callback=None):
             pass
 
@@ -661,8 +670,11 @@ class DownloadCommandProgressTest(unittest.TestCase):
         self.module.download_model = without_callback if legacy else with_callback
         self.module._download_file = downloader
         entry = SimpleNamespace(name="model", relpath=files[0][0], size_bytes=self.sizes.get(files[0][0], 0))
+        payload = {"model": "model", "taskId": "transfer"}
+        if verify_remote:
+            payload["verifyRemote"] = True
         with mock.patch("worker_download.files_for_studio_model", return_value=(entry, files)):
-            result = cmd_download_model({"model": "model", "taskId": "transfer"})
+            result = cmd_download_model(payload)
         self.assertEqual(result, 0, self.failures.call_args)
         self.failures.assert_not_called()
         self.assertTrue(all(task_id == "transfer" for _, _, task_id, _ in self.events))
@@ -768,7 +780,7 @@ class DownloadCommandProgressTest(unittest.TestCase):
                 progress_callback(done, 0, "")
             dest.write_bytes(b"x" * 64)
 
-        self.run_command([("model.bin", self.root / "model.bin")], download)
+        self.run_command([("model.bin", self.root / "model.bin")], download, verify_remote=True)
         self.module.fetch_modelscope_file_index.assert_called_once_with(timeout=30, proxy="")
         self.assertTrue(any(event == "download_log" and payload["level"] == "warning"
                             and "index" in payload["message"].lower() for event, payload, _, _ in self.events))
@@ -791,7 +803,7 @@ class DownloadCommandProgressTest(unittest.TestCase):
             progress_callback(64, 64, "")
             dest.write_bytes(b"x" * 64)
 
-        self.run_command([("model.bin", self.root / "model.bin")], download)
+        self.run_command([("model.bin", self.root / "model.bin")], download, verify_remote=True)
         self.module.fetch_modelscope_file_index.assert_called_once_with(timeout=30, proxy="")
         self.assert_completion_stages()
 
@@ -808,7 +820,7 @@ class DownloadCommandProgressTest(unittest.TestCase):
         self.module._download_file = download
         files = [("model.bin", self.root / "model.bin")]
         with mock.patch("worker_download.files_for_studio_model", return_value=(SimpleNamespace(name="model"), files)):
-            result = cmd_download_model({"model": "model", "taskId": "transfer"})
+            result = cmd_download_model({"model": "model", "taskId": "transfer", "verifyRemote": True})
         self.assertEqual(result, 1)
         self.failures.assert_called_once()
         self.assertEqual(self.failures.call_args.args[0], "MODEL_DOWNLOAD_FAILED")
