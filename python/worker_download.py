@@ -85,6 +85,7 @@ def _cached_model_is_usable(pymss_download: Any, entry: Any, files: list[tuple[s
 def _download_file_index(pymss_download: Any, entry: Any, files: list[tuple[str, Path]], *,
                          source: str, endpoint: str | None, verify: bool, force: bool,
                          timeout: int, proxy: str | None, task_id: str | None,
+                         verify_remote: bool = False,
                          file_index: Any = _UNFETCHED_FILE_INDEX) -> Any:
     if not verify or endpoint is not None:
         return None
@@ -92,11 +93,12 @@ def _download_file_index(pymss_download: Any, entry: Any, files: list[tuple[str,
         return file_index
     if not force and _cached_model_is_usable(pymss_download, entry, files):
         return None
-    if source == "modelscope":
-        try:
-            return pymss_download.fetch_modelscope_file_index(timeout=timeout, proxy=proxy)
-        except (OSError, ValueError) as exc:
-            _emit_download_log(task_id, "warning", f"File index unavailable ({type(exc).__name__}); using catalog metadata")
+    if not verify_remote or source != "modelscope":
+        return None
+    try:
+        return pymss_download.fetch_modelscope_file_index(timeout=timeout, proxy=proxy)
+    except (OSError, ValueError) as exc:
+        _emit_download_log(task_id, "warning", f"File index unavailable ({type(exc).__name__}); using catalog metadata")
     return None
 
 
@@ -218,6 +220,7 @@ def download_studio_model(
     progress_callback: Any = None,
     proxy: str | None = None,
     task_id: str | None = None,
+    verify_remote: bool = False,
     file_index: Any = _UNFETCHED_FILE_INDEX,
     entry: Any = None,
 ) -> dict[str, Any]:
@@ -232,7 +235,7 @@ def download_studio_model(
     download_file = pymss_download._download_file
     index = _download_file_index(pymss_download, entry, files, source=source, endpoint=endpoint,
                                  verify=verify, force=force, timeout=timeout, proxy=proxy,
-                                 task_id=task_id, file_index=file_index)
+                                 task_id=task_id, verify_remote=verify_remote, file_index=file_index)
     downloaded: list[str] = []
     skipped: list[str] = []
 
@@ -467,6 +470,7 @@ def cmd_download_model(payload: dict[str, Any]) -> int:
     download_method = _normalize_download_method(payload.get("downloadMethod"))
     endpoint = payload.get("endpoint") or None
     force = bool(payload.get("force", False))
+    verify_remote = bool(payload.get("verifyRemote", False))
     timeout = _safe_int(payload.get("timeout"), 30)
 
     try:
@@ -496,7 +500,7 @@ def cmd_download_model(payload: dict[str, Any]) -> int:
 
         index = _download_file_index(pymss_model_download, entry, files, source=source, endpoint=endpoint,
                                      verify=True, force=force, timeout=timeout, proxy=effective_proxy_url(),
-                                     task_id=task_id)
+                                     task_id=task_id, verify_remote=verify_remote)
 
         expected_sizes: dict[str, int] = {}
         already_done: set[str] = set()
@@ -600,6 +604,7 @@ def cmd_download_model(payload: dict[str, Any]) -> int:
             progress_callback=progress_callback,
             proxy=effective_proxy_url(),
             task_id=task_id,
+            verify_remote=verify_remote,
             file_index=index,
             entry=entry,
         )
