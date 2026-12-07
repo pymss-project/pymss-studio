@@ -1167,7 +1167,7 @@ def _ensemble_output_stem(definition: Any) -> str | None:
 def _finalize_ensemble_output(saved: Any, *, payload: dict[str, Any], input_path: str,
                               stem: str, output_dir: Path, temporary_dir: Path,
                               started_at: datetime) -> dict[str, Any]:
-    from worker_infer import _claim_output_path, _normalize_output_naming, _replace_output_tokens
+    from worker_infer import _claim_output_path, _fit_windows_path, _normalize_output_naming, _replace_output_tokens
     from worker_protocol import _as_int
 
     paths = [Path(path) for path in saved if path is not None and str(path).strip()]
@@ -1184,6 +1184,7 @@ def _finalize_ensemble_output(saved: Any, *, payload: dict[str, Any], input_path
     )
     record = next((record for record in getattr(saved, "records", []) or []
                    if getattr(record, "path", None) and Path(record.path).resolve() == source.resolve()), None)
+    name = _fit_windows_path(str(output_dir), name, source.suffix.lstrip("."))
     target = _claim_output_path(output_dir / f"{name}{source.suffix}")
     try:
         source.replace(target)

@@ -148,6 +148,7 @@ WINDOWS_RESERVED_FILENAMES = {
     *(f"LPT{index}" for index in range(1, 10)),
 }
 MAX_FILENAME_PART_BYTES = 200
+_WIN_MAX_PATH = 259
 
 
 def _truncate_utf8(value: str, max_bytes: int) -> str:
@@ -166,6 +167,24 @@ def _safe_filename_part(value: str) -> str:
     if reserved_key in WINDOWS_RESERVED_FILENAMES or text in {".", ".."}:
         text = f"{text}_"
     return text
+
+
+def _fit_windows_path(save_dir: str, name: str, extension: str) -> str:
+    if os.name != "nt":
+        return name
+    full_path = os.path.join(save_dir, f"{name}.{extension}")
+    # Reserve 5 chars for _claim_output_path collision suffixes (_2 … _999).
+    limit = _WIN_MAX_PATH - 5
+    if len(full_path) <= limit:
+        return name
+    excess = len(full_path) - limit
+    target_len = len(name) - excess
+    if target_len < 10:
+        return name
+    keep_tail = min(30, target_len // 3)
+    keep_head = target_len - keep_tail
+    truncated = (name[:keep_head] + name[-keep_tail:]).strip(" ._")
+    return truncated or name
 
 
 def _stem_rank(stem: str, order: list[str]) -> int:
@@ -429,6 +448,7 @@ def _studio_separator_type() -> type[Any]:
                 else:
                     target_name = _safe_filename_part(f"{file_name}_{stem}")
 
+                target_name = _fit_windows_path(save_dir, target_name, self.output_format.lower())
                 target = _claim_output_path(
                     Path(save_dir) / f"{target_name}.{self.output_format.lower()}",
                     self._studio_claimed_paths,

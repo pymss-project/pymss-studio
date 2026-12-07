@@ -608,5 +608,49 @@ class OutputNamingTests(unittest.TestCase):
             )
 
 
+class TestFitWindowsPath(unittest.TestCase):
+    def test_short_path_unchanged(self) -> None:
+        from worker_infer import _fit_windows_path
+        with mock.patch("worker_infer.os.name", "nt"):
+            result = _fit_windows_path("C:\\out", "song_vocals", "wav")
+        self.assertEqual(result, "song_vocals")
+
+    def test_long_path_truncated(self) -> None:
+        from worker_infer import _fit_windows_path, _WIN_MAX_PATH
+        save_dir = "D:\\Pymss Studio\\Pymss-Studio-0.0.19-windows-x64-cuda\\data\\outputs\\" + "A" * 68
+        name = "B" * 130
+        with mock.patch("worker_infer.os.name", "nt"):
+            full_before = len(f"{save_dir}\\{name}.wav")
+            self.assertGreater(full_before, _WIN_MAX_PATH)
+            result = _fit_windows_path(save_dir, name, "wav")
+            full_after = len(f"{save_dir}\\{result}.wav")
+            # Must leave room for collision suffixes (_2 … _999).
+            self.assertLessEqual(full_after, _WIN_MAX_PATH - 5)
+            self.assertGreaterEqual(len(result), 10)
+
+    def test_preserves_tail(self) -> None:
+        from worker_infer import _fit_windows_path, _WIN_MAX_PATH
+        save_dir = "X" * 150
+        name = "prefix_" + "M" * 100 + "_dry"
+        with mock.patch("worker_infer.os.name", "nt"):
+            full_before = len(f"{save_dir}\\{name}.wav")
+            self.assertGreater(full_before, _WIN_MAX_PATH)
+            result = _fit_windows_path(save_dir, name, "wav")
+            self.assertTrue(result.endswith("_dry"))
+
+    def test_non_windows_unchanged(self) -> None:
+        from worker_infer import _fit_windows_path
+        long_name = "A" * 300
+        with mock.patch("worker_infer.os.name", "posix"):
+            result = _fit_windows_path("X" * 200, long_name, "wav")
+        self.assertEqual(result, long_name)
+
+    def test_extreme_dir_length_no_crash(self) -> None:
+        from worker_infer import _fit_windows_path
+        with mock.patch("worker_infer.os.name", "nt"):
+            result = _fit_windows_path("X" * 255, "tiny", "wav")
+        self.assertEqual(result, "tiny")
+
+
 if __name__ == "__main__":
     unittest.main()
