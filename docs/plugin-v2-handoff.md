@@ -272,7 +272,7 @@ $env:PYMSS_STUDIO_PYTHON="D:\项目\pymss-studio\.tmp\pymss-v2-venv\Scripts\pyth
 
 ### P2
 
-- registry 改为 zip 分发并带 sha256 校验，用户安装时不再需要本机有 git。
+- [x] ~~registry 改为 zip 分发并带 sha256 校验，用户安装时不再需要本机有 git。~~ 已用另一种方式解决（2026-12-08 核对）：官方目录先解析 `pymss-plugins` main 的最新提交，按该提交读取 `registry.json` 并把官方条目固定到这个提交；公开 HTTPS 的 GitHub、GitCode 源下载该提交的 zip 解压安装，安装后核对实际提交（pymss `f571fbc`、`77116ed`、`e0e240b`，随 2.2.0–2.3.x 发布）。完整性由 HTTPS 加提交固定保证，不另做 zip 的 sha256；其他托管站点或 SSH 源仍需要 git。
 - 支持多个插件源。
 - 重模型插件（ASR、GAME）可选进程隔离。
 
