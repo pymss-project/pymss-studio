@@ -394,6 +394,53 @@ class OperationOutputTests(unittest.TestCase):
             self.assertEqual(result["scores"], {"kind": "array", "shape": [3], "dtype": "float32"})
             self.assertEqual(result["metadata"], {"empty": None, "level": 0.5, "file": "audio.wav"})
 
+    def test_saved_audio_is_named_after_the_input_file_and_operation(self):
+        import numpy as np
+        import soundfile as sf
+        from pymss.operations import OperationSpec, Runtime
+
+        runtime = Runtime()
+        runtime.register(
+            spec=OperationSpec(id="test.tools.compressor", schema_version=1, title="Compressor", inputs={"audio": {"type": "audio"}},
+                               params={"type": "object"}, outputs={"audio": {"type": "audio"}, "gain": {"type": "number"}}),
+            run=lambda c, inputs, p: {"audio": inputs["audio"], "gain": 1.0},
+        )
+        runtime.register(
+            spec=OperationSpec(id="test.tools.split", schema_version=1, title="Split", inputs={"audio": {"type": "audio"}},
+                               params={"type": "object"}, outputs={"vocals": {"type": "audio"}, "instrumental": {"type": "audio"}}),
+            run=lambda c, inputs, p: {"vocals": inputs["audio"], "instrumental": inputs["audio"]},
+        )
+        runtime.register(
+            spec=OperationSpec(id="test.tools.stretch", schema_version=1, title="Stretch", inputs={"source": {"type": "file"}},
+                               params={"type": "object"}, outputs={"audio": {"type": "audio"}}),
+            run=lambda c, inputs, p: {"audio": self.audio(0.1)},
+        )
+        runtime.register(
+            spec=OperationSpec(id="test.tools.tone", schema_version=1, title="Tone", inputs={},
+                               params={"type": "object"}, outputs={"audio": {"type": "audio"}}),
+            run=lambda c, inputs, p: {"audio": self.audio(0.1)},
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "Lead Vocal.flac"
+            sf.write(source, np.zeros((1000, 2), dtype=np.float32), 44100)
+            audio = {"audio": {"kind": "file", "path": str(source)}}
+            cases = [
+                ("test.tools.compressor", audio, {"audio": "Lead Vocal_compressor.wav"}),
+                ("test.tools.split", audio, {"vocals": "Lead Vocal_split_vocals.wav", "instrumental": "Lead Vocal_split_instrumental.wav"}),
+                ("test.tools.stretch", {"source": str(source)}, {"audio": "Lead Vocal_stretch.wav"}),
+                ("test.tools.tone", {}, {"audio": "tone.wav"}),
+            ]
+            for operation, inputs, expected in cases:
+                with self.subTest(operation=operation):
+                    output = io.StringIO()
+                    with mock.patch.object(worker_operations, "_runtime", return_value=runtime), redirect_stdout(output):
+                        code = worker_operations.cmd_run_operation({"operation": operation, "inputs": inputs, "outputDir": directory})
+                    event = _read_event(output)
+                    self.assertEqual(code, 0, event)
+                    outputs = event["payload"]["outputs"]
+                    self.assertEqual({port: Path(outputs[port]["path"]).name for port in expected}, expected)
+
     def test_nonfinite_measurements_remain_valid_json_with_their_meaning_preserved(self):
         import numpy as np
 
@@ -451,7 +498,7 @@ class OperationOutputTests(unittest.TestCase):
     def test_failed_audio_write_does_not_publish_or_leave_a_partial(self):
         with tempfile.TemporaryDirectory() as directory, tempfile.TemporaryDirectory() as scratch:
             root = Path(directory)
-            previous = root / "operation_output_audio.wav"
+            previous = root / "audio.wav"
             previous.write_bytes(b"previous export")
 
             def fail(source, target):

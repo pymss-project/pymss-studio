@@ -90,8 +90,22 @@ def _resolve_input(value: Any) -> Any:
     return value
 
 
-def _serialize_output(name: str, value: Any, output_dir: Path) -> Any:
-    """Best-effort JSON-safe conversion of one named output."""
+def _output_stem(operation_id: str, input_specs: dict[str, Any], raw_inputs: dict[str, Any]) -> str:
+    """Name saved outputs after the first input file and the operation."""
+    action = operation_id.rsplit(".", 1)[-1]
+    for name, port in input_specs.items():
+        value = raw_inputs.get(name)
+        if isinstance(value, dict) and value.get("kind") == "file":
+            value = value.get("path")
+        elif not (isinstance(port, dict) and port.get("type") == "file"):
+            continue
+        if isinstance(value, str) and Path(value).stem:
+            return f"{Path(value).stem}_{action}"
+    return action
+
+
+def _serialize_output(stem: str, value: Any, output_dir: Path) -> Any:
+    """Best-effort JSON-safe conversion of one output; ``stem`` names saved audio."""
     import numpy as np
 
     from pymss.graph.core import AudioArtifact
@@ -106,12 +120,12 @@ def _serialize_output(name: str, value: Any, output_dir: Path) -> Any:
     if isinstance(value, AudioArtifact):
         from pymss.plugins.kit import materialize_audio, render_output
 
-        filename = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", str(name))[:48].rstrip(" .") or "output"
+        filename = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", str(stem))[:96].rstrip(" .") or "output"
         # Materialize the current float samples with their channel layout, then
         # publish atomically without replacing a previous operation's output.
         with materialize_audio(value) as temporary:
             path = render_output(
-                output_dir / f"operation_output_{filename}.wav",
+                output_dir / f"{filename}.wav",
                 lambda target: shutil.copyfile(temporary, target),
             )
         return {"kind": "audio_file", "path": str(path), "sampleRate": value.sample_rate}
@@ -126,10 +140,10 @@ def _serialize_output(name: str, value: Any, output_dir: Path) -> Any:
     if isinstance(value, np.ndarray):
         return {"kind": "array", "shape": list(value.shape), "dtype": str(value.dtype)}
     if isinstance(value, dict):
-        children = {k: _serialize_output(f"{name}_{k}", v, output_dir) for k, v in value.items()}
+        children = {k: _serialize_output(f"{stem}_{k}", v, output_dir) for k, v in value.items()}
         return {"kind": "object", "value": {k: child.get("value", child) for k, child in children.items()}}
     if isinstance(value, (list, tuple)):
-        children = [_serialize_output(f"{name}_{index}", item, output_dir) for index, item in enumerate(value)]
+        children = [_serialize_output(f"{stem}_{index}", item, output_dir) for index, item in enumerate(value)]
         return {"kind": "array", "value": [child.get("value", child) for child in children]}
     if isinstance(value, Path):
         return {"kind": "scalar", "value": str(value)}
@@ -209,8 +223,12 @@ def cmd_run_operation(payload: dict[str, Any]) -> int:
             params=params,
             context=OperationContext(workdir=str(output_dir), progress=_progress, **host_options),
         )
+        from pymss.graph.core import AudioArtifact
+
+        stem = _output_stem(operation_id, input_specs, raw_inputs)
+        audio_outputs = [name for name, value in result.items() if isinstance(value, AudioArtifact)]
         serialized = {
-            name: _serialize_output(name, value, output_dir)
+            name: _serialize_output(stem if audio_outputs == [name] else f"{stem}_{name}", value, output_dir)
             for name, value in result.items()
         }
         emit("operation_result", {
