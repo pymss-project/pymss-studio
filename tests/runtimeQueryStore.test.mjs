@@ -218,10 +218,14 @@ async function within(promise, label) {
   }
 }
 
+const accelerator = (backend, devices = [], extra = {}) => ({ backend, vendor: backend, available: true, devices, ...extra })
+const MPS = accelerator('mps')
+const MLX = accelerator('mlx')
+
 test('runtime changes reconcile incompatible device preferences and retain compatible choices', () => {
   setActivePinia(createPinia())
   const settings = useSettingsStore()
-  const cpu = { torchAvailable: true, torchBackend: 'cpu' }
+  const cpu = { torchAvailable: true, torchBackend: 'cpu', accelerators: [] }
   settings.defaultDevice = 'cuda:1'
   assert.deepEqual(settings.getRuntimeDeviceConfig(cpu), { device: 'auto', deviceIds: [0] })
   settings.reconcileRuntimeDevice(cpu)
@@ -230,19 +234,48 @@ test('runtime changes reconcile incompatible device preferences and retain compa
   settings.reconcileRuntimeDevice(cpu)
   assert.equal(settings.defaultDevice, 'cpu')
   settings.defaultDevice = 'cuda:1'
-  settings.reconcileRuntimeDevice({ torchAvailable: true, torchBackend: 'rocm' })
+  settings.reconcileRuntimeDevice({ torchAvailable: true, torchBackend: 'rocm', accelerators: [accelerator('rocm', [{ id: 0 }, { id: 1 }])] })
   assert.deepEqual(settings.getRuntimeDeviceConfig(), { device: 'cuda', deviceIds: [1] })
   settings.reconcileRuntimeDevice({ torchAvailable: false, torchBackend: 'missing' })
   assert.equal(settings.defaultDevice, 'cuda:1')
+  // A CUDA build whose GPU is momentarily unusable keeps the saved card.
+  settings.reconcileRuntimeDevice({ torchAvailable: true, torchBackend: 'cuda', accelerators: [accelerator('cuda', [], { available: false })] })
+  assert.equal(settings.defaultDevice, 'cuda:1')
   settings.defaultDevice = 'mps'
-  settings.reconcileRuntimeDevice({ ...cpu, mpsAvailable: true })
+  settings.reconcileRuntimeDevice({ ...cpu, mpsAvailable: true, accelerators: [MPS] })
   assert.equal(settings.defaultDevice, 'mps')
   settings.reconcileRuntimeDevice(cpu)
   assert.equal(settings.defaultDevice, 'auto')
   settings.defaultDevice = 'mlx'
-  settings.reconcileRuntimeDevice({ ...cpu, mlxAvailable: true })
+  settings.reconcileRuntimeDevice({ ...cpu, mlxAvailable: true, accelerators: [MLX] })
   assert.equal(settings.defaultDevice, 'mlx')
   settings.reconcileRuntimeDevice(cpu)
+  assert.equal(settings.defaultDevice, 'auto')
+  settings.$dispose()
+})
+
+test('vendor accelerators are offered per device and sent with their pymss device kind', () => {
+  setActivePinia(createPinia())
+  const settings = useSettingsStore()
+  const env = {
+    torchAvailable: true, torchBackend: 'cpu',
+    accelerators: [
+      accelerator('npu', [{ id: 0, name: 'Ascend910B', totalMemoryBytes: 64 * 1024 ** 3 }, { id: 1 }], { vendor: 'ascend' }),
+      { backend: 'musa', vendor: 'moore', available: false, devices: [], error: 'ImportError: libmusa.so' },
+    ],
+  }
+  const options = settings.deviceOptions(env)
+  assert.deepEqual(options.slice(2).map(option => [option.value, option.label]), [
+    ['npu:0', 'Ascend NPU 0: Ascend910B · 64.0 GB'],
+    ['npu:1', 'Ascend NPU 1'],
+  ])
+  settings.defaultDevice = 'npu:1'
+  settings.reconcileRuntimeDevice(env)
+  assert.deepEqual(settings.getRuntimeDeviceConfig(env), { device: 'npu', deviceIds: [1] })
+  // A domestic GPU behind torch's CUDA API keeps the cuda device and is named after its vendor.
+  const hygon = { torchAvailable: true, torchBackend: 'cuda', accelerators: [accelerator('cuda', [{ id: 0, name: 'K100' }], { vendor: 'hygon' })] }
+  assert.equal(settings.deviceOptions(hygon)[2].label, 'Hygon DCU 0: K100')
+  settings.reconcileRuntimeDevice(hygon)
   assert.equal(settings.defaultDevice, 'auto')
   settings.$dispose()
 })
@@ -250,14 +283,14 @@ test('runtime changes reconcile incompatible device preferences and retain compa
 test('a macOS MPS runtime offers MLX only when the MLX package is available', () => {
   setActivePinia(createPinia())
   const settings = useSettingsStore()
-  const env = { torchAvailable: true, torchBackend: 'cpu', mpsAvailable: true, mlxAvailable: false }
+  const env = { torchAvailable: true, torchBackend: 'cpu', mpsAvailable: true, mlxAvailable: false, accelerators: [MPS] }
   assert.equal(settings.deviceOptions(env).some(option => option.value === 'mlx'), false)
   assert.equal(settings.deviceOptions(env).some(option => option.value === 'mps'), true)
   settings.defaultDevice = 'mlx'
   assert.deepEqual(settings.getRuntimeDeviceConfig(env), { device: 'auto', deviceIds: [0] })
   settings.reconcileRuntimeDevice(env)
   assert.equal(settings.defaultDevice, 'auto')
-  const mlx = { ...env, mlxAvailable: true }
+  const mlx = { ...env, mlxAvailable: true, accelerators: [MLX, MPS] }
   assert.equal(settings.deviceOptions(mlx).some(option => option.value === 'mlx'), true)
   settings.defaultDevice = 'mlx'
   assert.deepEqual(settings.getRuntimeDeviceConfig(mlx), { device: 'mlx', deviceIds: [0] })
@@ -267,7 +300,7 @@ test('a macOS MPS runtime offers MLX only when the MLX package is available', ()
 test('the macOS MLX runtime still supports selecting CPU as an inference device', () => {
   setActivePinia(createPinia())
   const settings = useSettingsStore()
-  const env = { torchAvailable: true, torchBackend: 'cpu', mpsAvailable: true, mlxAvailable: true }
+  const env = { torchAvailable: true, torchBackend: 'cpu', mpsAvailable: true, mlxAvailable: true, accelerators: [MLX, MPS] }
   const devices = settings.deviceOptions(env).map(option => option.value)
   assert.ok(devices.includes('cpu'))
   assert.ok(devices.includes('mlx'))

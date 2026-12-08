@@ -59,7 +59,8 @@ export function createDemoRuntime(config: DemoConfig) {
       packages: { pymss: true, torch: !isMac, mlx: isMac }, packageVersions: { pymss: '2.1.8' }, pymssVersion: '2.1.8', coreUpdateSupported: false }] }
   const envInfo = { platform: config.platform, pythonVersion: '3.12', pymssAvailable: true, pymssVersion: '2.1.8',
     torchAvailable: !isMac, torchVersion: '2.5', torchBackend: backend, mlxAvailable: isMac, cudaAvailable: false,
-    cudaDeviceCount: 0, cudaDevices: [], mpsAvailable: false, ffmpegAvailable: true }
+    cudaDeviceCount: 0, cudaDevices: [], mpsAvailable: false, ffmpegAvailable: true,
+    accelerators: isMac ? [{ backend: 'mlx', vendor: 'mps', available: true, devices: [] }] : [] }
   function callback(handler?: (value: any) => void, once = false) {
     const id = sequence++
     callbacks.set(id, { handler, once })

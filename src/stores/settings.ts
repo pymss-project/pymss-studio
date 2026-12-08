@@ -30,6 +30,7 @@ import {
   normalizeConcurrentSeparations,
 } from '@/features/tasks/concurrency'
 import type { EnvInfo } from '@/stores/app'
+import { acceleratorLabel, availableAccelerators, isAcceleratorKind, workerDeviceForKind } from '@/utils/accelerators'
 import { normalizeBeginnerGuideProgress, type BeginnerGuideProgress } from '@/features/onboarding/guide'
 
 const studioLog = createLogger('ui.stores.settings')
@@ -228,12 +229,12 @@ export type AudioParams = {
 }
 
 /**
- * What the worker is told to run on. ROCm is deliberately absent: a ROCm torch build exposes
- * its GPUs through the same `cuda` device API, so it resolves to 'cuda' — sending 'rocm' would
- * fail inside pymss. See getRuntimeDeviceConfig().
+ * What the worker is told to run on: `auto`, `cpu`, or the device kind of an accelerator the runtime
+ * reports (`cuda`, `xpu`, `npu`, `musa`, `mps`, `mlx`, ...). ROCm never appears here: a ROCm torch
+ * build exposes its GPUs through the `cuda` device API. See getRuntimeDeviceConfig().
  */
 export type RuntimeDeviceConfig = {
-  device: 'auto' | 'cpu' | 'cuda' | 'mps' | 'mlx' | 'xpu'
+  device: string
   deviceIds: number[]
 }
 
@@ -241,18 +242,21 @@ export type RuntimeDeviceConfig = {
 export type DeviceOption = {
   label: string
   value: string
-  type: RuntimeDeviceConfig['device'] | 'rocm'
+  type: string
   deviceIds?: number[]
 }
 
+/**
+ * Keep a saved device choice while the runtime still provides its kind, even when the device is
+ * momentarily unusable, so a driver hiccup does not silently reset the preference.
+ */
 function compatibleRuntimeDeviceSelection(selected: string, env?: EnvInfo | null): string {
-  if (env?.torchAvailable !== true || !['cpu', 'cuda', 'rocm', 'xpu'].includes(env.torchBackend || '')) return selected
+  if (env?.torchAvailable !== true || !env.accelerators) return selected
   const kind = selected.split(':')[0]
-  if (kind === 'cuda' || kind === 'rocm') return env.torchBackend === 'cuda' || env.torchBackend === 'rocm' ? selected : 'auto'
-  if (kind === 'mps') return env.mpsAvailable ? selected : 'auto'
-  if (kind === 'mlx') return env.mlxAvailable ? selected : 'auto'
-  if (kind === 'xpu') return env.torchBackend === 'xpu' && env.xpuAvailable ? selected : 'auto'
-  return selected
+  if (kind === 'auto' || kind === 'cpu') return selected
+  // A ROCm build answers to both names: settings saved before ROCm had its own values used 'cuda'.
+  const kinds = kind === 'cuda' || kind === 'rocm' ? ['cuda', 'rocm'] : [kind]
+  return env.accelerators.some(accelerator => kinds.includes(accelerator.backend)) ? selected : 'auto'
 }
 
 export const useSettingsStore = defineStore('settings', () => {
@@ -514,73 +518,38 @@ export const useSettingsStore = defineStore('settings', () => {
       { label: 'Auto (优先使用可用显卡)', value: 'auto', type: 'auto' },
       { label: 'CPU', value: 'cpu', type: 'cpu', deviceIds: [0] },
     ]
-    // A ROCm build reports its GPUs through torch's cuda API, so they arrive in cudaDevices and
-    // only the naming differs. Each device still gets its own value: sharing one across cards
-    // would make every card past the first unselectable and pin inference to GPU 0.
-    const isRocm = env?.torchBackend === 'rocm'
-    const gpuKind = isRocm ? 'rocm' : 'cuda'
-    const gpuName = isRocm ? 'ROCm' : 'CUDA'
-    for (const gpu of env?.cudaDevices || []) {
-      const memory = gpu.totalMemoryBytes
-        ? ` · ${(gpu.totalMemoryBytes / 1024 / 1024 / 1024).toFixed(1)} GB`
-        : ''
-      options.push({
-        label: `${gpuName} ${gpu.id}: ${gpu.name}${memory}`,
-        value: `${gpuKind}:${gpu.id}`,
-        type: gpuKind,
-        deviceIds: [gpu.id],
-      })
-    }
-    // Enumeration can come back empty while the accelerator works; fall back to device count.
-    if (env?.cudaAvailable && !(env.cudaDevices || []).length) {
-      const count = Math.max(1, env.cudaDeviceCount || 1)
-      for (let id = 0; id < count; id += 1) {
-        options.push({ label: `${gpuName} ${id}`, value: `${gpuKind}:${id}`, type: gpuKind, deviceIds: [id] })
+    for (const accelerator of availableAccelerators(env)) {
+      const label = acceleratorLabel(accelerator)
+      // MPS and MLX address the whole Apple GPU and report no device ids.
+      if (!accelerator.devices.length) {
+        options.push({ label, value: accelerator.backend, type: accelerator.backend, deviceIds: [0] })
+        continue
+      }
+      // Every card gets its own value; sharing one would pin inference to the first card.
+      for (const device of accelerator.devices) {
+        const memory = device.totalMemoryBytes
+          ? ` · ${(device.totalMemoryBytes / 1024 / 1024 / 1024).toFixed(1)} GB`
+          : ''
+        options.push({
+          label: device.name ? `${label} ${device.id}: ${device.name}${memory}` : `${label} ${device.id}`,
+          value: `${accelerator.backend}:${device.id}`,
+          type: accelerator.backend,
+          deviceIds: [device.id],
+        })
       }
     }
-    for (const gpu of env?.xpuDevices || []) {
-      const memory = gpu.totalMemoryBytes
-        ? ` · ${(gpu.totalMemoryBytes / 1024 / 1024 / 1024).toFixed(1)} GB`
-        : ''
-      options.push({
-        label: `XPU ${gpu.id}: ${gpu.name}${memory}`,
-        value: `xpu:${gpu.id}`,
-        type: 'xpu',
-        deviceIds: [gpu.id],
-      })
-    }
-    if (env?.xpuAvailable && !(env.xpuDevices || []).length) {
-      const count = Math.max(1, env.xpuDeviceCount || 1)
-      for (let id = 0; id < count; id += 1) {
-        options.push({ label: `XPU ${id}`, value: `xpu:${id}`, type: 'xpu', deviceIds: [id] })
-      }
-    }
-    if (env?.mlxAvailable) options.push({ label: 'Apple MLX', value: 'mlx', type: 'mlx', deviceIds: [0] })
-    if (env?.mpsAvailable) options.push({ label: 'Apple MPS', value: 'mps', type: 'mps', deviceIds: [0] })
     return options
   }
 
   function getRuntimeDeviceConfig(env?: EnvInfo | null): RuntimeDeviceConfig {
     const selected = compatibleRuntimeDeviceSelection(defaultDevice.value, env)
-    // Both prefixes resolve to 'cuda' — that is the device API a ROCm torch build speaks.
-    const gpuPrefix = ['cuda:', 'rocm:'].find((prefix) => selected.startsWith(prefix))
-    if (gpuPrefix) {
-      const id = parseInt(selected.slice(gpuPrefix.length), 10)
-      return { device: 'cuda', deviceIds: Number.isFinite(id) ? [id] : [0] }
-    }
-    // Bare 'rocm' is what settings saved before ROCm gained per-device values.
-    if (selected === 'cuda' || selected === 'rocm') return { device: 'cuda', deviceIds: [0] }
-    if (selected === 'xpu' || selected.startsWith('xpu:')) {
-      const id = selected.startsWith('xpu:') ? parseInt(selected.slice('xpu:'.length), 10) : 0
-      return { device: 'xpu', deviceIds: Number.isFinite(id) ? [id] : [0] }
-    }
-    if (selected === 'auto' && env?.mlxAvailable) {
-      return { device: 'mlx', deviceIds: [0] }
-    }
-    if (selected === 'cpu' || selected === 'mps' || selected === 'mlx' || selected === 'auto') {
-      return { device: selected, deviceIds: [0] }
-    }
-    return { device: 'auto', deviceIds: [0] }
+    const [kind, rawId] = selected.split(':')
+    if (kind === 'auto') return { device: env?.mlxAvailable ? 'mlx' : 'auto', deviceIds: [0] }
+    if (kind === 'cpu' || kind === 'mps' || kind === 'mlx') return { device: kind, deviceIds: [0] }
+    if (!isAcceleratorKind(kind, env)) return { device: 'auto', deviceIds: [0] }
+    // A bare kind ('cuda', 'rocm', 'xpu') is what settings saved before per-device values.
+    const id = rawId === undefined ? 0 : Number.parseInt(rawId, 10)
+    return { device: workerDeviceForKind(kind), deviceIds: [Number.isFinite(id) && id >= 0 ? id : 0] }
   }
 
   function reconcileRuntimeDevice(env?: EnvInfo | null) {

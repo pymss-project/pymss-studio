@@ -1,4 +1,5 @@
 import type { EnvInfo, RuntimeInfo, WorkerEventConnectionStatus } from '../stores/app.ts'
+import { acceleratorProbeError, acceleratorSummary, availableAccelerators } from './accelerators.ts'
 import type { OptionalPackageStatus } from '../features/runtime-packages/optionalRuntimePackage.ts'
 import type { PluginDiagnosticSnapshot } from '../features/diagnostics/pluginDiagnostics.ts'
 
@@ -63,24 +64,15 @@ export function buildDiagnosticChecks(input: {
     detail: probeError || undefined, hint: 'debug.hintRuntime', action: 'runtime',
   })
 
-  const acceleratorError = env?.cudaAvailableError || env?.cudaDeviceCountError || env?.cudaDeviceNamesError
+  const acceleratorError = env?.cudaAvailableError || env?.cudaDeviceCountError || env?.cudaDeviceNamesError || acceleratorProbeError(env)
   const backend = env?.torchBackend || runtime?.torchBackend
-  const hasDeviceProbe = [env?.cudaAvailable, env?.xpuAvailable, env?.mpsAvailable, env?.mlxAvailable].some(value => typeof value === 'boolean')
-  const accelerated = hasDeviceProbe
-    ? Boolean(env?.cudaAvailable || env?.xpuAvailable || env?.mpsAvailable || env?.mlxAvailable)
-    : runtime?.acceleratorAvailable
+  const hasDeviceProbe = Array.isArray(env?.accelerators)
+  const usable = availableAccelerators(env)
+  const accelerated = hasDeviceProbe ? usable.length > 0 : runtime?.acceleratorAvailable
   const acceleratorKnown = hasDeviceProbe || typeof runtime?.acceleratorAvailable === 'boolean' || backend === 'cpu'
   const acceleratorValue = !accelerated
     ? (acceleratorKnown ? 'CPU' : undefined)
-    : env?.cudaAvailable
-      ? String(backend || 'CUDA').toUpperCase()
-      : env?.xpuAvailable
-        ? `XPU (${env.xpuDeviceCount || env.xpuDevices?.length || 0})`
-        : env?.mlxAvailable
-          ? 'MLX'
-          : env?.mpsAvailable
-            ? 'MPS'
-            : String(backend || 'CUDA').toUpperCase()
+    : usable[0] ? acceleratorSummary(usable[0]) : String(backend || 'CUDA').toUpperCase()
   checks.push({
     key: 'accelerator', group: 'runtime', label: 'debug.checkAccelerator',
     state: acceleratorError ? 'warn' : accelerated ? 'ok' : !acceleratorKnown ? 'unknown' : backend === 'cpu' ? 'ok' : 'warn',

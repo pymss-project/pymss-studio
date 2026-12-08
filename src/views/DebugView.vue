@@ -31,6 +31,7 @@ import { buildUpdateDiagnosticSnapshot } from '@/utils/updateDiagnostics'
 import { useOptionalRuntimePackage } from '@/features/runtime-packages/optionalRuntimePackage'
 import { buildDiagnosticChecks, isDiagnosticIssueEvent, summarizeDiagnosticChecks, type DiagnosticState } from '@/utils/diagnostics'
 import { detectRuntimePlatform } from '@/utils/runtime'
+import { acceleratorLabel, availableAccelerators } from '@/utils/accelerators'
 import { isTauriRuntime } from '@/utils/appStore'
 import TaskLogConsole from '@/components/TaskLogConsole.vue'
 import PluginSourcePanel from '@/components/debug/PluginSourcePanel.vue'
@@ -635,8 +636,7 @@ function currentCatalogDownloadUrl(relpath: unknown) {
 }
 const runningDownloadTasks = computed(() => Object.values(downloadTasks.value).filter((item) => ['preparing', 'downloading'].includes(item.status)))
 const runtimeDevice = computed(() => settings.getRuntimeDeviceConfig(app.envInfo))
-const cudaDevices = computed(() => env.value?.cudaDevices || [])
-const xpuDevices = computed(() => env.value?.xpuDevices || [])
+const indexedAccelerators = computed(() => availableAccelerators(env.value).filter(accelerator => accelerator.devices.length))
 const runtimeRows = computed(() => [
   { label: t('settings.workerVersion'), value: env.value?.workerVersion },
   { label: 'pymss-core', value: app.runtimeInfo?.pymssCoreVersion },
@@ -1725,19 +1725,11 @@ onBeforeUnmount(() => {
             <code>{{ row.value || '-' }}</code>
           </div>
         </div>
-        <div v-if="cudaDevices.length" class="cuda-list">
-          <h3>{{ t('debug.cudaDevices') }}</h3>
-          <div v-for="gpu in cudaDevices" :key="gpu.id" class="cuda-row">
-            <span>CUDA {{ gpu.id }}</span>
-            <strong>{{ gpu.name }}</strong>
-            <code v-if="gpu.totalMemoryBytes">{{ formatBytes(gpu.totalMemoryBytes) }}</code>
-          </div>
-        </div>
-        <div v-if="xpuDevices.length" class="cuda-list">
-          <h3>{{ t('debug.xpuDevices') }}</h3>
-          <div v-for="gpu in xpuDevices" :key="gpu.id" class="cuda-row">
-            <span>XPU {{ gpu.id }}</span>
-            <strong>{{ gpu.name }}</strong>
+        <div v-for="accelerator in indexedAccelerators" :key="accelerator.backend" class="cuda-list">
+          <h3>{{ t('debug.acceleratorDevices', { name: acceleratorLabel(accelerator) }) }}</h3>
+          <div v-for="gpu in accelerator.devices" :key="gpu.id" class="cuda-row">
+            <span>{{ acceleratorLabel(accelerator) }} {{ gpu.id }}</span>
+            <strong>{{ gpu.name || '-' }}</strong>
             <code v-if="gpu.totalMemoryBytes">{{ formatBytes(gpu.totalMemoryBytes) }}</code>
           </div>
         </div>

@@ -16,6 +16,7 @@ import {
 } from '@vicons/ionicons5'
 import { WORKFLOW_NODE_STATUS_KEYS, type WorkflowNodeState } from '@/workflows/workbench'
 import WorkflowNodeLog from '@/components/workflow/WorkflowNodeLog.vue'
+import { workflowDeviceOptions } from '@/utils/accelerators'
 import type { WorkflowNodeLogs } from '@/workflows/nodeLogs'
 import WorkflowInferenceParameters from '@/components/workflow/WorkflowInferenceParameters.vue'
 import type { ModelEntry } from '@/stores/model'
@@ -63,6 +64,7 @@ import {
 } from '@/utils/simpleWorkflowEditor'
 
 const draft = defineModel<SimpleDraft>('draft', { required: true })
+const deviceOptions = computed(() => workflowDeviceOptions(draft.value.defaultDevice))
 const name = defineModel<string>('name', { required: true })
 
 // Keep long model/source names readable independently of the canvas zoom.
@@ -1558,7 +1560,7 @@ onBeforeUnmount(() => {
 
     <n-modal :aria-label="t('workflows.settingsAction')" v-model:show="showWorkflowSettings" preset="card" :title="t('workflows.settingsAction')" class="simple-workflow-settings-modal" style="width: min(440px, calc(100vw - 32px))">
       <div class="simple-node-editor__defaults">
-        <label><span>{{ t('workflows.defaultDevice') }}</span><AppSelect :aria-label="t('workflows.defaultDevice')" :ref="(instance: unknown) => setSelectInstance('default-device', instance)" v-model:value="draft.defaultDevice" :disabled="readonly" size="small" :options="[{ label: 'Auto', value: 'auto' }, { label: 'CPU', value: 'cpu' }, { label: 'CUDA', value: 'cuda' }, { label: 'XPU', value: 'xpu' }, { label: 'MPS', value: 'mps' }, { label: 'MLX', value: 'mlx' }]" /></label>
+        <label><span>{{ t('workflows.defaultDevice') }}</span><AppSelect :aria-label="t('workflows.defaultDevice')" :ref="(instance: unknown) => setSelectInstance('default-device', instance)" v-model:value="draft.defaultDevice" :disabled="readonly" size="small" :options="deviceOptions" /></label>
         <label><span>{{ t('workflows.defaultFormat') }}</span><AppSelect :aria-label="t('workflows.defaultFormat')" :ref="(instance: unknown) => setSelectInstance('default-format', instance)" v-model:value="draft.defaultFormat" :disabled="readonly" size="small" :options="[{ label: 'WAV', value: 'wav' }, { label: 'FLAC', value: 'flac' }, { label: 'MP3', value: 'mp3' }, { label: 'M4A', value: 'm4a' }]" /></label>
         <label v-if="draft.defaultFormat === 'wav'">
           <span>{{ t('audio.wavBitDepth') }}</span>

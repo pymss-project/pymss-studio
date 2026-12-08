@@ -5,6 +5,7 @@ import { computed, ref, watch } from 'vue'
 import { invoke } from '@tauri-apps/api/core'
 import { createRuntimeQueryQueue, createRuntimeReadCache } from '@/utils/runtimeQueries'
 import { activeRuntimeEnvironment, rocmStableDeviceIds, supportsRuntimeCoreUpdate, supportsRuntimeManagement } from '@/utils/runtime'
+import { acceleratorSummary, availableAccelerators } from '@/utils/accelerators'
 import { runtimeOperationError, type RuntimeOperationError } from '@/utils/runtimeErrors'
 import { isTauriRuntime } from '@/utils/appStore'
 import { registerWindowCloseGuard } from '@/utils/windowCloseGuards'
@@ -41,6 +42,7 @@ export type EnvInfo = {
   xpuDeviceCountError?: string | null
   xpuDeviceNamesError?: string | null
   mlxAvailable?: boolean
+  accelerators?: AcceleratorInfo[]
   avAvailable?: boolean
   librosaAvailable?: boolean
 }
@@ -220,6 +222,27 @@ export type XpuDeviceInfo = {
   totalMemoryBytes?: number
 }
 
+/** One device of an accelerator. The name or memory size can be missing when the driver does not report it. */
+export type AcceleratorDeviceInfo = {
+  id: number
+  name?: string
+  totalMemoryBytes?: number
+}
+
+/**
+ * An inference accelerator found in the active runtime. `backend` is the device kind Studio selects
+ * (`cuda`, `rocm`, `xpu`, `npu`, `musa`, `mlx`, ...); `vendor` names the hardware behind it, which
+ * differs from the backend when a vendor stack drives its GPUs through torch's CUDA API.
+ * MPS and MLX are not indexed and report no devices.
+ */
+export type AcceleratorInfo = {
+  backend: string
+  vendor: string
+  available: boolean
+  devices: AcceleratorDeviceInfo[]
+  error?: string
+}
+
 export type DiagnosticLevel = 'ok' | 'warn' | 'error'
 export type DiagnosticItem = {
   key: string
@@ -299,6 +322,7 @@ export const useAppStore = defineStore('app', () => {
   const diagnostics = computed<DiagnosticItem[]>(() => {
     const env = envInfo.value
     if (!env) return []
+    const accelerator = availableAccelerators(env)[0]
     return [
       {
         key: 'python',
@@ -323,20 +347,10 @@ export const useAppStore = defineStore('app', () => {
       },
       {
         key: 'accelerator',
-        level: env.cudaAvailable || env.xpuAvailable || env.mpsAvailable || env.mlxAvailable ? 'ok' : 'warn',
+        level: accelerator ? 'ok' : 'warn',
         label: 'Accelerator',
-        value: env.cudaAvailable
-          ? `${env.torchBackend === 'rocm' ? 'ROCm' : 'CUDA'} (${env.cudaDeviceCount || 0})`
-          : env.xpuAvailable
-            ? `XPU (${env.xpuDeviceCount || 0})`
-            : env.mlxAvailable
-              ? 'MLX'
-              : env.mpsAvailable
-                ? 'MPS'
-                : 'CPU only',
-        detail: env.cudaAvailable || env.xpuAvailable || env.mpsAvailable || env.mlxAvailable
-          ? undefined
-          : 'No hardware accelerator detected. Separation still works, but can be slower.',
+        value: accelerator ? acceleratorSummary(accelerator) : 'CPU only',
+        detail: accelerator ? undefined : 'No hardware accelerator detected. Separation still works, but can be slower.',
       },
       {
         key: 'av',

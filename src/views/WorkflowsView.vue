@@ -49,6 +49,7 @@ import { litegraphToComfy } from '@/litegraph/graphAdapter'
 import { buildComfyWorkflowExport, ComfyParameterExportError } from '@/workflows/comfyExport'
 import { createWorkflowMetadata, legacyWorkflowDescription, parseWorkflowFile, resolveWorkflowDescription, serializeWorkflowFile, type WorkflowMetadata } from '@/workflows/metadata'
 import { isTauriRuntime } from '@/utils/appStore'
+import { workflowDeviceOptions } from '@/utils/accelerators'
 import {
   countWorkflowSaveOutputs,
   getWorkflowDefinitionIssue,
@@ -116,14 +117,6 @@ const pendingWorkflowDefaults = new Map<string, WorkflowDefaultsPatch>()
 const workflowDefaultsQueue: string[] = []
 let unmounted = false
 
-const deviceOptions = [
-  { label: 'Auto', value: 'auto' },
-  { label: 'CPU', value: 'cpu' },
-  { label: 'CUDA', value: 'cuda' },
-  { label: 'XPU', value: 'xpu' },
-  { label: 'MPS', value: 'mps' },
-  { label: 'MLX', value: 'mlx' },
-]
 const formatOptions = [
   { label: 'WAV', value: 'wav' },
   { label: 'FLAC', value: 'flac' },
@@ -307,6 +300,7 @@ const selectedDraft = computed(() =>
 const selectedSummary = computed((): { error: string } | null =>
   selectedWorkflow.value ? { error: workflowDefinitionError(selectedWorkflow.value.definition) } : null)
 type WorkflowModelItem = { name: string; entry: ModelEntry | null; downloaded: boolean }
+const deviceOptions = computed(() => workflowDeviceOptions(selectedDraft.value?.defaultDevice))
 
 function workflowModelEntry(name: string) {
   return model.models.find(item => item.name === name)

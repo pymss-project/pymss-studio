@@ -4,7 +4,7 @@ import type { PluginDiagnosticSnapshot } from '../src/features/diagnostics/plugi
 import { buildDiagnosticChecks, isDiagnosticIssueEvent, summarizeDiagnosticChecks } from '../src/utils/diagnostics.ts'
 
 const ready = {
-  env: { pythonVersion: '3.12.10', pymssAvailable: true, torchAvailable: true, torchBackend: 'cpu', cudaAvailable: false, avAvailable: true, librosaAvailable: true, customModelsSupported: true },
+  env: { pythonVersion: '3.12.10', pymssAvailable: true, torchAvailable: true, torchBackend: 'cpu', cudaAvailable: false, accelerators: [], avAvailable: true, librosaAvailable: true, customModelsSupported: true },
   runtime: { ready: true, torchBackend: 'cpu', pymssGraphAvailable: true, packages: { audioread: true } },
   connection: 'connected' as const,
   isMac: false,
