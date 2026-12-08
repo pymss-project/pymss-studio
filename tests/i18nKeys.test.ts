@@ -31,6 +31,9 @@ const DYNAMIC_KEY_PREFIXES = [
   'settings.runtimeGpuStage_',
   'settings.runtimeGpuOperator_',
   'settings.runtimeGpuCheck_',
+  // Registered environments translate install stage and worker error codes.
+  'settings.externalRuntime.stages.',
+  'settings.externalRuntime.errors.',
   'nav.',
   'workflows.advancedEditor.categories.',
   'workflows.advancedEditor.nodes.',

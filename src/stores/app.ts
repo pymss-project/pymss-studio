@@ -196,6 +196,31 @@ export type InstalledRuntime = RuntimeProfileState & {
   /** Whether the pymss graph API required by advanced workflows is importable. */
   pymssGraphAvailable?: boolean | null
   coreUpdateSupported?: boolean
+  /** Registered external environments only. */
+  initScript?: string | null
+  environmentVariables?: string[]
+  accelerators?: AcceleratorInfo[]
+  registeredAt?: string
+  updatedAt?: string
+}
+
+/** Result of checking a Python environment before it is registered. */
+export type ExternalRuntimeProbe = {
+  pythonPath: string
+  initScript?: string | null
+  pythonVersion?: string
+  torchVersion?: string | null
+  torchBackend?: string
+  torchError?: string | null
+  pipAvailable?: boolean
+  accelerators?: AcceleratorInfo[]
+  packageVersions?: Record<string, string | null>
+  environmentVariables?: string[]
+  initScriptOutput?: string | null
+  /** Unmet requirements: pythonVersion, torchMissing, torchError, torchVersion, pipMissing. */
+  issues: string[]
+  compatible: boolean
+  error?: { code: string; message: string; detail?: string | null }
 }
 
 export type RuntimeCoreVersions = {
@@ -308,6 +333,12 @@ export const useAppStore = defineStore('app', () => {
   const runtimeCoreUpdateStage = ref('')
   const corePlanWaiters = new Map<string, { resolve: (plan: RuntimeCorePlan) => void; reject: (error: Error) => void }>()
   let preparedRuntimeCorePlanId: string | null = null
+  const externalRuntimeTaskId = ref<string | null>(null)
+  const externalRuntimeStatus = ref<'idle' | 'running' | 'success' | 'error'>('idle')
+  const externalRuntimeStage = ref('')
+  const externalRuntimeMessage = ref('')
+  const externalRuntimeError = ref<RuntimeOperationError | null>(null)
+  const externalRuntimeRequest = ref<{ pythonPath: string; initScript: string } | null>(null)
   const runtimeEnvSizes = ref<Record<string, number>>({})
   const runtimeRollbackBytes = ref<number | null>(null)
   const runtimeEnvSizesLoading = ref(false)
@@ -727,6 +758,68 @@ export const useAppStore = defineStore('app', () => {
       : typeof navigator !== 'undefined' && /^win/i.test(navigator.platform)
   })
 
+  /** Registered environments are offered on Linux, and elsewhere in developer mode. */
+  const externalRuntimeSupported = computed(() => {
+    if (!isTauriRuntime()) return false
+    const platform = String(runtimeInfo.value?.platform || envInfo.value?.platform || '').toLowerCase()
+    return platform.startsWith('linux') || settings.developerMode
+  })
+  const externalRuntime = computed(() => runtimeInfo.value?.installedEnvironments?.find(entry => entry.backend === 'external'))
+  const externalRuntimeActive = computed(() => String(runtimeInfo.value?.installedBackend || '') === 'external')
+
+  async function probeExternalRuntime(pythonPath: string, initScript: string) {
+    return runRuntimeQuery(() => invoke<ExternalRuntimeProbe>('probe_external_runtime', {
+      payload: { pythonPath, ...(initScript ? { initScript } : {}) },
+    }))
+  }
+
+  async function installExternalRuntime(pythonPath: string, initScript: string, mirror = 'auto', locale = '') {
+    const taskId = `external_runtime_${crypto.randomUUID()}`
+    externalRuntimeTaskId.value = taskId
+    externalRuntimeRequest.value = { pythonPath, initScript }
+    externalRuntimeStatus.value = 'running'
+    externalRuntimeStage.value = ''
+    externalRuntimeMessage.value = ''
+    externalRuntimeError.value = null
+    try {
+      await startRuntimeBackground('start_external_runtime_install', taskId, {
+        taskId, pythonPath, ...(initScript ? { initScript } : {}), mirror, locale, channel: settings.updateChannel,
+      }, 'external_runtime_installed')
+    } catch (error) {
+      if (externalRuntimeTaskId.value === taskId) {
+        externalRuntimeStatus.value = 'error'
+        externalRuntimeError.value = runtimeOperationError(error)
+        externalRuntimeTaskId.value = null
+      }
+      throw error
+    }
+    return taskId
+  }
+
+  function clearExternalRuntimeResult() {
+    if (externalRuntimeStatus.value === 'running') return
+    externalRuntimeStatus.value = 'idle'
+    externalRuntimeStage.value = ''
+    externalRuntimeMessage.value = ''
+    externalRuntimeError.value = null
+  }
+
+  async function refreshAfterExternalRuntimeChange() {
+    await Promise.allSettled([checkRuntimeInfo(), checkEnv(), refreshModelsAfterRuntimeChange()])
+  }
+
+  async function activateExternalRuntime() {
+    await mutateRuntime(() => invoke('activate_runtime', { payload: { backend: 'external' } }))
+    runtimeGpuProbeReport.value = null
+    await refreshAfterExternalRuntimeChange()
+  }
+
+  async function removeExternalRuntime() {
+    await mutateRuntime(() => invoke('remove_external_runtime'))
+    clearExternalRuntimeResult()
+    await refreshAfterExternalRuntimeChange()
+  }
+
   function requireRuntimeManagement() {
     if (!runtimeManagementSupported.value) throw new Error('Runtime management is only available on Windows and Linux.')
   }
@@ -1044,6 +1137,32 @@ export const useAppStore = defineStore('app', () => {
       }
       return
     }
+    if (externalRuntimeTaskId.value && taskId === externalRuntimeTaskId.value) {
+      if (event.type === 'external_runtime_installed') {
+        externalRuntimeStatus.value = 'success'
+        externalRuntimeTaskId.value = null
+        externalRuntimeStage.value = ''
+        externalRuntimeMessage.value = ''
+        runtimeGpuProbeReport.value = null
+        runtimeCoreVersions.value = null
+        void refreshAfterExternalRuntimeChange().then(() => loadRuntimeCoreVersions()).catch((error) => {
+          studioLog.warn('Failed to refresh runtime details after registering an environment', error)
+        })
+      } else if (event.type === 'external_runtime_stage') {
+        externalRuntimeStage.value = event.payload?.stage || ''
+        externalRuntimeMessage.value = ''
+      } else if (event.type === 'external_runtime_log') {
+        externalRuntimeMessage.value = event.payload?.message || ''
+      } else if (event.type === 'error' || event.type === 'task_cancelled') {
+        externalRuntimeStatus.value = 'error'
+        externalRuntimeError.value = runtimeOperationError(event.type === 'error'
+          ? event.payload
+          : { code: 'TASK_CANCELLED', message: 'Runtime operation cancelled' })
+        externalRuntimeTaskId.value = null
+        void checkRuntimeInfo().catch(() => {})
+      }
+      return
+    }
     if (runtimeMaintenanceTaskId.value && taskId === runtimeMaintenanceTaskId.value) {
       if (event.type === 'runtime_rollback_finished') {
         runtimeMaintenanceStatus.value = 'success'
@@ -1212,6 +1331,10 @@ export const useAppStore = defineStore('app', () => {
     runtimeCoreUpdateStage,
     prepareRuntimeCoreUpdate,
     discardRuntimeCorePlan,
+    externalRuntimeSupported, externalRuntime, externalRuntimeActive,
+    externalRuntimeTaskId, externalRuntimeStatus, externalRuntimeStage, externalRuntimeMessage, externalRuntimeError,
+    externalRuntimeRequest, probeExternalRuntime, installExternalRuntime, activateExternalRuntime, removeExternalRuntime,
+    clearExternalRuntimeResult,
     runtimeEnvSizes,
     runtimeRollbackBytes,
     runtimeEnvSizesLoading,
