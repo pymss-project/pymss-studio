@@ -3384,6 +3384,7 @@
     "clearInput": "Clear selected file",
     "acceptedFormats": "Supported formats: {formats}",
     "unsupportedFile": "This file type is not supported. Supported formats: {formats}",
+    "unsupportedInputFile": "Unsupported file type for {name}",
     "parameters": "Parameters",
     "resetDefaults": "Restore defaults",
     "outputDirectory": "Output folder",

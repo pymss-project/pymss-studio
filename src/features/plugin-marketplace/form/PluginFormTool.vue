@@ -52,8 +52,9 @@ const ERROR_KEYS = {
 const root = ref<HTMLElement | null>(null)
 const operationId = ref(props.view.operations[0])
 const descriptions = shallowRef(new Map<string, OperationDescription>())
-const loading = ref(false)
-const definitionError = ref('')
+// Description requests and their failures belong to one operation each.
+const pendingDescriptions = ref(new Set<string>())
+const definitionErrors = ref<Record<string, string>>({})
 const notice = ref('')
 const valuesByOperation = ref<Record<string, Record<string, unknown>>>({})
 // Inputs are keyed by port name, so a selected file carries over between operations.
@@ -79,8 +80,7 @@ let activeTask: ReturnType<typeof tasks.start> | null = null
 let storedValues: StoredState['values'] = {}
 let restored = false
 let disposed = false
-let describeGeneration = 0
-let describing: string | null = null
+const describeGenerations = new Map<string, number>()
 let saveTimer: ReturnType<typeof setTimeout> | undefined
 let elapsedTimer: ReturnType<typeof setInterval> | undefined
 let unlistenDrop: (() => void) | undefined
@@ -92,6 +92,8 @@ const form = computed(() => description.value
   ? buildOperationForm(description.value, pluginFieldLocale(props.locales, locale.value, operationId.value))
   : null)
 const values = computed(() => valuesByOperation.value[operationId.value] || {})
+const loading = computed(() => pendingDescriptions.value.has(operationId.value))
+const definitionError = computed(() => definitionErrors.value[operationId.value] || '')
 const errors = computed(() => form.value ? formErrors(form.value, values.value) : {})
 const locked = computed(() => running.value || picking.value)
 const percentage = computed(() => progress.value === null ? null : Math.round(progress.value * 100))
@@ -102,11 +104,13 @@ const runBlocker = computed(() => {
   if (!current || current.unsupported) return ''
   const missing = current.inputs.find(input => !inputs.value[input.name]?.trim())
   if (missing) return t('pluginForm.missingInput', { name: inputLabel(missing) })
+  const rejected = current.inputs.find(input => !acceptsPath(input, inputs.value[input.name].trim()))
+  if (rejected) return t('pluginForm.unsupportedInputFile', { name: inputLabel(rejected) })
   return Object.keys(errors.value).length && submitted.value ? t('pluginForm.fixParameters') : ''
 })
 // Parameter errors do not disable Run: submitting highlights every field that needs attention.
 const ready = computed(() => Boolean(form.value) && !locked.value && !loading.value && !form.value!.unsupported
-  && form.value!.inputs.every(input => Boolean(inputs.value[input.name]?.trim())))
+  && form.value!.inputs.every(input => Boolean(inputs.value[input.name]?.trim()) && acceptsPath(input, inputs.value[input.name].trim())))
 const result = computed(() => outcome.value?.status === 'completed' && form.value
   ? summarizeOutputs(form.value, outcome.value.outputs) : null)
 const resultFiles = computed<StemOutput[]>(() => (result.value?.files || []).map(file => ({
@@ -124,6 +128,12 @@ function inputLabel(input: FormInput) {
 }
 function outputLabel(name: string) {
   return form.value?.outputs.find(output => output.name === name)?.label || humanizeName(name)
+}
+// Typed paths and files kept from another operation are checked like dropped files.
+function inputError(input: FormInput) {
+  const path = inputs.value[input.name]?.trim()
+  return inputErrors.value[input.name]
+    || (path && !acceptsPath(input, path) ? t('pluginForm.unsupportedFile', { formats: formatsLabel(input) }) : '')
 }
 function formatsLabel(input: FormInput) {
   return acceptedExtensions(input).map(extension => extension.toUpperCase()).join(', ')
@@ -163,15 +173,31 @@ function resetDefaults() {
   submitted.value = false
 }
 
+function setPending(operation: string, pending: boolean) {
+  const next = new Set(pendingDescriptions.value)
+  if (pending) next.add(operation)
+  else next.delete(operation)
+  pendingDescriptions.value = next
+}
+
+function setDefinitionError(operation: string, text: string) {
+  const next = { ...definitionErrors.value }
+  if (text) next[operation] = text
+  else delete next[operation]
+  definitionErrors.value = next
+}
+
 async function describe(operation: string, refresh = false) {
-  if (!refresh && (descriptions.value.has(operation) || describing === operation)) return
-  const generation = ++describeGeneration
-  describing = operation
-  definitionError.value = ''
-  loading.value = true
+  if (!refresh && (descriptions.value.has(operation) || pendingDescriptions.value.has(operation))) return
+  // A refresh supersedes an earlier request for the same operation.
+  const generation = (describeGenerations.get(operation) || 0) + 1
+  describeGenerations.set(operation, generation)
+  const isLatest = () => !disposed && describeGenerations.get(operation) === generation
+  setDefinitionError(operation, '')
+  setPending(operation, true)
   try {
     const value = await invoke<unknown>('describe_operation', { payload: { operation, ...(refresh ? { refresh: true } : {}) } })
-    if (disposed || generation !== describeGeneration) return
+    if (!isLatest()) return
     if (!isOperationDescription(value, operation)) throw new Error(t('pluginForm.invalidDefinition'))
     descriptions.value = new Map(descriptions.value).set(operation, value)
     const built = buildOperationForm(value)
@@ -180,12 +206,9 @@ async function describe(operation: string, refresh = false) {
     const current = valuesByOperation.value[operation] ?? storedValues?.[operation]
     valuesByOperation.value = { ...valuesByOperation.value, [operation]: restoreValues(built, current) }
   } catch (failure) {
-    if (!disposed && generation === describeGeneration) definitionError.value = t('pluginForm.definitionFailed', { message: failureText(failure) })
+    if (isLatest()) setDefinitionError(operation, t('pluginForm.definitionFailed', { message: failureText(failure) }))
   } finally {
-    if (!disposed && generation === describeGeneration) {
-      loading.value = false
-      describing = null
-    }
+    if (isLatest()) setPending(operation, false)
   }
 }
 
@@ -425,7 +448,7 @@ onBeforeUnmount(() => {
           <div class="plugin-form-path">
             <n-input :input-props="{ id: `plugin-form-input-${view.id}-${input.name}` }" :value="inputs[input.name] ?? ''" :disabled="locked"
               :placeholder="t(input.kind === 'audio' ? 'pluginForm.chooseAudio' : 'pluginForm.chooseFile')"
-              :status="inputErrors[input.name] ? 'error' : undefined" @update:value="(value: string) => setInput(input.name, value)">
+              :status="inputError(input) ? 'error' : undefined" @update:value="(value: string) => setInput(input.name, value)">
               <template v-if="inputs[input.name]" #suffix>
                 <n-button text :disabled="locked" :aria-label="t('pluginForm.clearInput')" :title="t('pluginForm.clearInput')" @click="setInput(input.name, '')">
                   <template #icon><n-icon :component="CloseOutline" /></template>
@@ -436,7 +459,7 @@ onBeforeUnmount(() => {
               <template #icon><n-icon :component="FolderOpenOutline" /></template>{{ t('common.browse') }}
             </n-button>
           </div>
-          <small v-if="inputErrors[input.name]" class="plugin-form-error" role="alert">{{ inputErrors[input.name] }}</small>
+          <small v-if="inputError(input)" class="plugin-form-error" role="alert">{{ inputError(input) }}</small>
           <small v-else-if="input.description" class="plugin-form-hint">{{ input.description }}</small>
           <small v-else-if="acceptedExtensions(input).length" class="plugin-form-hint">{{ t('pluginForm.acceptedFormats', { formats: formatsLabel(input) }) }}</small>
         </div>

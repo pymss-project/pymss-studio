@@ -142,9 +142,16 @@ def _primary_operation(plugin: Path) -> str | None:
     views = metadata.get("views", [])
     primary = next((view.get("operation") for view in views if isinstance(view, dict) and view.get("id") == "tool"), None) \
         if isinstance(views, list) else None
-    forms = metadata.get("form_operations")
+    if primary:
+        return primary
     # A form-only plugin presents its first form operation as its main tool.
-    return primary or (forms[0] if isinstance(forms, list) and forms and isinstance(forms[0], str) else None)
+    # Read the declaration directly: this runs inside plugin management calls.
+    try:
+        declaration = tomllib.loads((plugin / "pyproject.toml").read_text(encoding="utf-8"))["tool"]["pymss"]["plugin"]
+        form = _form_view(metadata, _operation_ids(declaration), str(declaration.get("id") or plugin.name))
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return None
+    return form["operations"][0] if form else None
 
 
 def _component_paths(plugin: Path) -> list[Path]:
@@ -905,10 +912,9 @@ def _inventory(root: Path, *, verify: bool = False, default_policy: str | None =
                     error_kind = "dependency"
         presentation = _presentation(metadata)
         for view in contributions.get("views", []):
-            if view["kind"] != "page":
-                continue
             try:
-                stat = Path(view["entryPath"]).stat()
+                # Forms are described by the manifest; pages also by their entry file.
+                stat = Path(view["entryPath"] if view["kind"] == "page" else plugin / "pyproject.toml").stat()
                 view["revision"] = f"{meta.get('installed_at', '')}:{meta.get('version', '')}:{stat.st_mtime_ns}:{stat.st_size}"
             except OSError:
                 view["revision"] = str(meta.get("installed_at") or meta.get("version") or "")

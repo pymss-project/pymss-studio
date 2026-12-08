@@ -3384,6 +3384,7 @@
     "clearInput": "清除所选文件",
     "acceptedFormats": "支持格式：{formats}",
     "unsupportedFile": "不支持该文件类型。支持格式：{formats}",
+    "unsupportedInputFile": "{name}的文件类型不受支持",
     "parameters": "参数",
     "resetDefaults": "恢复默认值",
     "outputDirectory": "输出目录",

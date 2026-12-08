@@ -148,12 +148,22 @@ icon = "volume"
         row = self.form_plugin('form_operations = ["author.tones.fade", "author.tones.gain"]\n'
                                '[tool.pymss.studio.locales.en]\ntitle = "Tones"\n')
         self.assertIsNone(row["viewError"])
+        revision = row["contributions"]["views"][0].pop("revision")
+        self.assertTrue(revision)
         self.assertEqual(row["contributions"]["views"], [{
             "id": "form", "kind": "form", "title": "Tones", "placements": ["tool"],
             "operations": ["author.tones.fade", "author.tones.gain"],
             "pluginId": "author.tones", "category": "edit", "icon": "volume",
         }])
         self.assertEqual(plugins._primary_operation(self.root / "installed" / "author.tones"), "author.tones.fade")
+        # Editing the manifest remounts an open form with the new declaration.
+        project = self.root / "installed" / "author.tones" / "pyproject.toml"
+        project.write_text(self.tones_manifest('form_operations = ["author.tones.gain"]\n'
+                                               '[tool.pymss.studio.locales.en]\ntitle = "Tone tools"\n'), encoding="utf-8")
+        os.utime(project, ns=(1, 1))
+        view = self.tones_row()["contributions"]["views"][0]
+        self.assertEqual(view["operations"], ["author.tones.gain"])
+        self.assertNotEqual(view["revision"], revision)
 
     def test_page_views_are_marked_as_pages(self):
         self.managed("chain")
@@ -180,6 +190,7 @@ icon = "volume"
                 self.assertEqual(row["contributions"], {})
                 self.assertEqual(row["viewErrorKind"], "load")
                 self.assertIn(message, row["viewError"])
+                self.assertIsNone(plugins._primary_operation(project.parent))
 
     def test_field_locales_are_validated_and_bounded(self):
         long_text = "x" * 600

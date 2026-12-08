@@ -90,8 +90,15 @@ def _resolve_input(value: Any) -> Any:
     return value
 
 
+_INPUT_STEM_LIMIT = 48
+
+
 def _output_stem(operation_id: str, input_specs: dict[str, Any], raw_inputs: dict[str, Any]) -> str:
-    """Name saved outputs after the first input file and the operation."""
+    """Name saved outputs after the first input file and the operation.
+
+    The input part is shortened so that the operation and output names that
+    follow it always fit within the saved file name limit.
+    """
     action = operation_id.rsplit(".", 1)[-1]
     for name, port in input_specs.items():
         value = raw_inputs.get(name)
@@ -100,7 +107,7 @@ def _output_stem(operation_id: str, input_specs: dict[str, Any], raw_inputs: dic
         elif not (isinstance(port, dict) and port.get("type") == "file"):
             continue
         if isinstance(value, str) and Path(value).stem:
-            return f"{Path(value).stem}_{action}"
+            return f"{Path(value).stem[:_INPUT_STEM_LIMIT].rstrip(' .')}_{action}"
     return action
 
 
