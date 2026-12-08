@@ -21,7 +21,7 @@ from contextvars import ContextVar
 from http.client import HTTPException
 from threading import RLock
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, Iterable, Iterator
 
 from worker_protocol import emit, emit_error, isolate_protocol_stdout
 from worker_plugin_contract import (
@@ -424,7 +424,8 @@ def _unprepared_row(root: Path, name: str, entry: dict, observations: list[dict]
         if form is not None:
             views.append({**form, "category": presentation["category"], "pluginId": name})
     except ValueError as error:
-        view_error = str(error)
+        # As for prepared installations, a declaration error withholds every view.
+        views, view_error = [], str(error)
     preferred = next((item for item in sources if item["binding"] == entry.get("binding")), sources[0] if sources else None)
     meta = preferred["meta"] if preferred else {}
     operations = definition.get("operations", [])
@@ -685,7 +686,7 @@ def _field_locales(value: Any) -> dict[str, dict]:
     Malformed entries are dropped and long strings truncated; the operation
     description remains the source of truth for which fields exist.
     """
-    def tables(item: Any):
+    def tables(item: Any) -> Iterable[tuple[str, dict]]:
         return ((key, entry) for key, entry in item.items() if isinstance(key, str) and isinstance(entry, dict)) \
             if isinstance(item, dict) else ()
 

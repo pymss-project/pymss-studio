@@ -114,7 +114,7 @@ const ready = computed(() => Boolean(form.value) && !locked.value && !loading.va
 const result = computed(() => outcome.value?.status === 'completed' && form.value
   ? summarizeOutputs(form.value, outcome.value.outputs) : null)
 const resultFiles = computed<StemOutput[]>(() => (result.value?.files || []).map(file => ({
-  stem: outputLabel(file.name), path: file.path, ...(file.audio ? {} : { kind: 'file' as const, mediaType: file.mediaType }),
+  stem: file.key === undefined ? outputLabel(file.name) : `${outputLabel(file.name)} · ${file.key}`, path: file.path, ...(file.audio ? {} : { kind: 'file' as const, mediaType: file.mediaType }),
 })))
 
 function operationLabel(id: string) {
@@ -198,7 +198,10 @@ async function describe(operation: string, refresh = false) {
   try {
     const value = await invoke<unknown>('describe_operation', { payload: { operation, ...(refresh ? { refresh: true } : {}) } })
     if (!isLatest()) return
-    if (!isOperationDescription(value, operation)) throw new Error(t('pluginForm.invalidDefinition'))
+    if (!isOperationDescription(value, operation)) {
+      setDefinitionError(operation, t('pluginForm.invalidDefinition'))
+      return
+    }
     descriptions.value = new Map(descriptions.value).set(operation, value)
     const built = buildOperationForm(value)
     if (built.warnings.length) log.warn(`Ignored presentation hints of ${operation}`, built.warnings.join('; '))
@@ -375,10 +378,10 @@ onMounted(async () => {
       if (isRecord(stored.values)) storedValues = Object.fromEntries(Object.entries(stored.values).filter(([, item]) => isRecord(item))) as StoredState['values']
       if (typeof stored.outputDir === 'string') outputDir.value = stored.outputDir
     }
-  } catch (failure) {
-    log.warn('Failed to load plugin form settings', failure)
-  } finally {
     restored = true
+  } catch (failure) {
+    // Saving without the stored state would discard other operations' settings.
+    log.warn('Failed to load plugin form settings; changes will not be saved', failure)
   }
   if (disposed) return
   void describe(operationId.value)

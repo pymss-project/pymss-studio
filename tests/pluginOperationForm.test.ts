@@ -128,11 +128,19 @@ test('requests send decoded audio, file paths, set parameters and the descriptio
   assert.equal(canRunForm(form, { audio: 'C:/Music/song.mp3' }, values), false)
 })
 
-test('measurement operations do not take an output directory', () => {
+test('measurement operations hide the output directory but still save nested files there', () => {
   const description: OperationDescription = { id: 'demo.measure', inputs: { audio: { type: 'audio' } }, outputs: { report: { type: 'object' } }, params: {} }
   const form = buildOperationForm(description)
   assert.equal(form.writesFiles, false)
-  assert.equal('outputDir' in operationRequest(form, description, { audio: 'a.wav' }, {}, 'D:/Output'), false)
+  assert.equal(operationRequest(form, description, { audio: 'a.wav' }, {}, 'D:/Output').outputDir, 'D:/Output')
+})
+
+test('a cleared text parameter is sent so that its default does not apply', () => {
+  const description: OperationDescription = { id: 'demo.rename', inputs: {}, outputs: {}, params: { type: 'object', properties: {
+    suffix: { type: 'string', default: '_out' }, gain: { type: 'number' },
+  } } }
+  const form = buildOperationForm(description)
+  assert.deepEqual(operationRequest(form, description, {}, { suffix: '', gain: null }, '').params, { suffix: '' })
 })
 
 test('inputs accept the formats they declare', () => {
@@ -172,4 +180,17 @@ test('outputs are grouped into saved files and readable values', () => {
     { name: 'gain', kind: 'value', text: '0.5' },
     { name: 'nested', kind: 'document', text: JSON.stringify({ bands: [1, 2] }, null, 2) },
   ])
+})
+
+test('files saved inside structured outputs are listed as files', () => {
+  const form = buildOperationForm({ ...compressor(), outputs: { stems: { type: 'object' }, takes: { type: 'array' } } })
+  const audio = (path: string) => ({ kind: 'audio_file', path, sampleRate: 44100 })
+  const summary = summarizeOutputs(form, {
+    stems: { kind: 'object', value: { vocals: audio('D:/Out/vocals.wav'), peak: 0.9 } },
+    takes: { kind: 'array', value: [audio('D:/Out/take_0.wav'), audio('D:/Out/take_1.wav')] },
+  })
+  assert.deepEqual(summary.files.map(file => [file.name, file.key, file.path]), [
+    ['stems', 'vocals', 'D:/Out/vocals.wav'], ['takes', '1', 'D:/Out/take_0.wav'], ['takes', '2', 'D:/Out/take_1.wav'],
+  ])
+  assert.deepEqual(summary.entries, [{ name: 'stems', kind: 'table', rows: [['peak', '0.9']] }])
 })

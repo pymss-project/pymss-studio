@@ -230,7 +230,11 @@ level = {{ title = "Ignored" }}
             "id": "form", "kind": "form", "title": "author.tones", "placements": ["tool"],
             "operations": ["author.tones.gain"], "category": "edit", "pluginId": "author.tones",
         }])
-        entry["definition"]["studio"]["form_operations"] = ["author.tones.fade"]
+        # A page declared next to an invalid form is withheld as well, as after preparation.
+        entry["definition"]["studio"].update({
+            "sdk_version": 1, "form_operations": ["author.tones.fade"],
+            "views": [{"id": "tool", "title": "Tones", "entry": "ui/index.html"}],
+        })
         row = plugins._unprepared_row(self.root, "author.tones", entry, [], plugins.runtime_profile())
         self.assertEqual(row["contributions"]["views"], [])
         self.assertIn("not declared", row["viewError"])

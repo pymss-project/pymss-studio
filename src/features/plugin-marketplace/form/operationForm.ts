@@ -250,12 +250,14 @@ export function operationRequest(form: OperationForm, description: OperationDesc
       const path = (inputs[input.name] || '').trim()
       return [input.name, input.kind === 'audio' ? { kind: 'file', path } : path]
     })),
+    // A cleared text field is sent as an empty string so that its default does not return.
     params: Object.fromEntries(form.fields.flatMap(field => {
       const value = values[field.name]
-      return value === undefined || value === null || value === '' ? [] : [[field.name, value]]
+      return value === undefined || value === null || (value === '' && field.kind !== 'text') ? [] : [[field.name, value]]
     })),
     ...(description.specDigest ? { expectedSpecDigest: description.specDigest } : {}),
-    ...(form.writesFiles && outputDir.trim() ? { outputDir: outputDir.trim() } : {}),
+    // Files nested in structured outputs are saved too, so the directory is always sent.
+    ...(outputDir.trim() ? { outputDir: outputDir.trim() } : {}),
   }
 }
 
@@ -264,7 +266,8 @@ export function canRunForm(form: OperationForm, inputs: Record<string, string>, 
     && !Object.keys(formErrors(form, values)).length
 }
 
-export type ResultFile = { name: string; path: string; audio: boolean; mediaType?: string }
+/** A saved file; `key` names its entry when it is nested in a structured output. */
+export type ResultFile = { name: string; key?: string; path: string; audio: boolean; mediaType?: string }
 export type ResultEntry =
   | { name: string; kind: 'value'; text: string }
   | { name: string; kind: 'table'; rows: [string, string][] }
@@ -278,6 +281,15 @@ function scalarText(value: unknown) {
 
 const isScalar = (value: unknown) => value === null || ['string', 'number', 'boolean'].includes(typeof value)
 
+function savedFile(name: string, output: unknown, key?: string): ResultFile | null {
+  if (!isRecord(output) || (output.kind !== 'audio_file' && output.kind !== 'file') || !text(output.path)) return null
+  const mediaType = text(output.mediaType)
+  return {
+    name, ...(key === undefined ? {} : { key }), path: output.path as string,
+    audio: output.kind === 'audio_file' || Boolean(mediaType?.startsWith('audio/')), mediaType,
+  }
+}
+
 /** Worker outputs grouped for display: saved files, then values in declared order. */
 export function summarizeOutputs(form: OperationForm, outputs: Record<string, unknown>) {
   const declared = form.outputs.map(output => output.name)
@@ -287,17 +299,38 @@ export function summarizeOutputs(form: OperationForm, outputs: Record<string, un
   for (const name of names) {
     const output = outputs[name]
     if (!isRecord(output)) continue
-    const mediaType = text(output.mediaType)
-    if ((output.kind === 'audio_file' || output.kind === 'file') && text(output.path)) {
-      files.push({ name, path: output.path as string, audio: output.kind === 'audio_file' || Boolean(mediaType?.startsWith('audio/')), mediaType })
-    } else if (output.kind === 'scalar' || output.kind === 'opaque') {
-      entries.push({ name, kind: 'value', text: scalarText(output.value) })
-    } else if (output.kind === 'object' && isRecord(output.value) && Object.values(output.value).every(isScalar)) {
-      entries.push({ name, kind: 'table', rows: Object.entries(output.value).map(([key, value]) => [key, scalarText(value)]) })
-    } else if (output.kind === 'array' && output.value === undefined && Array.isArray(output.shape)) {
+    const file = savedFile(name, output)
+    if (file) {
+      files.push(file)
+      continue
+    }
+    let value = output.value
+    // Files saved inside structured outputs are listed with the other files.
+    if (output.kind === 'object' && isRecord(value)) {
+      const rest = Object.entries(value).filter(([key, item]) => {
+        const nested = savedFile(name, item, key)
+        if (nested) files.push(nested)
+        return !nested
+      })
+      if (!rest.length) continue
+      value = Object.fromEntries(rest)
+    } else if (output.kind === 'array' && Array.isArray(value)) {
+      const rest = value.filter((item, index) => {
+        const nested = savedFile(name, item, String(index + 1))
+        if (nested) files.push(nested)
+        return !nested
+      })
+      if (!rest.length && value.length) continue
+      value = rest
+    }
+    if (output.kind === 'scalar' || output.kind === 'opaque') {
+      entries.push({ name, kind: 'value', text: scalarText(value) })
+    } else if (output.kind === 'object' && isRecord(value) && Object.values(value).every(isScalar)) {
+      entries.push({ name, kind: 'table', rows: Object.entries(value).map(([key, item]) => [key, scalarText(item)]) })
+    } else if (output.kind === 'array' && value === undefined && Array.isArray(output.shape)) {
       entries.push({ name, kind: 'value', text: `${scalarText(output.dtype)} [${output.shape.join(' × ')}]` })
     } else {
-      entries.push({ name, kind: 'document', text: JSON.stringify(output.value ?? output, null, 2) })
+      entries.push({ name, kind: 'document', text: JSON.stringify(value ?? output, null, 2) })
     }
   }
   return { files, entries }

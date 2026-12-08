@@ -151,7 +151,8 @@ async function startBackground(rpcId: number, kind: TaskKind, payload: Record<st
   try {
     return await task.result
   } finally {
-    rpcTasks.delete(rpcId)
+    // A page may reuse an id; never drop the handle of a later task.
+    if (rpcTasks.get(rpcId) === task) rpcTasks.delete(rpcId)
   }
 }
 

@@ -90,16 +90,19 @@ def _resolve_input(value: Any) -> Any:
     return value
 
 
-_INPUT_STEM_LIMIT = 48
+_INPUT_STEM_LIMIT = 40
+_ACTION_LIMIT = 24
+# Device names Windows reserves regardless of the extension.
+_RESERVED_NAME = re.compile(r"(?i)(con|prn|aux|nul|com[1-9]|lpt[1-9])")
 
 
 def _output_stem(operation_id: str, input_specs: dict[str, Any], raw_inputs: dict[str, Any]) -> str:
     """Name saved outputs after the first input file and the operation.
 
-    The input part is shortened so that the operation and output names that
-    follow it always fit within the saved file name limit.
+    The input and operation parts are shortened so that the output names that
+    follow them stay within the saved file name limit.
     """
-    action = operation_id.rsplit(".", 1)[-1]
+    action = operation_id.rsplit(".", 1)[-1][:_ACTION_LIMIT]
     for name, port in input_specs.items():
         value = raw_inputs.get(name)
         if isinstance(value, dict) and value.get("kind") == "file":
@@ -128,6 +131,8 @@ def _serialize_output(stem: str, value: Any, output_dir: Path) -> Any:
         from pymss.plugins.kit import materialize_audio, render_output
 
         filename = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", str(stem))[:96].rstrip(" .") or "output"
+        if _RESERVED_NAME.fullmatch(filename):
+            filename = f"{filename}_output"
         # Materialize the current float samples with their channel layout, then
         # publish atomically without replacing a previous operation's output.
         with materialize_audio(value) as temporary:

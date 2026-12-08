@@ -420,6 +420,17 @@ class OperationOutputTests(unittest.TestCase):
                                params={"type": "object"}, outputs={"audio": {"type": "audio"}}),
             run=lambda c, inputs, p: {"audio": self.audio(0.1)},
         )
+        long_action = "separate_vocals_and_accompaniment_hq"
+        runtime.register(
+            spec=OperationSpec(id=f"test.tools.{long_action}", schema_version=1, title="Separate", inputs={"audio": {"type": "audio"}},
+                               params={"type": "object"}, outputs={"vocals": {"type": "audio"}, "instrumental": {"type": "audio"}}),
+            run=lambda c, inputs, p: {"vocals": inputs["audio"], "instrumental": inputs["audio"]},
+        )
+        runtime.register(
+            spec=OperationSpec(id="test.tools.aux", schema_version=1, title="Aux", inputs={},
+                               params={"type": "object"}, outputs={"audio": {"type": "audio"}}),
+            run=lambda c, inputs, p: {"audio": self.audio(0.1)},
+        )
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             source = root / "Lead Vocal.flac"
@@ -431,13 +442,17 @@ class OperationOutputTests(unittest.TestCase):
                 ("test.tools.stretch", {"source": str(source)}, {"audio": "Lead Vocal_stretch.wav"}),
                 ("test.tools.tone", {}, {"audio": "tone.wav"}),
             ]
-            # A long input name is shortened so that the output names stay distinct.
+            # Long input and operation names are shortened so that the output names stay distinct.
             long_name = "Extended Remix " * 6
             long_source = root / f"{long_name}.flac"
             sf.write(long_source, np.zeros((1000, 2), dtype=np.float32), 44100)
-            prefix = long_name[:48].rstrip(" .")
-            cases.append(("test.tools.split", {"audio": {"kind": "file", "path": str(long_source)}},
-                          {"vocals": f"{prefix}_split_vocals.wav", "instrumental": f"{prefix}_split_instrumental.wav"}))
+            prefix = f"{long_name[:40].rstrip(' .')}_{long_action[:24]}"
+            cases += [
+                (f"test.tools.{long_action}", {"audio": {"kind": "file", "path": str(long_source)}},
+                 {"vocals": f"{prefix}_vocals.wav", "instrumental": f"{prefix}_instrumental.wav"}),
+                # A name Windows reserves for a device is never used as a file name.
+                ("test.tools.aux", {}, {"audio": "aux_output.wav"}),
+            ]
             for operation, inputs, expected in cases:
                 with self.subTest(operation=operation):
                     output = io.StringIO()
