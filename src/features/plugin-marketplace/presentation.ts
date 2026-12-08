@@ -1,10 +1,17 @@
 export const pluginCategories = ['convert', 'analyze', 'recognize', 'edit'] as const
 export type PluginCategory = typeof pluginCategories[number]
+export type PluginFieldText = { title?: string; description?: string; options?: Record<string, string> }
+export type PluginOperationFields = {
+  params?: Record<string, PluginFieldText>
+  inputs?: Record<string, PluginFieldText>
+  outputs?: Record<string, PluginFieldText>
+}
 export type PluginLocale = {
   title?: string
   description?: string
   tags?: string[]
   operations?: Record<string, string>
+  fields?: Record<string, PluginOperationFields>
 }
 export type PluginLocales = Record<string, PluginLocale>
 
@@ -12,7 +19,7 @@ export function normalizePluginCategory(value: unknown): PluginCategory | null {
   return pluginCategories.includes(value as PluginCategory) ? value as PluginCategory : null
 }
 
-export function pluginLocale(locales: PluginLocales | undefined, locale: string): PluginLocale {
+function localeCandidates(locales: PluginLocales | undefined, locale: string): [PluginLocale, PluginLocale] {
   const entries = Object.entries(locales || {})
   const language = locale.toLowerCase().split('-')[0]
   const fallback = entries.find(([key]) => key.toLowerCase() === 'en')?.[1] || {}
@@ -20,7 +27,26 @@ export function pluginLocale(locales: PluginLocales | undefined, locale: string)
     || entries.find(([key]) => key.toLowerCase() === language)?.[1]
     || entries.find(([key]) => key.toLowerCase().split('-')[0] === language)?.[1]
     || fallback
+  return [selected, fallback]
+}
+
+export function pluginLocale(locales: PluginLocales | undefined, locale: string): PluginLocale {
+  const [selected, fallback] = localeCandidates(locales, locale)
   return { ...fallback, ...selected, operations: { ...fallback.operations, ...selected.operations } }
+}
+
+/** Field text of one operation; each field falls back to English independently. */
+export function pluginFieldLocale(locales: PluginLocales | undefined, locale: string, operation: string): PluginOperationFields {
+  const [selected, fallback] = localeCandidates(locales, locale).map(item => item.fields?.[operation] || {})
+  const merge = (preferred: Record<string, PluginFieldText> = {}, base: Record<string, PluginFieldText> = {}) =>
+    Object.fromEntries([...new Set([...Object.keys(base), ...Object.keys(preferred)])].map(name => [name, {
+      ...base[name], ...preferred[name], options: { ...base[name]?.options, ...preferred[name]?.options },
+    }]))
+  return {
+    params: merge(selected.params, fallback.params),
+    inputs: merge(selected.inputs, fallback.inputs),
+    outputs: merge(selected.outputs, fallback.outputs),
+  }
 }
 
 export function pluginSearchText(plugin: { name: string; description?: string; tags?: string[]; locales?: PluginLocales }) {
@@ -29,7 +55,8 @@ export function pluginSearchText(plugin: { name: string; description?: string; t
     .filter(Boolean).join(' ').toLowerCase()
 }
 
-export function pluginViewTitle(plugin: { locales?: PluginLocales }, view: { id: string; title: string; operation?: string | null }, locale: string) {
+export function pluginViewTitle(plugin: { locales?: PluginLocales }, view: { id: string; kind?: string; title: string; operation?: string | null }, locale: string) {
   const text = pluginLocale(plugin.locales, locale)
-  return (view.id === 'tool' ? text.title : view.operation ? text.operations?.[view.operation] : undefined) || view.title || view.id
+  const primary = view.id === 'tool' || view.kind === 'form'
+  return (primary ? text.title : view.operation ? text.operations?.[view.operation] : undefined) || view.title || view.id
 }

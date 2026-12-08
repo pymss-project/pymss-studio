@@ -9,6 +9,7 @@ import { useRoute } from 'vue-router'
 import { useI18n } from 'vue-i18n'
 import { usePluginMarketplace } from '@/features/plugin-marketplace/composable'
 import PluginViewHost from '@/features/plugin-marketplace/PluginViewHost.vue'
+import { isPluginFormView } from '@/features/plugin-marketplace/toolEntries'
 
 const route = useRoute()
 const { t } = useI18n()
@@ -21,7 +22,8 @@ const viewId = computed(() => String(route.params.viewId || ''))
 const entry = computed(() => {
   const plugin = pluginMarket.snapshot.value?.installed.find(p => p.name === pluginName.value)
   const view = plugin?.contributions?.views?.find(v => v.id === viewId.value)
-  return plugin && view ? { plugin, view } : null
+  // Form tools are rendered on the tools page; workspaces host plugin pages only.
+  return plugin && view && !isPluginFormView(view) ? { plugin, view } : null
 })
 
 onMounted(async () => {

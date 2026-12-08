@@ -37,6 +37,10 @@ _PLUGIN_MANIFEST = Path(__file__).parent / "plugin-manifest.json"
 _LOCAL_SOURCE: ContextVar[Path | None] = ContextVar("plugin_local_source", default=None)
 _REGISTRY_URL: ContextVar[str | None] = ContextVar("plugin_registry_url", default=None)
 _CATEGORIES = {"convert", "analyze", "recognize", "edit"}
+_FORM_VIEW_ID = "form"
+_FORM_OPERATION_LIMIT = 8
+_FIELD_GROUPS = ("params", "inputs", "outputs")
+_FIELD_TEXT_LIMIT = 500
 _RUNTIME_LOCK = RLock()
 _DEPENDENCY_HANDOFF = ".studio-deps-pending"
 _SOURCE_IGNORED_DIRS = {".studio-deps", ".pymss-python.json", "__pycache__", ".git", "node_modules", ".venv", "venv", ".tmp", ".cache", ".pytest_cache", ".mypy_cache", ".ruff_cache"}
@@ -134,10 +138,13 @@ def _core_environment_compatible(plugin: Path) -> None:
 
 
 def _primary_operation(plugin: Path) -> str | None:
-    views = _studio_metadata(plugin).get("views", [])
-    if not isinstance(views, list):
-        return None
-    return next((view.get("operation") for view in views if isinstance(view, dict) and view.get("id") == "tool"), None)
+    metadata = _studio_metadata(plugin)
+    views = metadata.get("views", [])
+    primary = next((view.get("operation") for view in views if isinstance(view, dict) and view.get("id") == "tool"), None) \
+        if isinstance(views, list) else None
+    forms = metadata.get("form_operations")
+    # A form-only plugin presents its first form operation as its main tool.
+    return primary or (forms[0] if isinstance(forms, list) and forms and isinstance(forms[0], str) else None)
 
 
 def _component_paths(plugin: Path) -> list[Path]:
@@ -403,9 +410,12 @@ def _unprepared_row(root: Path, name: str, entry: dict, observations: list[dict]
         if not status["compatible"]:
             raise ValueError(" ".join(status["reasons"]))
         for view in _view_declarations(metadata):
-            views.append({**view, "title": str(view.get("title") or view["id"]), "permissions": view.get("permissions", []),
+            views.append({**view, "kind": "page", "title": str(view.get("title") or view["id"]), "permissions": view.get("permissions", []),
                           "sdkVersion": requirements["sdkVersion"], "requiredCapabilities": requirements["requiredCapabilities"],
                           "category": view.get("category") or presentation["category"], "pluginId": name})
+        form = _form_view(metadata, _operation_ids(definition), name)
+        if form is not None:
+            views.append({**form, "category": presentation["category"], "pluginId": name})
     except ValueError as error:
         view_error = str(error)
     preferred = next((item for item in sources if item["binding"] == entry.get("binding")), sources[0] if sources else None)
@@ -596,6 +606,29 @@ def _view_declarations(metadata: dict) -> list[dict]:
     return declarations
 
 
+def _form_view(metadata: dict, operations: list[str], plugin_id: str) -> dict[str, Any] | None:
+    """The tool entry Studio renders natively for ``form_operations``.
+
+    Plugins opt in per operation; Studio builds the form from each operation's
+    description. Earlier Studio releases ignore the key and show no tool page.
+    """
+    values = metadata.get("form_operations")
+    if values is None:
+        return None
+    if (not isinstance(values, list) or not 1 <= len(values) <= _FORM_OPERATION_LIMIT
+            or not all(isinstance(value, str) for value in values)):
+        raise ValueError(f"Studio form_operations must list 1 to {_FORM_OPERATION_LIMIT} operation ids")
+    if len(set(values)) != len(values):
+        raise ValueError("Duplicate Studio form_operations entries")
+    undeclared = next((value for value in values if value not in operations), None)
+    if undeclared is not None:
+        raise ValueError(f"Studio form operation is not declared by the plugin: {undeclared}")
+    if any(view.get("id") == _FORM_VIEW_ID for view in _view_declarations(metadata)):
+        raise ValueError(f"Studio view id {_FORM_VIEW_ID!r} is reserved for form_operations")
+    title = _presentation(metadata)["locales"].get("en", {}).get("title")
+    return {"id": _FORM_VIEW_ID, "kind": "form", "title": title or plugin_id, "placements": ["tool"], "operations": values}
+
+
 def _studio_views(plugin: Path) -> list[dict[str, Any]]:
     """Validated [[tool.pymss.studio.views]] with resolved entries inside the plugin."""
     root = plugin.resolve()
@@ -610,7 +643,7 @@ def _studio_views(plugin: Path) -> list[dict[str, Any]]:
         if relative.is_absolute() or relative.drive or not resolved.is_relative_to(root) or not resolved.is_file():
             raise ValueError(f"Studio view {view_id} entry must be a file inside the plugin")
         views.append({
-            "id": view_id, "title": str(view.get("title") or view_id), "entry": entry,
+            "id": view_id, "kind": "page", "title": str(view.get("title") or view_id), "entry": entry,
             "entryPath": str(resolved), "placements": view.get("placements", ["tool"]),
             "operation": view.get("operation") if isinstance(view.get("operation"), str) else None,
             "permissions": view.get("permissions", ["operations"]),
@@ -632,8 +665,45 @@ def _presentation(metadata: dict) -> dict:
             row["tags"] = [tag for tag in value["tags"] if isinstance(tag, str)]
         if isinstance(value.get("operations"), dict):
             row["operations"] = {key: label for key, label in value["operations"].items() if isinstance(key, str) and isinstance(label, str)}
+        fields = _field_locales(value.get("fields"))
+        if fields:
+            row["fields"] = fields
         locales[language] = row
     return {"category": category if isinstance(category, str) and category in _CATEGORIES else None, "locales": locales}
+
+
+def _field_locales(value: Any) -> dict[str, dict]:
+    """Localized form text: ``fields."<operation>".{params,inputs,outputs}."<name>"``.
+
+    Malformed entries are dropped and long strings truncated; the operation
+    description remains the source of truth for which fields exist.
+    """
+    def tables(item: Any):
+        return ((key, entry) for key, entry in item.items() if isinstance(key, str) and isinstance(entry, dict)) \
+            if isinstance(item, dict) else ()
+
+    def text(item: Any) -> str | None:
+        return item[:_FIELD_TEXT_LIMIT] if isinstance(item, str) and item.strip() else None
+
+    result = {}
+    for operation, groups in tables(value):
+        row = {}
+        for group in _FIELD_GROUPS:
+            entries = {}
+            for name, source in tables(groups.get(group)):
+                entry = {key: text(source.get(key)) for key in ("title", "description") if text(source.get(key))}
+                options = source.get("options") if group == "params" else None
+                labels = {key: text(label) for key, label in options.items() if isinstance(key, str) and text(label)} \
+                    if isinstance(options, dict) else {}
+                if labels:
+                    entry["options"] = labels
+                if entry:
+                    entries[name] = entry
+            if entries:
+                row[group] = entries
+        if row:
+            result[operation] = row
+    return result
 
 
 def _deferred_dependency_operations(plugin: Path) -> set[str]:
@@ -724,10 +794,14 @@ def _directory_plugins() -> list[dict]:
 
 def _manifest_contributions(plugin: Path) -> dict[str, Any]:
     """Studio views for the plugin, with presentation defaults applied."""
-    plugin_id = _read_manifest(plugin)["id"]
+    manifest = _read_manifest(plugin)
+    plugin_id = manifest["id"]
     metadata = _studio_metadata(plugin)
     category = _presentation(metadata)["category"]
     views = _studio_views(plugin)
+    form = _form_view(metadata, _operation_ids(manifest), plugin_id)
+    if form is not None:
+        views.append(form)
     for entry in views:
         entry["pluginId"] = plugin_id
         if category:
@@ -831,6 +905,8 @@ def _inventory(root: Path, *, verify: bool = False, default_policy: str | None =
                     error_kind = "dependency"
         presentation = _presentation(metadata)
         for view in contributions.get("views", []):
+            if view["kind"] != "page":
+                continue
             try:
                 stat = Path(view["entryPath"]).stat()
                 view["revision"] = f"{meta.get('installed_at', '')}:{meta.get('version', '')}:{stat.st_mtime_ns}:{stat.st_size}"

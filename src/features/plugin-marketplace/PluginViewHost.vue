@@ -11,35 +11,26 @@
 import { onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { convertFileSrc, invoke } from '@tauri-apps/api/core'
-import { listen, type UnlistenFn } from '@tauri-apps/api/event'
+import type { UnlistenFn } from '@tauri-apps/api/event'
 import { getCurrentWebview, type DragDropEvent } from '@tauri-apps/api/webview'
 import { createLogger } from '@/utils/logger'
 import { open } from '@tauri-apps/plugin-dialog'
 import { open as openExternal } from '@tauri-apps/plugin-shell'
 import { pluginViewUrl } from './viewUrl'
+import type { PluginPageView } from './toolEntries'
 import { useSettingsStore } from '@/stores/settings'
 import { useAppStore } from '@/stores/app'
 import { registerWindowCloseGuard } from '@/utils/windowCloseGuards'
 import { getThemeOverrides } from '@/utils/theme'
 import { pluginSdkCapabilities, pluginSdkVersion, supportsPluginCapability } from './sdkContract'
 import { isTutorialFrame, tutorialAdapter } from '@/features/onboarding/demoContext'
+import { createOperationTasks, tauriTaskBackend, TaskCancelledError, WorkerRequestError, type TaskHandle, type TaskKind, type WorkerEvent } from './operationTasks'
 
-type PluginViewContribution = {
-  id: string
-  title: string
-  entry: string
-  entryPath?: string
-  placements: string[]
-  operation?: string | null
-  permissions: string[]
-  sdkVersion?: number
-  requiredCapabilities?: string[]
-}
 
 // Last reported content height per view, so reopening a tool starts at its real size.
 const lastViewHeights = new Map<string, number>()
 
-const props = defineProps<{ pluginName: string; pluginsRoot: string; view: PluginViewContribution }>()
+const props = defineProps<{ pluginName: string; pluginsRoot: string; view: PluginPageView }>()
 const emit = defineEmits<{ 'busy-change': [busy: boolean] }>()
 const { t, locale } = useI18n()
 const settings = useSettingsStore()
@@ -116,52 +107,9 @@ function allowed(method: string): boolean {
   return list.includes(method) || list.includes(family)
 }
 
-type RunHandlers = {
-  rpcId: number
-  resolve: (value: unknown) => void
-  reject: (error: Error) => void
-  nativeTaskId?: string
-  cancelRequested: boolean
-  startAcknowledged: Promise<boolean>
-  resolveStartAcknowledged: (started: boolean) => void
-  cancelPromise?: Promise<boolean>
-  settled: Promise<void>
-  resolveSettled: () => void
-  kind: 'operation' | 'package'
-}
-const runRequests = new Map<string, RunHandlers>()
-
-// The frame starts loading before the worker event listener is registered; tasks wait for it.
-let resolveWorkerEvents!: () => void
-let rejectWorkerEvents!: (failure: unknown) => void
-const workerEventsReady = new Promise<void>((resolve, reject) => {
-  resolveWorkerEvents = resolve
-  rejectWorkerEvents = reject
-})
-void workerEventsReady.catch(() => undefined)
-
-class TaskCancelledError extends Error {
-  readonly code = 'TASK_CANCELLED'
-  constructor(message = 'Task cancelled') {
-    super(message)
-    this.name = 'TaskCancelledError'
-  }
-}
-
-class WorkerRequestError extends Error {
-  readonly data: Record<string, unknown>
-  readonly code?: string
-  constructor(message: string, data: Record<string, unknown>) {
-    super(message)
-    this.name = 'WorkerRequestError'
-    this.data = data
-    this.code = typeof data.code === 'string' ? data.code : undefined
-  }
-}
-
-function syncBusy() {
-  emit('busy-change', runRequests.size > 0)
-}
+// Plugin pages address their tasks by JSON-RPC id; the lifecycle lives in operationTasks.
+const tasks = createOperationTasks(tauriTaskBackend(), { prefix: 'plugin_view', onBusyChange: busy => emit('busy-change', busy) })
+const rpcTasks = new Map<number, TaskHandle>()
 
 function plainObject(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value)
@@ -177,10 +125,6 @@ function boundedPaths(value: unknown): string[] {
   return value.map(path => boundedPath(path, 'path'))
 }
 
-function workerError(payload: Record<string, unknown>) {
-  return new WorkerRequestError(String(payload.message || 'Worker operation failed'), payload)
-}
-
 function isAllowedExternalUrl(value: unknown) {
   try {
     const url = new URL(String(value || ''))
@@ -190,86 +134,28 @@ function isAllowedExternalUrl(value: unknown) {
   } catch { return false }
 }
 
-async function cancelOwned(requestId: string, handlers: RunHandlers) {
-  handlers.cancelRequested = true
-  if (handlers.cancelPromise) return await handlers.cancelPromise
-  const cancellation = (async () => {
-    if (!handlers.nativeTaskId && !await handlers.startAcknowledged) return false
-    const taskId = handlers.nativeTaskId
-    return taskId ? await invoke<boolean>('cancel_task', { taskId }) : false
-  })()
-  handlers.cancelPromise = cancellation
-  try {
-    return await cancellation
-  } catch (failure) {
-    if (handlers.cancelPromise === cancellation) handlers.cancelPromise = undefined
-    throw failure
+function forwardTaskEvent(rpcId: number, kind: TaskKind, event: WorkerEvent) {
+  const requestId = event.requestId || event.taskId || ''
+  if (event.type === 'operation_progress') {
+    postToFrame({ jsonrpc: '2.0', method: 'task.progress', params: { ...(event.payload || {}), requestId, id: rpcId } })
+  } else if (kind === 'package' && ['optional_package_stage', 'optional_package_log'].includes(event.type)) {
+    postToFrame({ jsonrpc: '2.0', method: 'task.progress', params: {
+      requestId, id: rpcId, event: { type: event.type, payload: event.payload },
+    } })
   }
 }
 
-function settleRun(requestId: string, failure?: Error, value?: unknown) {
-  const handlers = runRequests.get(requestId)
-  if (!handlers) return
-  runRequests.delete(requestId)
-  syncBusy()
-  if (failure) handlers.reject(failure)
-  else handlers.resolve(value)
-  handlers.resolveSettled()
-}
-
-async function startBackground(
-  rpcId: number,
-  command: 'start_operation_task' | 'manage_optional_runtime_package',
-  kind: RunHandlers['kind'],
-  payload: Record<string, unknown>,
-) {
-  await workerEventsReady
-  const requestId = `plugin_view_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`
-  let resolveStartAcknowledged!: (started: boolean) => void
-  const startAcknowledged = new Promise<boolean>((resolve) => { resolveStartAcknowledged = resolve })
-  let resolveSettled!: () => void
-  const settled = new Promise<void>((resolve) => { resolveSettled = resolve })
-  const completion = new Promise<unknown>((resolve, reject) => {
-    runRequests.set(requestId, {
-      rpcId, resolve, reject, cancelRequested: false, startAcknowledged, resolveStartAcknowledged,
-      settled, resolveSettled, kind,
-    })
-  })
-  const handlers = runRequests.get(requestId)!
-  syncBusy()
-  void completion.catch(() => undefined)
+async function startBackground(rpcId: number, kind: TaskKind, payload: Record<string, unknown>) {
+  const task = tasks.start({ kind, payload, onEvent: event => forwardTaskEvent(rpcId, kind, event) })
+  rpcTasks.set(rpcId, task)
   try {
-    const started = await invoke<{ taskId?: string }>(command, {
-      payload: { ...payload, requestId, taskId: requestId },
-    })
-    handlers.nativeTaskId = started?.taskId || requestId
-    handlers.resolveStartAcknowledged(true)
-    if (handlers.cancelRequested) void cancelOwned(requestId, handlers).catch(() => undefined)
-    return await completion
-  } catch (failure) {
-    handlers.resolveStartAcknowledged(false)
-    settleRun(requestId, failure instanceof Error ? failure : new Error(String(failure)))
-    throw failure
+    return await task.result
   } finally {
-    if (!runRequests.has(requestId)) syncBusy()
+    rpcTasks.delete(rpcId)
   }
 }
 
-async function closeRunningOperations() {
-  const pending = [...runRequests.entries()]
-  for (const [requestId, handlers] of pending) {
-    try {
-      const accepted = await cancelOwned(requestId, handlers)
-      if (!accepted) settleRun(requestId, new Error('Operation task is no longer running'))
-      await handlers.settled
-    } catch (failure) {
-      // Keep the request and its listener alive so the user can retry cancellation.
-      throw failure
-    }
-  }
-}
-
-const unregisterCloseGuard = registerWindowCloseGuard(closeRunningOperations, 80)
+const unregisterCloseGuard = registerWindowCloseGuard(() => tasks.cancelAll(), 80)
 
 async function handleCall(id: number, method: string, params: Record<string, unknown>) {
   if (!supportsPluginCapability(method)) throw new Error(`UNSUPPORTED_CAPABILITY: ${method}`)
@@ -294,7 +180,7 @@ async function handleCall(id: number, method: string, params: Record<string, unk
       return await invoke('describe_operation', { payload: { operation: params.operation, ...(params.refresh === true ? { refresh: true } : {}) } })
     case 'operations.start': {
       if (params.expectedSpecDigest !== undefined && (typeof params.expectedSpecDigest !== 'string' || !/^[0-9a-f]{64}$/.test(params.expectedSpecDigest))) throw new Error('INVALID_OPERATION_DIGEST')
-      return await startBackground(id, 'start_operation_task', 'operation', {
+      return await startBackground(id, 'operation', {
         operation: params.operation, inputs: params.inputs || {}, params: params.params || {},
         ...(typeof params.expectedSpecDigest === 'string' ? { expectedSpecDigest: params.expectedSpecDigest } : {}),
         ...(typeof params.outputDir === 'string' && params.outputDir.trim() ? { outputDir: params.outputDir.trim() } : {}),
@@ -303,9 +189,9 @@ async function handleCall(id: number, method: string, params: Record<string, unk
     case 'operations.cancel': {
       const rpcId = Number(params.id)
       if (!Number.isSafeInteger(rpcId)) throw new Error('INVALID_OPERATION_ID')
-      const entry = [...runRequests.entries()].find(([, handlers]) => handlers.rpcId === rpcId)
-      if (!entry) throw new Error('OPERATION_NOT_OWNED')
-      return await cancelOwned(entry[0], entry[1])
+      const task = rpcTasks.get(rpcId)
+      if (!task) throw new Error('OPERATION_NOT_OWNED')
+      return await task.cancel()
     }
     case 'files.pickAudio': {
       const multiple = params.multiple === true
@@ -383,7 +269,7 @@ async function handleCall(id: number, method: string, params: Record<string, unk
       const bpmOnly = payload.operation === 'midi'
       if (!inputs.length || (bpmOnly && inputs.length !== 1)) throw new Error('INVALID_AUDIO_INPUTS')
       const operation = bpmOnly ? 'pymss.tempo_key.detect_bpm' : 'pymss.tempo_key.tool'
-      const response = await startBackground(id, 'start_operation_task', 'operation', {
+      const response = await startBackground(id, 'operation', {
         operation, inputs: bpmOnly ? { audio: inputs[0] } : { request: { ...payload, inputs } }, params: {},
       })
       if (!plainObject(response) || response.operation !== operation || !plainObject(response.outputs)
@@ -400,7 +286,7 @@ async function handleCall(id: number, method: string, params: Record<string, unk
       if (!plainObject(payload) || payload.package !== 'funasr' || !['install', 'uninstall'].includes(String(payload.action))) {
         throw new Error('PACKAGE_NOT_ALLOWED')
       }
-      return await startBackground(id, 'manage_optional_runtime_package', 'package', payload)
+      return await startBackground(id, 'package', payload)
     }
     case 'models.deleteTool': {
       const payload = params.payload
@@ -534,7 +420,6 @@ function onWindowMessage(event: MessageEvent) {
     }))
 }
 
-let unlistenWorker: UnlistenFn | undefined
 let unlistenDrop: UnlistenFn | undefined
 let themeObserver: MutationObserver | undefined
 
@@ -563,33 +448,6 @@ onMounted(async () => {
       props.pluginName, props.view.id, props.view.entryPath || props.view.entry, convertFileSrc,
     )
     status.value = 'loading'
-    const unlisten = await listen<{ type: string; requestId?: string; taskId?: string; payload: Record<string, unknown> }>(
-      'pymss://worker-event',
-      ({ payload: workerEvent }) => {
-        const requestId = workerEvent.requestId || workerEvent.taskId || ''
-        const handlers = runRequests.get(requestId)
-        if (!handlers) return
-        if (handlers.kind === 'operation' && workerEvent.type === 'operation_result') {
-          settleRun(requestId, undefined, workerEvent.payload)
-        } else if (handlers.kind === 'package' && workerEvent.type === 'optional_package_status') {
-          settleRun(requestId, undefined, workerEvent.payload)
-        } else if (workerEvent.type === 'error' || workerEvent.type === 'task_cancelled') {
-          const message = String(workerEvent.payload?.message || workerEvent.type)
-          settleRun(requestId, workerEvent.type === 'task_cancelled'
-            ? new TaskCancelledError(message)
-            : workerError(workerEvent.payload || {}))
-        } else if (workerEvent.type === 'operation_progress') {
-          postToFrame({ jsonrpc: '2.0', method: 'task.progress', params: { ...(workerEvent.payload || {}), requestId, id: handlers.rpcId } })
-        } else if (handlers.kind === 'package' && ['optional_package_stage', 'optional_package_log'].includes(workerEvent.type)) {
-          postToFrame({ jsonrpc: '2.0', method: 'task.progress', params: {
-            requestId, id: handlers.rpcId, event: { type: workerEvent.type, payload: workerEvent.payload },
-          } })
-        }
-      },
-    )
-    if (disposed) { unlisten(); return }
-    unlistenWorker = unlisten
-    resolveWorkerEvents()
     if (allowed('files.drop')) {
       try {
         const removeDrop = await getCurrentWebview().onDragDropEvent(event => onNativeFileDrop(event.payload))
@@ -600,7 +458,6 @@ onMounted(async () => {
       }
     }
   } catch (failure) {
-    rejectWorkerEvents(failure)
     if (disposed) return
     status.value = 'error'
     errorText.value = String(failure)
@@ -613,17 +470,12 @@ onBeforeUnmount(() => {
   overlayOpen.value = false
   disposed = true
   if (revealTimer !== undefined) clearTimeout(revealTimer)
-  rejectWorkerEvents(new Error('PLUGIN_VIEW_CLOSED'))
   window.removeEventListener('message', onWindowMessage)
   window.removeEventListener('resize', syncOverlayLayout)
   window.removeEventListener('scroll', syncOverlayLayout, true)
-  unlistenWorker?.()
   unlistenDrop?.()
   themeObserver?.disconnect()
-  for (const [requestId, handlers] of runRequests) {
-    void cancelOwned(requestId, handlers).catch(() => undefined)
-    settleRun(requestId, new Error('PLUGIN_VIEW_CLOSED'))
-  }
+  tasks.dispose()
 })
 </script>
 

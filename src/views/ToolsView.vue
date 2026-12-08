@@ -10,7 +10,8 @@ import {
 import { loadPluginToolState, updatePluginToolState } from '@/features/plugin-marketplace/toolState'
 import { usePluginMarketplace } from '@/features/plugin-marketplace/composable'
 import PluginViewHost from '@/features/plugin-marketplace/PluginViewHost.vue'
-import { pluginToolEntries, type PluginToolEntry } from '@/features/plugin-marketplace/toolEntries'
+import PluginFormTool from '@/features/plugin-marketplace/form/PluginFormTool.vue'
+import { isPluginFormView, pluginToolEntries, type PluginToolEntry } from '@/features/plugin-marketplace/toolEntries'
 import { reconcileMountedTools, type MountedTool } from '@/features/plugin-marketplace/toolInstances'
 import { pluginLocale } from '@/features/plugin-marketplace/presentation'
 import { recordFeatureVisit } from '@/utils/logger'
@@ -320,7 +321,17 @@ onMounted(async () => {
               :class="{ 'audio-tool-panel--hidden': instance.id !== shownInstanceId }"
               :inert="instance.id !== shownInstanceId"
             >
+              <PluginFormTool
+                v-if="isPluginFormView(instance.entry.view)"
+                :plugin-name="instance.entry.pluginName"
+                :view="instance.entry.view"
+                :locales="instance.entry.locales"
+                :operation-titles="instance.entry.operationTitles"
+                :icon="toolIcon(instance.entry)"
+                @busy-change="value => onPluginBusy(instance.id, value)"
+              />
               <PluginViewHost
+                v-else
                 :plugin-name="instance.entry.pluginName"
                 :plugins-root="instance.pluginsRoot"
                 :view="instance.entry.view"

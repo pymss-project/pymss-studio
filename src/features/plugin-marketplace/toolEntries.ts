@@ -1,18 +1,36 @@
 import { normalizePluginCategory, type PluginLocales } from './presentation.ts'
 
-export type PluginToolView = {
+type PluginViewBase = {
   id: string
   title: string
+  placements: string[]
+  category?: string | null
+  icon?: string | null
+  pluginId?: string
+  revision?: string
+}
+
+/** A plugin page rendered in a sandboxed frame. */
+export type PluginPageView = PluginViewBase & {
+  kind?: 'page'
   entry: string
   entryPath?: string
-  placements: string[]
   operation?: string | null
   permissions: string[]
   sdkVersion?: number
   requiredCapabilities?: string[]
-  category?: string | null
-  icon?: string | null
-  revision?: string
+}
+
+/** A tool form Studio renders from the descriptions of the listed operations. */
+export type PluginFormView = PluginViewBase & {
+  kind: 'form'
+  operations: string[]
+}
+
+export type PluginToolView = PluginPageView | PluginFormView
+
+export function isPluginFormView(view: PluginToolView): view is PluginFormView {
+  return view.kind === 'form'
 }
 
 export type PluginToolPlugin = {
@@ -28,6 +46,7 @@ export type PluginToolPlugin = {
   toolCategory?: string | null
   toolIcon?: string | null
   locales?: PluginLocales
+  operationTitles?: Record<string, string>
   contributions?: { views?: PluginToolView[] }
 }
 
@@ -39,6 +58,8 @@ export type PluginToolEntry = {
   category?: string | null
   icon?: string | null
   locales?: PluginLocales
+  /** Declared operation titles, the untranslated fallback for form tabs. */
+  operationTitles?: Record<string, string>
   availability?: 'ready' | 'unavailable' | 'not_prepared'
   error?: string | null
   sourceSelectionRequired?: boolean
@@ -66,7 +87,7 @@ export function pluginToolEntries(plugins: readonly PluginToolPlugin[]): PluginT
       .filter(view => Array.isArray(view.placements) && view.placements.includes('tool'))
       .map(view => {
         const category = normalizePluginCategory(view.category) || normalizePluginCategory(plugin.toolCategory)
-        const locales = view.id === 'tool' ? plugin.locales : view.operation
+        const locales = view.id === 'tool' || isPluginFormView(view) ? plugin.locales : view.operation
           ? Object.fromEntries(Object.entries(plugin.locales || {}).map(([locale, text]) => {
             const title = text.operations?.[view.operation!]
             return [locale, title ? { title } : {}]
@@ -79,6 +100,7 @@ export function pluginToolEntries(plugins: readonly PluginToolPlugin[]): PluginT
           category,
           icon: view.icon || plugin.toolIcon,
           locales,
+          ...(isPluginFormView(view) && plugin.operationTitles ? { operationTitles: plugin.operationTitles } : {}),
           ...(plugin.availability !== undefined ? { availability: plugin.availability, error: plugin.error,
             sourceSelectionRequired: plugin.sourceSelectionRequired, availableBindings: plugin.availableBindings } : {}),
         }

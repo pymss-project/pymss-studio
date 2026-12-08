@@ -102,6 +102,128 @@ permissions = ["operations", "files.pickAudio"]
         self.assertTrue(entry.is_file())
         self.assertTrue(plugin_dir in entry.parents)
 
+    @staticmethod
+    def tones_manifest(studio: str) -> str:
+        return f"""[project]
+name = "pymss-plugin-tones"
+version = "1.0.0"
+
+[tool.pymss.plugin]
+id = "author.tones"
+api_version = 2
+
+[[tool.pymss.plugin.operations]]
+id = "author.tones.gain"
+
+[[tool.pymss.plugin.operations]]
+id = "author.tones.fade"
+
+[tool.pymss.studio]
+category = "edit"
+icon = "volume"
+{studio}
+"""
+
+    def tones_row(self) -> dict:
+        return next(item for item in plugins._inventory(self.root)["installed"] if item["name"] == "author.tones")
+
+    def form_plugin(self, studio: str) -> dict:
+        source = self.work / "sources" / "tones"
+        source.mkdir(parents=True)
+        (source / "pyproject.toml").write_text(self.tones_manifest(studio), encoding="utf-8")
+        (source / "__init__.py").write_text(
+            "def setup(plugin):\n"
+            "    for name in ('gain', 'fade'):\n"
+            "        plugin.register_operation(id=f'author.tones.{name}', title=name, inputs={},\n"
+            "            params={'type': 'object', 'properties': {}}, outputs={}, run=lambda c, i, p: {})\n"
+        )
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            code = plugins.cmd_manage_plugin({"action": "install", "target": str(source), "taskId": "plugin_form_test", "mirror": "pypi"})
+        events = [json.loads(line) for line in output.getvalue().splitlines() if line]
+        self.assertEqual(code, 0, events)
+        return self.tones_row()
+
+    def test_form_operations_add_a_native_tool_entry(self):
+        row = self.form_plugin('form_operations = ["author.tones.fade", "author.tones.gain"]\n'
+                               '[tool.pymss.studio.locales.en]\ntitle = "Tones"\n')
+        self.assertIsNone(row["viewError"])
+        self.assertEqual(row["contributions"]["views"], [{
+            "id": "form", "kind": "form", "title": "Tones", "placements": ["tool"],
+            "operations": ["author.tones.fade", "author.tones.gain"],
+            "pluginId": "author.tones", "category": "edit", "icon": "volume",
+        }])
+        self.assertEqual(plugins._primary_operation(self.root / "installed" / "author.tones"), "author.tones.fade")
+
+    def test_page_views_are_marked_as_pages(self):
+        self.managed("chain")
+        row = next(item for item in plugins._inventory(self.root)["installed"] if item["name"] == "author.chain")
+        self.assertEqual(row["contributions"]["views"][0]["kind"], "page")
+
+    def test_invalid_form_operations_disable_views_without_failing_the_plugin(self):
+        cases = [
+            ('form_operations = []', "1 to 8"),
+            ('form_operations = "author.tones.gain"', "1 to 8"),
+            ('form_operations = [' + ", ".join(['"author.tones.gain"'] * 9) + ']', "1 to 8"),
+            ('form_operations = ["author.tones.gain", "author.tones.gain"]', "Duplicate"),
+            ('form_operations = ["author.tones.missing"]', "not declared"),
+            ('sdk_version = 1\nform_operations = ["author.tones.gain"]\n'
+             '[[tool.pymss.studio.views]]\nid = "form"\nentry = "pyproject.toml"', "reserved"),
+        ]
+        self.form_plugin('form_operations = ["author.tones.gain"]')
+        project = self.root / "installed" / "author.tones" / "pyproject.toml"
+        for studio, message in cases:
+            with self.subTest(studio=studio):
+                project.write_text(self.tones_manifest(studio), encoding="utf-8")
+                row = self.tones_row()
+                self.assertTrue(row["loaded"])
+                self.assertEqual(row["contributions"], {})
+                self.assertEqual(row["viewErrorKind"], "load")
+                self.assertIn(message, row["viewError"])
+
+    def test_field_locales_are_validated_and_bounded(self):
+        long_text = "x" * 600
+        row = self.form_plugin(f'''form_operations = ["author.tones.gain"]
+[tool.pymss.studio.locales.zh-CN]
+title = "音调"
+operations = {{ "author.tones.gain" = "增益" }}
+[tool.pymss.studio.locales.zh-CN.fields."author.tones.gain".params]
+level = {{ title = "电平", description = "{long_text}", options = {{ low = "低", high = 3 }} }}
+empty = {{ title = " " }}
+broken = "电平"
+[tool.pymss.studio.locales.zh-CN.fields."author.tones.gain".inputs]
+audio = {{ title = "输入音频", options = {{ a = "b" }} }}
+[tool.pymss.studio.locales.zh-CN.fields."author.tones.gain".notes]
+level = {{ title = "Ignored" }}
+''')
+        locale = row["locales"]["zh-CN"]
+        self.assertEqual(locale["operations"], {"author.tones.gain": "增益"})
+        self.assertEqual(locale["fields"], {"author.tones.gain": {
+            "params": {"level": {"title": "电平", "description": "x" * 500, "options": {"low": "低"}}},
+            "inputs": {"audio": {"title": "输入音频"}},
+        }})
+        self.assertEqual(row["contributions"]["views"][0]["title"], "author.tones")
+
+    def test_recorded_installations_offer_the_form_entry_before_preparation(self):
+        entry = {
+            "state": "enabled", "revision": 1, "version": "1.0.0", "content": None, "binding": None,
+            "definition": {
+                "description": "",
+                "operations": [{"id": "author.tones.gain", "title": "Gain"}],
+                "studio": {"category": "edit", "form_operations": ["author.tones.gain"]},
+            },
+        }
+        row = plugins._unprepared_row(self.root, "author.tones", entry, [], plugins.runtime_profile())
+        self.assertIsNone(row["viewError"])
+        self.assertEqual(row["contributions"]["views"], [{
+            "id": "form", "kind": "form", "title": "author.tones", "placements": ["tool"],
+            "operations": ["author.tones.gain"], "category": "edit", "pluginId": "author.tones",
+        }])
+        entry["definition"]["studio"]["form_operations"] = ["author.tones.fade"]
+        row = plugins._unprepared_row(self.root, "author.tones", entry, [], plugins.runtime_profile())
+        self.assertEqual(row["contributions"]["views"], [])
+        self.assertIn("not declared", row["viewError"])
+
     def test_manifestless_directory_plugin_has_no_contributions(self):
         manual = self.work / "manual/plain"
         manual.mkdir(parents=True)

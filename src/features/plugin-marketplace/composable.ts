@@ -5,6 +5,7 @@ import { registerWindowCloseGuard } from '@/utils/windowCloseGuards'
 import { localLogRecord, type LogRecord } from '@/utils/logRecord'
 import { getLogLineLevel } from '@/utils/taskLog'
 import type { PluginCategory, PluginLocales } from './presentation'
+import type { PluginToolView } from './toolEntries'
 import { useSettingsStore } from '@/stores/settings'
 import { canApplyPluginUpdate, canCheckPluginUpdate, pluginUpdateKey, type PluginUpdateSelection, type PluginUpdateState } from './updates'
 import { installedPluginKey } from './library'
@@ -67,7 +68,7 @@ export type InstalledPlugin = {
   sourceSubpath?: string | null
   contributions?: {
     graphs?: { id: string; file: string; operation: string }[]
-    views?: { id: string; title: string; entry: string; entryPath?: string; placements: string[]; operation?: string | null; permissions: string[]; sdkVersion?: number; requiredCapabilities?: string[]; category?: string; icon?: string; pluginId?: string; revision?: string }[]
+    views?: PluginToolView[]
   }
 }
 export type PluginUpdate = {
