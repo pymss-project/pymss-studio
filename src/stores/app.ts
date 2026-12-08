@@ -4,7 +4,7 @@ import { defineStore } from 'pinia'
 import { computed, ref, watch } from 'vue'
 import { invoke } from '@tauri-apps/api/core'
 import { createRuntimeQueryQueue, createRuntimeReadCache } from '@/utils/runtimeQueries'
-import { activeRuntimeEnvironment, rocmStableDeviceIds, supportsRuntimeCoreUpdate, supportsRuntimeManagement } from '@/utils/runtime'
+import { activeRuntimeEnvironment, rocmStableDeviceIds, runtimeToActivate, supportsRuntimeCoreUpdate, supportsRuntimeManagement } from '@/utils/runtime'
 import { acceleratorSummary, availableAccelerators } from '@/utils/accelerators'
 import { runtimeOperationError, type RuntimeOperationError } from '@/utils/runtimeErrors'
 import { isTauriRuntime } from '@/utils/appStore'
@@ -341,6 +341,8 @@ export const useAppStore = defineStore('app', () => {
   const externalRuntimeMessage = ref('')
   const externalRuntimeError = ref<RuntimeOperationError | null>(null)
   const externalRuntimeRequest = ref<{ pythonPath: string; initScript: string } | null>(null)
+  const externalRuntimeProbes = ref(0)
+  const externalRuntimeProbing = computed(() => externalRuntimeProbes.value > 0)
   const runtimeEnvSizes = ref<Record<string, number>>({})
   const runtimeRollbackBytes = ref<number | null>(null)
   const runtimeEnvSizesLoading = ref(false)
@@ -770,9 +772,15 @@ export const useAppStore = defineStore('app', () => {
   const externalRuntimeActive = computed(() => String(runtimeInfo.value?.installedBackend || '') === 'external')
 
   async function probeExternalRuntime(pythonPath: string, initScript: string) {
-    return runRuntimeQuery(() => invoke<ExternalRuntimeProbe>('probe_external_runtime', {
-      payload: { pythonPath, ...(initScript ? { initScript } : {}) },
-    }))
+    // A check keeps running after its dialog moves on, and the runtime queue waits for it.
+    externalRuntimeProbes.value += 1
+    try {
+      return await runRuntimeQuery(() => invoke<ExternalRuntimeProbe>('probe_external_runtime', {
+        payload: { pythonPath, ...(initScript ? { initScript } : {}) },
+      }))
+    } finally {
+      externalRuntimeProbes.value -= 1
+    }
   }
 
   async function installExternalRuntime(pythonPath: string, initScript: string, mirror = 'auto', locale = '') {
@@ -798,6 +806,12 @@ export const useAppStore = defineStore('app', () => {
     return taskId
   }
 
+  async function cancelExternalRuntimeInstall() {
+    // Activation replaces the registration and the active pointer together and is not interrupted.
+    if (!externalRuntimeTaskId.value || externalRuntimeStage.value === 'activate') return false
+    return cancelRuntimeBackground('cancel_runtime_install', externalRuntimeTaskId.value)
+  }
+
   function clearExternalRuntimeResult() {
     if (externalRuntimeStatus.value === 'running') return
     externalRuntimeStatus.value = 'idle'
@@ -817,9 +831,19 @@ export const useAppStore = defineStore('app', () => {
   }
 
   async function removeExternalRuntime() {
+    const wasActive = externalRuntimeActive.value
     await mutateRuntime(() => invoke('remove_external_runtime'))
     clearExternalRuntimeResult()
     await refreshAfterExternalRuntimeChange()
+    // As at startup, a single installed environment takes over; several remain an explicit choice.
+    const candidate = wasActive && runtimeManagementSupported.value ? runtimeToActivate(runtimeInfo.value) : undefined
+    if (candidate?.backend && candidate.pythonPath) {
+      try {
+        await activateRuntime(candidate.backend as RuntimeBackend, { pythonPath: candidate.pythonPath }, { onlyIfNoActive: true })
+      } catch (error) {
+        studioLog.warn('Failed to activate the remaining runtime after removing a registered environment', error)
+      }
+    }
   }
 
   function requireRuntimeManagement() {
@@ -1084,6 +1108,10 @@ export const useAppStore = defineStore('app', () => {
     }
     if (runtimeGpuProbeStatus.value === 'running') await cancelRuntimeGpuProbe()
     if (runtimeInstallStatus.value === 'installing') await cancelRuntimeInstall()
+    if (externalRuntimeStatus.value === 'running') {
+      if (externalRuntimeStage.value === 'activate') throw new Error('The environment is being activated. Wait for the operation to finish.')
+      await cancelExternalRuntimeInstall()
+    }
     if (runtimeCoreUpdateStatus.value === 'updating' || runtimeCoreUpdateStatus.value === 'preparing') {
       if (runtimeCoreUpdateStage.value === 'activate') throw new Error('The runtime is being activated. Wait for the operation to finish.')
       await cancelRuntimeCoreUpdate()
@@ -1141,13 +1169,18 @@ export const useAppStore = defineStore('app', () => {
     }
     if (externalRuntimeTaskId.value && taskId === externalRuntimeTaskId.value) {
       if (event.type === 'external_runtime_installed') {
-        externalRuntimeStatus.value = 'success'
         externalRuntimeTaskId.value = null
-        externalRuntimeStage.value = ''
-        externalRuntimeMessage.value = ''
         runtimeGpuProbeReport.value = null
         runtimeCoreVersions.value = null
-        void refreshAfterExternalRuntimeChange().then(() => loadRuntimeCoreVersions()).catch((error) => {
+        // Success is reported once the environment list includes the registration.
+        const runtime = checkRuntimeInfo()
+        void runtime.catch(() => {}).finally(() => {
+          if (externalRuntimeStatus.value !== 'running' || externalRuntimeTaskId.value) return
+          externalRuntimeStatus.value = 'success'
+          externalRuntimeStage.value = ''
+          externalRuntimeMessage.value = ''
+        })
+        void Promise.allSettled([runtime, checkEnv(), refreshModelsAfterRuntimeChange()]).then(() => loadRuntimeCoreVersions()).catch((error) => {
           studioLog.warn('Failed to refresh runtime details after registering an environment', error)
         })
       } else if (event.type === 'external_runtime_stage') {
@@ -1335,8 +1368,8 @@ export const useAppStore = defineStore('app', () => {
     discardRuntimeCorePlan,
     externalRuntimeSupported, externalRuntime, externalRuntimeActive,
     externalRuntimeTaskId, externalRuntimeStatus, externalRuntimeStage, externalRuntimeMessage, externalRuntimeError,
-    externalRuntimeRequest, probeExternalRuntime, installExternalRuntime, activateExternalRuntime, removeExternalRuntime,
-    clearExternalRuntimeResult,
+    externalRuntimeRequest, externalRuntimeProbing, probeExternalRuntime, installExternalRuntime, cancelExternalRuntimeInstall,
+    activateExternalRuntime, removeExternalRuntime, clearExternalRuntimeResult,
     runtimeEnvSizes,
     runtimeRollbackBytes,
     runtimeEnvSizesLoading,

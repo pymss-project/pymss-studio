@@ -43,11 +43,12 @@ _SEARCH_PATH_VARIABLES = frozenset({
     "CPLUS_INCLUDE_PATH", "PKG_CONFIG_PATH", "MANPATH", "CMAKE_PREFIX_PATH",
 })
 _CAPTURE_SEPARATOR = "__PYMSS_STUDIO_INITIALIZED__"
-# Initialization scripts run from a clean environment, so everything they export is recorded even
-# when Studio was started from a shell that had already run them.
+# The environment of the second capture pass, which finds what a script set before Studio started.
 _CAPTURE_INHERITED_VARIABLES = ("HOME", "USER", "LOGNAME", "LANG", "LANGUAGE", "LC_ALL", "TMPDIR")
 _CAPTURE_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 _INIT_TIMEOUT_SECONDS = 60
+# Together with the first pass and the interpreter probe this stays within the caller's time limit.
+_CLEAN_INIT_TIMEOUT_SECONDS = 20
 # Vendor extensions initialise their driver on import, which can take well over a minute.
 _PROBE_TIMEOUT_SECONDS = 180
 _OUTPUT_LIMIT = 2000
@@ -179,35 +180,24 @@ def _output_tail(data: bytes) -> str:
 
 
 def capture_base() -> dict[str, str]:
-    """The environment an initialization script is captured from."""
+    """A clean environment, as a desktop session starts Studio without any script sourced."""
     base = {name: os.environ[name] for name in _CAPTURE_INHERITED_VARIABLES if name in os.environ}
     base["PATH"] = _CAPTURE_PATH
     return base
 
 
-def capture_environment(script: Path, base: dict[str, str]) -> tuple[dict[str, dict[str, str]], str]:
-    """Source ``script`` in bash and return the environment delta with the script's output.
-
-    The exit status of the script is not judged: sourced scripts commonly end with a failed
-    conditional. Whether the environment works is decided by probing the interpreter.
-    """
-    if not init_scripts_supported():
-        raise ExternalRuntimeError("EXTERNAL_RUNTIME_INIT_UNSUPPORTED", "Initialization scripts are supported on Linux and macOS only.")
-    if not script.is_file():
-        raise ExternalRuntimeError("EXTERNAL_RUNTIME_INIT_NOT_FOUND", f"Initialization script not found: {script}")
-    bash = shutil.which("bash", path=base.get("PATH")) or shutil.which("bash")
-    if not bash:
-        raise ExternalRuntimeError("EXTERNAL_RUNTIME_SHELL_MISSING", "bash is required to run the initialization script.")
+def _source(bash: str, script: Path, base: dict[str, str], timeout: int) -> tuple[dict[str, str], dict[str, str], str]:
+    """Source ``script`` from ``base``; return the environment before and after it, and its output."""
     # The script is sourced without arguments: scripts such as conda's ``activate`` pass "$@" on.
     command = 'env -0; printf "%s\\0" "$2"; __pymss_studio_init=$1; set --; . "$__pymss_studio_init" 1>&2 </dev/null; env -0'
     try:
         completed = subprocess.run(
             [bash, "--noprofile", "--norc", "-c", command, "pymss-studio-init", str(script), _CAPTURE_SEPARATOR],
-            env=base, capture_output=True, timeout=_INIT_TIMEOUT_SECONDS,
+            env=base, capture_output=True, timeout=timeout,
         )
     except subprocess.TimeoutExpired as error:
         raise ExternalRuntimeError(
-            "EXTERNAL_RUNTIME_INIT_FAILED", "The initialization script did not finish within 60 seconds.",
+            "EXTERNAL_RUNTIME_INIT_FAILED", f"The initialization script did not finish within {timeout} seconds.",
             _output_tail(error.stderr or b""),
         ) from error
     entries = completed.stdout.decode("utf-8", "replace").split("\0")
@@ -219,7 +209,58 @@ def capture_environment(script: Path, base: dict[str, str]) -> tuple[dict[str, d
     if not any("=" in entry for entry in after):
         # A script that calls ``exit`` ends the shell before the second listing.
         raise ExternalRuntimeError("EXTERNAL_RUNTIME_INIT_FAILED", "The initialization script terminated the shell.", output)
-    return environment_delta(_parse_environment(entries[:index]), _parse_environment(after)), output
+    return _parse_environment(entries[:index]), _parse_environment(after), output
+
+
+def _record_preset_variables(delta: dict[str, dict[str, str]], before: dict[str, str], after: dict[str, str],
+                             clean_before: dict[str, str], clean_after: dict[str, str]) -> None:
+    """Add what the script sets from a clean environment and Studio already had with that very value.
+
+    A value that differs, such as a default the user overrode before starting Studio, is left to
+    the user's environment.
+    """
+    for name, value in clean_after.items():
+        if name in _SHELL_VARIABLES or clean_before.get(name) == value or after.get(name) != before.get(name):
+            continue
+        if name in _SEARCH_PATH_VARIABLES:
+            recorded = {*_path_entries(delta.get("prepend", {}).get(name)), *_path_entries(delta.get("append", {}).get(name))}
+            present = set(_path_entries(after.get(name)))
+            original = set(_path_entries(clean_before.get(name)))
+            entries = [entry for entry in dict.fromkeys(_path_entries(value))
+                       if entry not in original and entry in present and entry not in recorded]
+            if entries:
+                prepend = delta.setdefault("prepend", {})
+                prepend[name] = os.pathsep.join([*_path_entries(prepend.get(name)), *entries])
+        elif after.get(name) == value:
+            delta.setdefault("set", {})[name] = value
+
+
+def capture_environment(script: Path, base: dict[str, str]) -> tuple[dict[str, dict[str, str]], str]:
+    """Source ``script`` in bash and return the environment delta with the script's output.
+
+    The script runs from ``base``, Studio's own environment, so it can use the tools and settings
+    of the session. If Studio was started from a shell that had already run the script, those
+    variables are unchanged by that run; a second run from a clean environment finds them.
+
+    The exit status of the script is not judged: sourced scripts commonly end with a failed
+    conditional. Whether the environment works is decided by probing the interpreter.
+    """
+    if not init_scripts_supported():
+        raise ExternalRuntimeError("EXTERNAL_RUNTIME_INIT_UNSUPPORTED", "Initialization scripts are supported on Linux and macOS only.")
+    if not script.is_file():
+        raise ExternalRuntimeError("EXTERNAL_RUNTIME_INIT_NOT_FOUND", f"Initialization script not found: {script}")
+    bash = shutil.which("bash", path=base.get("PATH")) or shutil.which("bash")
+    if not bash:
+        raise ExternalRuntimeError("EXTERNAL_RUNTIME_SHELL_MISSING", "bash is required to run the initialization script.")
+    before, after, output = _source(bash, script, base, _INIT_TIMEOUT_SECONDS)
+    delta = environment_delta(before, after)
+    try:
+        clean_before, clean_after, _clean_output = _source(bash, script, capture_base(), _CLEAN_INIT_TIMEOUT_SECONDS)
+    except ExternalRuntimeError:
+        # A script that needs the session's environment contributes through the first run only.
+        return delta, output
+    _record_preset_variables(delta, before, after, clean_before, clean_after)
+    return delta, output
 
 
 # ---------------------------------------------------------------------------------------------
@@ -338,7 +379,7 @@ def _inspect(python_path: Path, init_script: Path | None) -> tuple[dict[str, Any
     environment: dict[str, Any] = {}
     output = ""
     if init_script is not None:
-        environment, output = capture_environment(init_script, capture_base())
+        environment, output = capture_environment(init_script, _bootstrap()._probe_environment(environment={}))
     return environment, _run_probe(python_path, environment), output
 
 
@@ -626,7 +667,7 @@ def activate_external_runtime(payload: dict[str, Any]) -> int:
     if probed.get("pymssGraphAvailable") is not True or not all(packages.get(name) is True for name in required):
         return emit_error(
             "EXTERNAL_RUNTIME_UNAVAILABLE",
-            "The registered environment no longer provides the required packages. Update it to repair the installation.",
+            "The registered environment no longer provides the required packages. Check it again to repair the installation.",
             recoverable=True,
         )
     active = {

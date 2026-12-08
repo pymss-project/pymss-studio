@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs'
 import test from 'node:test'
 import vm from 'node:vm'
 import ts from 'typescript'
-import { runtimeErrorDetails, runtimeErrorSummary, runtimeOperationError } from '../src/utils/runtimeErrors.ts'
+import { knownRuntimeErrorSummary, runtimeErrorCode, runtimeErrorDetails, runtimeErrorSummary, runtimeOperationError } from '../src/utils/runtimeErrors.ts'
 
 const locales = Object.fromEntries(['zh-CN', 'en'].map(locale => [locale,
   JSON.parse(readFileSync(new URL(`../src/i18n/${locale}.json`, import.meta.url), 'utf8')).settings,
@@ -99,3 +99,14 @@ for (const locale of ['zh-CN', 'en']) {
     assert.equal(resolve('OTHER_TASK_ERROR', 'Original error'), 'Original error')
   })
 }
+
+test('a code carried only by the error text is recognised', () => {
+  assert.equal(runtimeErrorCode('worker error: RUNTIME_BUSY: The runtime is in use.'), 'RUNTIME_BUSY')
+  assert.equal(runtimeErrorCode('EXTERNAL_RUNTIME_UNSUPPORTED: Registering a Python environment is available on Linux'), 'EXTERNAL_RUNTIME_UNSUPPORTED')
+  assert.equal(runtimeErrorCode({ code: 'TASK_CANCELLED', message: 'RUNTIME_BUSY: ignored' }), 'TASK_CANCELLED')
+  assert.equal(runtimeErrorCode('worker error: CUDA: out of memory'), '')
+  assert.equal(runtimeErrorCode('worker error: The registered environment no longer provides the required packages.'), '')
+  const translateEn = translate('en')
+  assert.equal(knownRuntimeErrorSummary('RUNTIME_BUSY', translateEn), locales.en.runtimeCoreBusy)
+  assert.equal(knownRuntimeErrorSummary('EXTERNAL_RUNTIME_UNSUPPORTED', translateEn), undefined)
+})

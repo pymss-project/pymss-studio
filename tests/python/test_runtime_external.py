@@ -47,7 +47,7 @@ class EnvironmentDeltaTests(unittest.TestCase):
         self.assertEqual(delta, {"prepend": {"PATH": "/x"}})
         self.assertEqual(external.environment_delta({"PATH": f"/a{SEP}/b"}, {"PATH": "/b"}), {})
 
-    def test_scripts_are_captured_from_a_clean_environment(self):
+    def test_the_clean_capture_keeps_only_the_session_basics(self):
         inherited = {"HOME": "/home/user", "VENDOR_HOME": "/opt/vendor", "PATH": f"/tmp/.mount_studio/usr/bin{SEP}/usr/bin"}
         with mock.patch.dict(os.environ, inherited):
             base = external.capture_base()
@@ -84,11 +84,24 @@ class EnvironmentDeltaTests(unittest.TestCase):
 
     @unittest.skipUnless(os.name == "posix", "initialization scripts run in bash")
     def test_variables_studio_already_inherited_are_recorded(self):
-        with tempfile.TemporaryDirectory() as directory, mock.patch.dict(os.environ, {"VENDOR_HOME": "/opt/vendor"}):
+        with tempfile.TemporaryDirectory() as directory:
             script = Path(directory) / "set_env.sh"
-            script.write_text("export VENDOR_HOME=/opt/vendor\n")
-            delta, _output = external.capture_environment(script, external.capture_base())
-        self.assertEqual(delta, {"set": {"VENDOR_HOME": "/opt/vendor"}})
+            script.write_text(
+                'export VENDOR_HOME=/opt/vendor\n'
+                'case ":$PATH:" in *:/opt/vendor/bin:*) ;; *) export PATH="/opt/vendor/bin:$PATH" ;; esac\n'
+            )
+            base = {"PATH": "/opt/vendor/bin:/usr/bin:/bin", "HOME": directory, "VENDOR_HOME": "/opt/vendor"}
+            delta, _output = external.capture_environment(script, base)
+        self.assertEqual(delta, {"set": {"VENDOR_HOME": "/opt/vendor"}, "prepend": {"PATH": "/opt/vendor/bin"}})
+
+    @unittest.skipUnless(os.name == "posix", "initialization scripts run in bash")
+    def test_a_script_runs_with_the_session_and_keeps_user_overrides(self):
+        with tempfile.TemporaryDirectory() as directory:
+            script = Path(directory) / "set_env.sh"
+            script.write_text('export TOOL_LIB="$TOOL_HOME/lib"\nexport VISIBLE_DEVICES="${VISIBLE_DEVICES:-0}"\n')
+            base = {"PATH": "/usr/bin:/bin", "HOME": directory, "TOOL_HOME": "/opt/tool", "VISIBLE_DEVICES": "2,3"}
+            delta, _output = external.capture_environment(script, base)
+        self.assertEqual(delta, {"set": {"TOOL_LIB": "/opt/tool/lib"}})
 
     @unittest.skipUnless(os.name == "posix", "initialization scripts run in bash")
     def test_a_sourced_script_receives_no_arguments(self):

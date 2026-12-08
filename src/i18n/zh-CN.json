@@ -1424,7 +1424,7 @@
       "remove": "移除登记",
       "removeTitle": "移除已登记的环境",
       "removeContent": "Studio 将不再使用该环境，并删除为其安装的 pymss 依赖。环境本身的文件不会被修改。",
-      "removeContentActive": "该环境正在使用中。移除后，如果没有其他已安装的环境，需要重新安装或登记环境才能运行分离任务。环境本身的文件不会被修改。",
+      "removeContentActive": "该环境正在使用中。移除后，如果仅安装了一个其他环境，将自动切换到该环境；否则需要在环境列表中切换或安装环境。环境本身的文件不会被修改。",
       "removed": "已移除环境登记",
       "switchToContent": "当前使用 {current} 环境。是否切换到已登记的 Python 环境？",
       "switchFromContent": "当前使用已登记的 Python 环境。是否切换到已安装的 {target} 环境？",
@@ -1453,7 +1453,7 @@
       "retry": "重试",
       "done": "完成",
       "runInBackground": "后台运行",
-      "installingHint": "关闭此窗口不会中断配置，进度可在环境列表中查看。",
+      "installingHint": "关闭此对话框不会中断配置，进度可在环境列表中查看。",
       "installSuccess": "环境已配置并启用，后续分离任务将使用该环境运行。",
       "checkPython": "Python {version}",
       "checkPythonOld": "Python {version}，需要 3.11 或更高版本",
@@ -1499,7 +1499,14 @@
         "UNSUPPORTED": "当前平台不支持使用已有 Python 环境。",
         "INSTALL_FAILED": "依赖安装或验证失败，请查看技术详情或日志。",
         "UNAVAILABLE": "该环境当前不可用。请确认解释器仍然存在，或重新检测。"
-      }
+      },
+      "checkDeviceAvailable": "{label} 可用",
+      "stageDone": "已完成",
+      "stageActive": "进行中",
+      "stageFailed": "失败",
+      "stagePending": "等待中",
+      "stageCancelled": "已取消",
+      "stageInProgress": "{stage}：进行中"
     },
     "runtimeReinstallTitle": "确认重新安装环境",
     "runtimeReinstallContent": "已安装 {target} 环境。重新安装将替换该环境，过程可能耗时较长。",

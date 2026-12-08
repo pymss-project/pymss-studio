@@ -1910,3 +1910,66 @@ test('runtime activation forwards an explicit physical selection and preserves o
   assert.deepEqual(calls[1].selectedDeviceIds, [])
   assert.equal(Object.hasOwn(calls[2], 'selectedDeviceIds'), false)
 })
+
+test('removing the active registered environment activates the only remaining installed one', async () => {
+  const calls = []
+  let removed = false
+  const app = appStore(async (command, args) => {
+    calls.push(command === 'activate_runtime' ? `${command}:${args.payload.backend}:${args.payload.onlyIfNoActive}` : command)
+    if (command === 'remove_external_runtime') {
+      removed = true
+      return { wasActive: true }
+    }
+    if (command === 'runtime_info') {
+      return removed
+        ? { platform: 'win32', ready: false, installedEnvironments: [{ backend: 'cpu', pythonPath: 'C:/envs/cpu/python.exe', health: 'ready' }] }
+        : { platform: 'win32', ready: true, installedBackend: 'external', installedEnvironments: [{ backend: 'external', pythonPath: '/opt/env/bin/python' }] }
+    }
+    if (command === 'activate_runtime') return true
+    if (command === 'get_env_info' || command === 'runtime_core_versions') return {}
+    throw new Error(`unexpected ${command}`)
+  })
+  await app.checkRuntimeInfo()
+  assert.equal(app.externalRuntimeActive, true)
+  await within(app.removeExternalRuntime(), 'removal')
+  assert.ok(calls.includes('activate_runtime:cpu:true'), calls.join(', '))
+})
+
+test('a registration reports success once the environment list includes it and cannot be cancelled while activating', async () => {
+  const info = deferred()
+  const calls = []
+  const app = appStore(async command => {
+    calls.push(command)
+    if (command === 'start_external_runtime_install' || command === 'cancel_runtime_install') return true
+    if (command === 'runtime_info') return info.promise
+    if (command === 'get_env_info' || command === 'runtime_core_versions') return {}
+    throw new Error(`unexpected ${command}`)
+  })
+  const taskId = await within(app.installExternalRuntime('/opt/env/bin/python', ''), 'install ACK')
+  app.handleRuntimeEvent({ type: 'external_runtime_stage', taskId, payload: { stage: 'activate' } })
+  assert.equal(await app.cancelExternalRuntimeInstall(), false)
+  app.handleRuntimeEvent({ type: 'external_runtime_installed', taskId, payload: {} })
+  await pause()
+  assert.equal(app.externalRuntimeStatus, 'running')
+  info.resolve({ platform: 'win32', ready: true, installedBackend: 'external', installedEnvironments: [{ backend: 'external', pythonPath: '/opt/env/bin/python' }] })
+  await pause()
+  await pause()
+  assert.equal(app.externalRuntimeStatus, 'success')
+  assert.equal(app.externalRuntime?.pythonPath, '/opt/env/bin/python')
+  assert.equal(calls.includes('cancel_runtime_install'), false)
+})
+
+test('a registration can be cancelled before activation and reports the cancellation', async () => {
+  const app = appStore(async command => {
+    if (command === 'start_external_runtime_install' || command === 'cancel_runtime_install') return true
+    if (command === 'runtime_info') return { platform: 'win32', ready: true }
+    if (command === 'get_env_info' || command === 'runtime_core_versions') return {}
+    throw new Error(`unexpected ${command}`)
+  })
+  const taskId = await within(app.installExternalRuntime('/opt/env/bin/python', ''), 'install ACK')
+  app.handleRuntimeEvent({ type: 'external_runtime_stage', taskId, payload: { stage: 'install' } })
+  assert.equal(await app.cancelExternalRuntimeInstall(), true)
+  assert.equal(app.externalRuntimeStatus, 'error')
+  assert.equal(app.externalRuntimeError?.code, 'TASK_CANCELLED')
+  await within(app.checkRuntimeInfo(), 'query after cancellation')
+})

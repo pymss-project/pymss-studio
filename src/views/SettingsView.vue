@@ -18,7 +18,7 @@ import appLogo from '@/assets/app-logo-symbol-canvas.png'
 import { SYSTEM_LOCALE, setLocale, type LocaleSetting } from '@/i18n'
 import { useSettingsStore } from '@/stores/settings'
 import { useAppStore, type InstalledRuntime, type RuntimeBackend, type RuntimeCoreMode, type RuntimeInstallPlan, type RuntimeInstallOptions } from '@/stores/app'
-import { runtimeErrorDetails, runtimeErrorSummary } from '@/utils/runtimeErrors'
+import { knownRuntimeErrorSummary, runtimeErrorCode, runtimeErrorDetails, runtimeErrorSummary } from '@/utils/runtimeErrors'
 import { useUpdateStore } from '@/stores/update'
 import {
   detectRuntimePlatform,
@@ -220,6 +220,7 @@ const externalRuntimeDialogVisible = ref(false)
 const externalRuntimeRecheck = ref<ExternalRuntimeTarget | null>(null)
 const externalRuntimeActivating = ref(false)
 const externalRuntimeRemoving = ref(false)
+const externalRuntimeCancelling = ref(false)
 const externalRuntimeInstalling = computed(() => app.externalRuntimeStatus === 'running')
 const runtimeLogDialogVisible = ref(false)
 const runtimeLogPre = ref<HTMLElement | null>(null)
@@ -357,10 +358,12 @@ const runtimeCoreUpdating = computed(() => app.runtimeCoreUpdateStatus === 'upda
 const runtimeCoreErrorSummary = computed(() => runtimeErrorSummary(app.runtimeCoreUpdateError || app.runtimeCoreUpdateMessage, t))
 const runtimeCoreErrorDetails = computed(() => runtimeErrorDetails(app.runtimeCoreUpdateError || app.runtimeCoreUpdateMessage))
 // Runtime detection and install/switch/delete all access the runtime state, so only one may run at a time.
-const runtimeBusy = computed(() => app.runtimeHardwareInventoryLoading || runtimeDetecting.value || runtimeInstalling.value || runtimeCoreUpdating.value || runtimeCoreActionPending.value
+const runtimeOperationBusy = computed(() => app.runtimeHardwareInventoryLoading || runtimeDetecting.value || runtimeInstalling.value || runtimeCoreUpdating.value || runtimeCoreActionPending.value
   || runtimeGpuRunning.value || runtimeMaintenanceRunning.value || runtimeMaintenancePreparing.value
   || runtimeActivating.value !== null || runtimeDeleting.value !== null
   || externalRuntimeInstalling.value || externalRuntimeActivating.value || externalRuntimeRemoving.value)
+// An environment check holds the runtime queue as well; the dialog explains its own.
+const runtimeBusy = computed(() => runtimeOperationBusy.value || app.externalRuntimeProbing)
 const runtimeCurrentError = computed(() => {
   const error = runtimeLoadError(app.runtimeInfo, app.envInfo)
   return error.toLowerCase().includes('winerror 1455') ? t('settings.runtimePageFileError') : error
@@ -818,9 +821,22 @@ async function activateExternalRuntime() {
     message.success(t('settings.runtimeActivateSuccess'))
     void app.loadRuntimeCoreVersions().catch(() => {})
   } catch (error) {
-    message.error(t('settings.externalRuntime.activateFailed', { reason: error instanceof Error ? error.message : String(error) }))
+    // The worker's description of an unusable environment is in the session log; checking it again shows the cause.
+    message.error(knownRuntimeErrorSummary(runtimeErrorCode(error), t)
+      ?? t('settings.externalRuntime.activateFailed', { reason: t('settings.externalRuntime.errors.UNAVAILABLE') }))
   } finally {
     externalRuntimeActivating.value = false
+  }
+}
+
+async function cancelExternalRuntimeInstall() {
+  externalRuntimeCancelling.value = true
+  try {
+    await app.cancelExternalRuntimeInstall()
+  } catch (error) {
+    message.error(error instanceof Error ? error.message : String(error))
+  } finally {
+    externalRuntimeCancelling.value = false
   }
 }
 
@@ -2300,7 +2316,7 @@ onMounted(async () => {
                   {{ t('settings.externalRuntime.initScriptLine', {
                     path: app.externalRuntime.initScript,
                     count: app.externalRuntime.environmentVariables?.length || 0,
-                  }) }}
+                  }, app.externalRuntime.environmentVariables?.length || 0) }}
                 </p>
                 <p v-if="app.externalRuntime?.health === 'broken'" class="runtime-env-card__desc">{{ t('settings.externalRuntime.brokenHint') }}</p>
 
@@ -2369,7 +2385,18 @@ onMounted(async () => {
                   <span class="runtime-env-card__progress-msg">
                     {{ app.externalRuntimeStage ? t(`settings.externalRuntime.stages.${app.externalRuntimeStage}`) : t('settings.externalRuntime.installing') }}
                   </span>
-                  <n-button size="tiny" tertiary @click="openExternalRuntime()">{{ t('settings.externalRuntime.viewProgress') }}</n-button>
+                  <div class="runtime-env-card__progress-actions">
+                    <n-button size="tiny" tertiary @click="openExternalRuntime()">{{ t('settings.externalRuntime.viewProgress') }}</n-button>
+                    <n-button
+                      v-if="app.externalRuntimeTaskId && app.externalRuntimeStage !== 'activate'"
+                      size="tiny"
+                      tertiary
+                      :loading="externalRuntimeCancelling"
+                      @click="cancelExternalRuntimeInstall"
+                    >
+                      {{ t('common.cancel') }}
+                    </n-button>
+                  </div>
                 </div>
               </div>
               <section v-if="runtimeCompactCards.length" class="runtime-env-compact" :aria-label="t('settings.runtimeAvailableSection')">
@@ -2415,7 +2442,8 @@ onMounted(async () => {
                 </div>
               </section>
               <n-alert
-                v-if="app.externalRuntimeSupported && app.externalRuntimeStatus === 'error' && !externalRuntimeDialogVisible"
+                v-if="app.externalRuntimeSupported && app.externalRuntimeStatus === 'error' && !externalRuntimeDialogVisible
+                  && app.externalRuntimeError?.code !== 'TASK_CANCELLED'"
                 type="error"
                 :bordered="false"
                 closable
@@ -2795,7 +2823,7 @@ onMounted(async () => {
       :recheck="externalRuntimeRecheck"
       :mirror="runtimeMirror"
       :locale="currentLocale"
-      :busy="runtimeBusy && !externalRuntimeInstalling"
+      :busy="runtimeOperationBusy && !externalRuntimeInstalling"
       @reveal="revealPath"
     />
     <n-modal :aria-label="t('settings.runtimeRocmManage')" v-model:show="rocmDialogVisible" preset="card" style="width:min(720px, 94vw)" :title="t('settings.runtimeRocmManage')" :mask-closable="!rocmPlanLoading" :closable="!rocmPlanLoading">
@@ -3960,6 +3988,10 @@ onMounted(async () => {
   grid-template-columns: max-content minmax(0, 1fr) auto;
 }
 
+.runtime-env-row--external .runtime-env-row__desc {
+  white-space: normal;
+}
+
 .runtime-env-row--requested {
   border-style: solid;
   border-color: var(--primary-border);
@@ -3982,7 +4014,7 @@ onMounted(async () => {
   .runtime-env-row__meta { grid-column: 1; grid-row: 2; }
   .runtime-env-row :deep(.n-button) { grid-column: 2; grid-row: 1 / span 2; }
   .runtime-env-row--external { grid-template-columns: minmax(0, 1fr) auto; }
-  .runtime-env-row--external :deep(.n-button) { grid-row: 1; }
+  .runtime-env-row--external .runtime-env-row__desc { display: block; grid-column: 1; grid-row: 2; }
 }
 
 .runtime-env-card__path {

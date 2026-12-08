@@ -5,11 +5,11 @@ import { useMessage } from 'naive-ui'
 import { invoke } from '@tauri-apps/api/core'
 import {
   AlertCircleOutline, CheckmarkCircleOutline, CloseCircleOutline, EllipseOutline, FolderOpenOutline,
-  InformationCircleOutline,
+  InformationCircleOutline, RemoveCircleOutline,
 } from '@vicons/ionicons5'
 import { useAppStore, type AcceleratorInfo, type ExternalRuntimeProbe } from '@/stores/app'
 import { acceleratorLabel } from '@/utils/accelerators'
-import { runtimeErrorDetails, runtimeErrorSummary } from '@/utils/runtimeErrors'
+import { knownRuntimeErrorSummary, runtimeErrorCode, runtimeErrorDetails, runtimeOperationError } from '@/utils/runtimeErrors'
 
 export type ExternalRuntimeTarget = { pythonPath: string; initScript: string }
 
@@ -41,12 +41,16 @@ const pythonPath = ref('')
 const initScript = ref('')
 const probing = ref(false)
 const probe = ref<ExternalRuntimeProbe | null>(null)
-const probeFailure = ref('')
+const probeFailure = ref<unknown>(null)
+const cancelling = ref(false)
 let probeRun = 0
 
 const initScriptSupported = computed(() => !['win32', 'windows'].includes(String(app.runtimeInfo?.platform || '').toLowerCase()))
 const requestedInitScript = computed(() => initScriptSupported.value ? initScript.value.trim() : '')
 const installing = computed(() => app.externalRuntimeStatus === 'running')
+// A check this dialog has moved on from still holds the runtime queue until it ends.
+const blocked = computed(() => props.busy || (!probing.value && app.externalRuntimeProbing))
+const cancellable = computed(() => Boolean(app.externalRuntimeTaskId) && app.externalRuntimeStage !== 'activate')
 
 watch(() => props.show, (visible) => {
   if (!visible) return
@@ -110,12 +114,12 @@ async function runProbe() {
   step.value = STEP_CHECK
   probing.value = true
   probe.value = null
-  probeFailure.value = ''
+  probeFailure.value = null
   try {
     const result = await app.probeExternalRuntime(pythonPath.value.trim(), requestedInitScript.value)
     if (run === probeRun) probe.value = result
   } catch (error) {
-    if (run === probeRun) probeFailure.value = error instanceof Error ? error.message : String(error)
+    if (run === probeRun) probeFailure.value = error
   } finally {
     if (run === probeRun) probing.value = false
   }
@@ -129,7 +133,7 @@ function backToSelect() {
 }
 
 async function install() {
-  if (props.busy) return
+  if (blocked.value) return
   step.value = STEP_INSTALL
   try {
     await app.installExternalRuntime(pythonPath.value.trim(), requestedInitScript.value, props.mirror, props.locale)
@@ -138,17 +142,36 @@ async function install() {
   }
 }
 
-function errorText(code: string | undefined, fallback: () => string) {
-  const key = code?.startsWith('EXTERNAL_RUNTIME_') ? `settings.externalRuntime.errors.${code.slice('EXTERNAL_RUNTIME_'.length)}` : ''
-  return key && te(key) ? t(key) : fallback()
+async function cancelInstall() {
+  cancelling.value = true
+  try {
+    await app.cancelExternalRuntimeInstall()
+  } catch (error) {
+    message.error(error instanceof Error ? error.message : String(error))
+  } finally {
+    cancelling.value = false
+  }
+}
+
+/** The dialog's own message for a code, else a shared runtime message, else the step's general one. */
+function errorText(code: string, fallback: 'PROBE_FAILED' | 'INSTALL_FAILED') {
+  const key = code.startsWith('EXTERNAL_RUNTIME_') ? `settings.externalRuntime.errors.${code.slice('EXTERNAL_RUNTIME_'.length)}` : ''
+  if (key && te(key)) return t(key)
+  return knownRuntimeErrorSummary(code, t) ?? t(`settings.externalRuntime.errors.${fallback}`)
 }
 
 const probeError = computed(() => {
-  if (probeFailure.value) return { text: t('settings.externalRuntime.errors.PROBE_FAILED'), detail: probeFailure.value }
+  if (probeFailure.value !== null) {
+    const code = runtimeErrorCode(probeFailure.value)
+    return {
+      text: errorText(code === 'WORKER_QUERY_TIMEOUT' ? 'EXTERNAL_RUNTIME_PROBE_TIMEOUT' : code, 'PROBE_FAILED'),
+      detail: runtimeOperationError(probeFailure.value).message,
+    }
+  }
   const error = probe.value?.error
   if (!error) return null
   return {
-    text: errorText(error.code, () => t('settings.externalRuntime.errors.PROBE_FAILED')),
+    text: errorText(error.code || '', 'PROBE_FAILED'),
     detail: [error.message, error.detail].filter(Boolean).join('\n'),
   }
 })
@@ -194,7 +217,14 @@ const checks = computed<CheckItem[]>(() => {
     for (const accelerator of accelerators) {
       const label = acceleratorLabel(accelerator)
       items.push(accelerator.available
-        ? { key: `device-${accelerator.backend}`, state: 'ok', text: t('settings.externalRuntime.checkDevice', { label, devices: deviceSummary(accelerator) }) }
+        ? {
+            key: `device-${accelerator.backend}`,
+            state: 'ok',
+            // Apple's accelerators address the whole GPU and list no devices.
+            text: accelerator.devices.length
+              ? t('settings.externalRuntime.checkDevice', { label, devices: deviceSummary(accelerator) })
+              : t('settings.externalRuntime.checkDeviceAvailable', { label }),
+          }
         : {
             key: `device-${accelerator.backend}`,
             state: 'warn',
@@ -213,7 +243,7 @@ const checks = computed<CheckItem[]>(() => {
       key: 'variables',
       state: 'info',
       text: names.length
-        ? t('settings.externalRuntime.checkVariables', { count: names.length })
+        ? t('settings.externalRuntime.checkVariables', names.length)
         : t('settings.externalRuntime.checkVariablesNone'),
       detail: names.length ? names.join('\n') : undefined,
       detailLabel: t('settings.externalRuntime.variableList'),
@@ -236,14 +266,44 @@ const replacedPath = computed(() => {
 
 const stageIndex = computed(() => STAGES.indexOf(app.externalRuntimeStage as typeof STAGES[number]))
 
-function stageState(index: number): 'done' | 'active' | 'error' | 'pending' {
+function stageState(index: number): 'done' | 'active' | 'error' | 'cancelled' | 'pending' {
   if (app.externalRuntimeStatus === 'success' || index < stageIndex.value) return 'done'
-  if (index === Math.max(stageIndex.value, 0)) return app.externalRuntimeStatus === 'error' ? 'error' : 'active'
+  if (index === Math.max(stageIndex.value, 0)) {
+    if (app.externalRuntimeStatus !== 'error') return 'active'
+    return installCancelled.value ? 'cancelled' : 'error'
+  }
   return 'pending'
 }
 
+const STAGE_STATE_KEYS = {
+  done: 'settings.externalRuntime.stageDone',
+  active: 'settings.externalRuntime.stageActive',
+  error: 'settings.externalRuntime.stageFailed',
+  cancelled: 'settings.externalRuntime.stageCancelled',
+  pending: 'settings.externalRuntime.stagePending',
+} as const
+
+function stageStateLabel(index: number) {
+  return t(STAGE_STATE_KEYS[stageState(index)])
+}
+
+// Announced to assistive technology as the configuration advances.
+const stageAnnouncement = computed(() => {
+  if (!installing.value || stageIndex.value < 0) return ''
+  return t('settings.externalRuntime.stageInProgress', { stage: t(`settings.externalRuntime.stages.${STAGES[stageIndex.value]}`) })
+})
+
+const STAGE_ICONS = {
+  done: CheckmarkCircleOutline,
+  error: CloseCircleOutline,
+  cancelled: RemoveCircleOutline,
+  pending: EllipseOutline,
+} as const
+
 const installError = computed(() => app.externalRuntimeError)
-const installErrorText = computed(() => errorText(installError.value?.code, () => runtimeErrorSummary(installError.value, t)))
+const installErrorCode = computed(() => runtimeErrorCode(installError.value))
+const installCancelled = computed(() => installErrorCode.value === 'TASK_CANCELLED')
+const installErrorText = computed(() => errorText(installErrorCode.value, 'INSTALL_FAILED'))
 const installErrorDetails = computed(() => runtimeErrorDetails(installError.value))
 const installLogPath = computed(() => {
   const value = installError.value?.diagnostics.logPath
@@ -282,9 +342,9 @@ const installLogPath = computed(() => {
               :placeholder="t('settings.externalRuntime.pythonPlaceholder')"
               :input-props="{ id: 'external-runtime-python', spellcheck: false, autocomplete: 'off' }"
               clearable
-              @keydown.enter.prevent="pythonPath.trim() && !busy && runProbe()"
+              @keydown.enter.prevent="pythonPath.trim() && !blocked && runProbe()"
             />
-            <n-button secondary @click="pickFile('python')">
+            <n-button secondary :aria-label="t('settings.externalRuntime.pickPython')" @click="pickFile('python')">
               <template #icon><n-icon :component="FolderOpenOutline" /></template>
               {{ t('settings.externalRuntime.browse') }}
             </n-button>
@@ -299,7 +359,7 @@ const installLogPath = computed(() => {
               :input-props="{ id: 'external-runtime-init', spellcheck: false, autocomplete: 'off' }"
               clearable
             />
-            <n-button secondary @click="pickFile('init')">
+            <n-button secondary :aria-label="t('settings.externalRuntime.pickInit')" @click="pickFile('init')">
               <template #icon><n-icon :component="FolderOpenOutline" /></template>
               {{ t('settings.externalRuntime.browse') }}
             </n-button>
@@ -355,16 +415,18 @@ const installLogPath = computed(() => {
       </section>
 
       <section v-else class="ert-section">
-        <ol class="ert-stages" aria-live="polite">
+        <p class="sr-only" role="status">{{ stageAnnouncement }}</p>
+        <ol class="ert-stages">
           <li v-for="(stage, index) in STAGES" :key="stage" class="ert-stage" :class="`ert-stage--${stageState(index)}`">
             <n-spin v-if="stageState(index) === 'active'" :size="14" class="ert-stage__icon" />
             <n-icon
               v-else
               class="ert-stage__icon"
               size="16"
-              :component="stageState(index) === 'done' ? CheckmarkCircleOutline : stageState(index) === 'error' ? CloseCircleOutline : EllipseOutline"
+              :component="STAGE_ICONS[stageState(index) as keyof typeof STAGE_ICONS]"
             />
             <span>{{ t(`settings.externalRuntime.stages.${stage}`) }}</span>
+            <span class="sr-only">{{ stageStateLabel(index) }}</span>
           </li>
         </ol>
         <p v-if="installing && app.externalRuntimeMessage" class="ert-log-line" :title="app.externalRuntimeMessage">{{ app.externalRuntimeMessage }}</p>
@@ -372,16 +434,16 @@ const installLogPath = computed(() => {
         <n-alert v-if="app.externalRuntimeStatus === 'success'" type="success" :bordered="false" class="ert-alert">
           {{ t('settings.externalRuntime.installSuccess') }}
         </n-alert>
-        <n-alert v-else-if="app.externalRuntimeStatus === 'error'" type="error" :bordered="false" class="ert-alert">
+        <n-alert v-else-if="app.externalRuntimeStatus === 'error'" :type="installCancelled ? 'info' : 'error'" :bordered="false" class="ert-alert">
           {{ installErrorText }}
-          <details class="ert-details">
+          <details v-if="!installCancelled" class="ert-details">
             <summary>{{ t('settings.runtimeErrorDetails') }}</summary>
             <pre>{{ installErrorDetails }}</pre>
           </details>
         </n-alert>
       </section>
 
-      <p v-if="busy && !installing && step !== STEP_INSTALL" class="ert-hint ert-hint--muted ert-busy">
+      <p v-if="blocked && !installing" class="ert-hint ert-hint--muted ert-busy">
         {{ t('settings.externalRuntime.busy') }}
       </p>
 
@@ -390,19 +452,20 @@ const installLogPath = computed(() => {
           <template v-if="step === STEP_SELECT">
             <div class="ert-footer__spacer" />
             <n-button secondary @click="close">{{ t('common.cancel') }}</n-button>
-            <n-button type="primary" :disabled="!pythonPath.trim() || busy" @click="runProbe">
+            <n-button type="primary" :disabled="!pythonPath.trim() || blocked" @click="runProbe">
               {{ t('settings.externalRuntime.check') }}
             </n-button>
           </template>
           <template v-else-if="step === STEP_CHECK">
             <n-button secondary @click="backToSelect">{{ t('settings.externalRuntime.back') }}</n-button>
             <div class="ert-footer__spacer" />
-            <n-button v-if="!probing" secondary :disabled="busy" @click="runProbe">{{ t('settings.externalRuntime.recheck') }}</n-button>
-            <n-button type="primary" :disabled="probing || !probe?.compatible || busy" @click="install">
+            <n-button v-if="!probing" secondary :disabled="blocked" @click="runProbe">{{ t('settings.externalRuntime.recheck') }}</n-button>
+            <n-button type="primary" :disabled="probing || !probe?.compatible || blocked" @click="install">
               {{ t('settings.externalRuntime.confirm') }}
             </n-button>
           </template>
           <template v-else-if="installing">
+            <n-button v-if="cancellable" tertiary :loading="cancelling" @click="cancelInstall">{{ t('common.cancel') }}</n-button>
             <div class="ert-footer__spacer" />
             <n-button secondary @click="close">{{ t('settings.externalRuntime.runInBackground') }}</n-button>
           </template>
@@ -410,7 +473,7 @@ const installLogPath = computed(() => {
             <n-button secondary @click="backToSelect">{{ t('settings.externalRuntime.back') }}</n-button>
             <div class="ert-footer__spacer" />
             <n-button v-if="installLogPath" tertiary @click="emit('reveal', installLogPath)">{{ t('settings.runtimeOpenInstallLog') }}</n-button>
-            <n-button type="primary" :disabled="busy" @click="install">{{ t('settings.externalRuntime.retry') }}</n-button>
+            <n-button type="primary" :disabled="blocked" @click="install">{{ t('settings.externalRuntime.retry') }}</n-button>
           </template>
           <template v-else>
             <div class="ert-footer__spacer" />
@@ -589,7 +652,8 @@ const installLogPath = computed(() => {
 }
 
 .ert-stage--active,
-.ert-stage--done {
+.ert-stage--done,
+.ert-stage--cancelled {
   color: var(--on-surface);
 }
 

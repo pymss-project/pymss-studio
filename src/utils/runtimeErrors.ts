@@ -48,6 +48,20 @@ const SUMMARY_KEYS: Record<string, string> = {
   ROCM_NATIVE_CHECK_FAILED: 'settings.runtimeRocmNativeCheckFailed',
 }
 
+// Rust reports admission, platform and time-limit failures as text: `worker error: CODE: message`.
+const TEXT_CODE = /^(?:worker error: )?([A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+): /
+
+/** The code of a failure, including one that only its message carries. */
+export function runtimeErrorCode(value: unknown): string {
+  const error = runtimeOperationError(value)
+  return error.code || TEXT_CODE.exec(error.message)?.[1] || ''
+}
+
+/** The summary of a code that has a dedicated message. */
+export function knownRuntimeErrorSummary(code: string, translate: (key: string) => string): string | undefined {
+  return Object.hasOwn(SUMMARY_KEYS, code) ? translate(SUMMARY_KEYS[code]!) : undefined
+}
+
 export function runtimeErrorSummary(value: unknown, translate: (key: string) => string): string {
   const code = runtimeOperationError(value).code
   return translate(Object.hasOwn(SUMMARY_KEYS, code) ? SUMMARY_KEYS[code]! : 'settings.runtimeCoreOperationFailed')
