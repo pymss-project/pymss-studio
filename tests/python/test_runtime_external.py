@@ -42,9 +42,18 @@ class EnvironmentDeltaTests(unittest.TestCase):
             "append": {"PATH": "/cann/tools"},
         })
 
-    def test_a_rewritten_search_path_is_recorded_as_a_value(self):
-        delta = external.environment_delta({"PATH": f"/a{SEP}/b"}, {"PATH": f"/b{SEP}/x{SEP}/a"})
-        self.assertEqual(delta, {"set": {"PATH": f"/b{SEP}/x{SEP}/a"}})
+    def test_a_rewritten_search_path_contributes_only_the_entries_it_added(self):
+        delta = external.environment_delta({"PATH": f"/a{SEP}/b"}, {"PATH": f"/b{SEP}/x{SEP}/a{SEP}/x"})
+        self.assertEqual(delta, {"prepend": {"PATH": "/x"}})
+        self.assertEqual(external.environment_delta({"PATH": f"/a{SEP}/b"}, {"PATH": "/b"}), {})
+
+    def test_scripts_are_captured_from_a_clean_environment(self):
+        inherited = {"HOME": "/home/user", "VENDOR_HOME": "/opt/vendor", "PATH": f"/tmp/.mount_studio/usr/bin{SEP}/usr/bin"}
+        with mock.patch.dict(os.environ, inherited):
+            base = external.capture_base()
+        self.assertEqual(base["HOME"], "/home/user")
+        self.assertNotIn("VENDOR_HOME", base)
+        self.assertNotIn(".mount_studio", base["PATH"])
 
     def test_applying_extends_the_current_paths_and_sets_values(self):
         env = {"PATH": f"/studio/tools{SEP}/usr/bin", "PYTHONPATH": "/overlay"}
@@ -72,6 +81,14 @@ class EnvironmentDeltaTests(unittest.TestCase):
             delta, output = external.capture_environment(script, base)
         self.assertEqual(delta, {"set": {"VENDOR_HOME": "/opt/vendor"}, "prepend": {"PATH": "/opt/vendor/bin"}})
         self.assertEqual(output, "configured")
+
+    @unittest.skipUnless(os.name == "posix", "initialization scripts run in bash")
+    def test_variables_studio_already_inherited_are_recorded(self):
+        with tempfile.TemporaryDirectory() as directory, mock.patch.dict(os.environ, {"VENDOR_HOME": "/opt/vendor"}):
+            script = Path(directory) / "set_env.sh"
+            script.write_text("export VENDOR_HOME=/opt/vendor\n")
+            delta, _output = external.capture_environment(script, external.capture_base())
+        self.assertEqual(delta, {"set": {"VENDOR_HOME": "/opt/vendor"}})
 
     @unittest.skipUnless(os.name == "posix", "initialization scripts run in bash")
     def test_a_sourced_script_receives_no_arguments(self):
@@ -237,6 +254,16 @@ class RegisteredRuntimeTests(unittest.TestCase):
         self.assertFalse(external.registration_path(self.envs).exists())
         self.assertFalse(external.overlay_root(self.envs).exists())
         self.assertTrue(self.python.is_file())
+        self.assertEqual(events(output)[-1]["payload"], {"wasActive": True})
+
+    def test_removal_clears_the_pointer_of_an_interpreter_that_is_gone(self):
+        self.register()
+        self.activate()
+        self.python.unlink()
+        output = io.StringIO()
+        with redirect_stdout(output):
+            self.assertEqual(external.cmd_remove_external_runtime({}), 0)
+        self.assertFalse(self.active_file.exists())
         self.assertEqual(events(output)[-1]["payload"], {"wasActive": True})
 
     def test_managed_interpreters_cannot_be_registered(self):

@@ -43,6 +43,10 @@ _SEARCH_PATH_VARIABLES = frozenset({
     "CPLUS_INCLUDE_PATH", "PKG_CONFIG_PATH", "MANPATH", "CMAKE_PREFIX_PATH",
 })
 _CAPTURE_SEPARATOR = "__PYMSS_STUDIO_INITIALIZED__"
+# Initialization scripts run from a clean environment, so everything they export is recorded even
+# when Studio was started from a shell that had already run them.
+_CAPTURE_INHERITED_VARIABLES = ("HOME", "USER", "LOGNAME", "LANG", "LANGUAGE", "LC_ALL", "TMPDIR")
+_CAPTURE_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 _INIT_TIMEOUT_SECONDS = 60
 # Vendor extensions initialise their driver on import, which can take well over a minute.
 _PROBE_TIMEOUT_SECONDS = 180
@@ -114,13 +118,18 @@ def environment_delta(before: dict[str, str], after: dict[str, str]) -> dict[str
             continue
         if name in _SEARCH_PATH_VARIABLES:
             extension = _search_path_extension(before.get(name), value)
-            if extension is not None:
-                prefix, suffix = extension
-                if prefix:
-                    delta["prepend"][name] = prefix
-                if suffix:
-                    delta["append"][name] = suffix
-                continue
+            if extension is None:
+                # A script that rewrites the value, for example to remove duplicates, contributes the
+                # entries it added; the worker keeps its own search paths.
+                existing = set(_path_entries(before.get(name)))
+                added = dict.fromkeys(entry for entry in _path_entries(value) if entry not in existing)
+                extension = os.pathsep.join(added), ""
+            prefix, suffix = extension
+            if prefix:
+                delta["prepend"][name] = prefix
+            if suffix:
+                delta["append"][name] = suffix
+            continue
         delta["set"][name] = value
     return {kind: values for kind, values in delta.items() if values}
 
@@ -167,6 +176,13 @@ def _parse_environment(entries: list[str]) -> dict[str, str]:
 def _output_tail(data: bytes) -> str:
     text = data.decode("utf-8", "replace").strip()
     return text[-_OUTPUT_LIMIT:]
+
+
+def capture_base() -> dict[str, str]:
+    """The environment an initialization script is captured from."""
+    base = {name: os.environ[name] for name in _CAPTURE_INHERITED_VARIABLES if name in os.environ}
+    base["PATH"] = _CAPTURE_PATH
+    return base
 
 
 def capture_environment(script: Path, base: dict[str, str]) -> tuple[dict[str, dict[str, str]], str]:
@@ -322,7 +338,7 @@ def _inspect(python_path: Path, init_script: Path | None) -> tuple[dict[str, Any
     environment: dict[str, Any] = {}
     output = ""
     if init_script is not None:
-        environment, output = capture_environment(init_script, _bootstrap()._probe_environment(environment={}))
+        environment, output = capture_environment(init_script, capture_base())
     return environment, _run_probe(python_path, environment), output
 
 
@@ -640,8 +656,12 @@ def _remove_external_runtime(payload: dict[str, Any]) -> int:
     del payload
     bootstrap = _bootstrap()
     root = bootstrap.RUNTIME_ENVS_DIR
-    active = bootstrap._resolve_runtime_state_from(bootstrap.ACTIVE_RUNTIME_FILE)
-    was_active = bool(active and str(active.get("backend") or "").strip().lower() == EXTERNAL_BACKEND)
+    # The pointer is read as recorded: an environment is often removed because its interpreter is gone.
+    try:
+        active = json.loads(bootstrap.ACTIVE_RUNTIME_FILE.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        active = None
+    was_active = isinstance(active, dict) and str(active.get("backend") or "").strip().lower() == EXTERNAL_BACKEND
     if was_active:
         bootstrap.ACTIVE_RUNTIME_FILE.unlink(missing_ok=True)
     registration_path(root).unlink(missing_ok=True)

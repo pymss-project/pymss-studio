@@ -35,7 +35,9 @@ pub(crate) fn operation_feature(command: &str) -> Option<&'static str> {
         | "activate_runtime"
         | "delete_runtime"
         | "update_runtime_core"
-        | "manage_optional_package" => Some("runtime"),
+        | "manage_optional_package"
+        | "install_external_runtime"
+        | "remove_external_runtime" => Some("runtime"),
         "download_model"
         | "delete_model"
         | "delete_tool_model"

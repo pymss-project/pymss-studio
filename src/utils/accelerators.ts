@@ -14,7 +14,7 @@ const ACCELERATOR_LABELS: Record<string, string> = {
   mps: 'Apple MPS',
 }
 
-/** Vendor stacks that drive their GPUs through torch's CUDA API are named after the hardware. */
+/** Vendor stacks that drive their GPUs through torch's CUDA or HIP API are named after the hardware. */
 const CUDA_VENDOR_LABELS: Record<string, string> = {
   hygon: 'Hygon DCU',
   iluvatar: 'Iluvatar CoreX',
@@ -26,7 +26,9 @@ const CUDA_VENDOR_LABELS: Record<string, string> = {
 }
 
 export function acceleratorLabel(accelerator: Pick<AcceleratorInfo, 'backend' | 'vendor'>): string {
-  if (accelerator.backend === 'cuda' && CUDA_VENDOR_LABELS[accelerator.vendor]) return CUDA_VENDOR_LABELS[accelerator.vendor]
+  if ((accelerator.backend === 'cuda' || accelerator.backend === 'rocm') && CUDA_VENDOR_LABELS[accelerator.vendor]) {
+    return CUDA_VENDOR_LABELS[accelerator.vendor]
+  }
   return ACCELERATOR_LABELS[accelerator.backend] || accelerator.backend.toUpperCase()
 }
 

@@ -3736,6 +3736,7 @@ trigger_worker_native_fault()
         assert_eq!(value("PYMSS_TEST_UNSET_PATH").as_deref(), Some("/cann/lib"));
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn host_interpreter_does_not_load_libraries_mounted_for_studio() {
         let mount = std::env::temp_dir().join(".mount_studio");

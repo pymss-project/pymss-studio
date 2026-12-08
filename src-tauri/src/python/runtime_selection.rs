@@ -128,7 +128,8 @@ pub(super) fn apply_captured_environment(cmd: &mut Command, environment: &Captur
 }
 
 /// Libraries AppRun mounted at `mount` for Studio must not shadow those of a host interpreter.
-#[cfg(any(target_os = "linux", test))]
+/// Linux only: this file is also compiled into the standalone `pymss` binary, which has no AppImage support.
+#[cfg(target_os = "linux")]
 pub(super) fn detach_appimage_libraries(cmd: &mut Command, mount: Option<&OsStr>) {
     let (Some(mount), Some(value)) = (mount, configured_env(cmd, "LD_LIBRARY_PATH")) else {
         return;
