@@ -593,7 +593,8 @@ def _vendor_from_pci_id(value: str) -> str | None:
     return _PCI_VENDORS.get(text[-4:]) if len(text) >= 4 else None
 
 
-def _windows_gpu_vendors() -> list[str]:
+def _windows_gpu_adapters() -> list[tuple[str, str]]:
+    """``(vendor, adapter name)`` of each display adapter with a known vendor."""
     import ctypes
     from ctypes import wintypes
 
@@ -611,7 +612,7 @@ def _windows_gpu_vendors() -> list[str]:
     enum_display_devices.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, ctypes.POINTER(DISPLAY_DEVICEW), wintypes.DWORD]
     enum_display_devices.restype = wintypes.BOOL
 
-    vendors: list[str] = []
+    adapters: list[tuple[str, str]] = []
     index = 0
     while index < 32:  # Bounded: mirroring drivers can otherwise enumerate indefinitely.
         device = DISPLAY_DEVICEW()
@@ -621,9 +622,14 @@ def _windows_gpu_vendors() -> list[str]:
         index += 1
         match = re.search(r"VEN_([0-9A-Fa-f]{4})", device.DeviceID or "")
         vendor = _vendor_from_pci_id(match.group(1)) if match else None
-        if vendor and vendor not in vendors:
-            vendors.append(vendor)
-    return vendors
+        # An adapter is listed once per output.
+        if vendor and (vendor, device.DeviceString) not in adapters:
+            adapters.append((vendor, device.DeviceString))
+    return adapters
+
+
+def _windows_gpu_vendors() -> list[str]:
+    return list(dict.fromkeys(vendor for vendor, _name in _windows_gpu_adapters()))
 
 
 LINUX_DRM_ROOT = Path("/sys/class/drm")
@@ -639,6 +645,64 @@ def _linux_gpu_vendors(drm_root: Path | None = None) -> list[str]:
         if vendor and vendor not in vendors:
             vendors.append(vendor)
     return vendors
+
+
+# Device names from the PCI ID database shipped with pciutils/hwdata, searched in this order.
+PCI_ID_DATABASES = (Path("/usr/share/hwdata/pci.ids"), Path("/usr/share/misc/pci.ids"), Path("/usr/share/pci.ids"))
+
+
+def _linux_intel_gpu_names(drm_root: Path | None = None, databases: tuple[Path, ...] = PCI_ID_DATABASES) -> list[str]:
+    """Product names of the Intel GPUs in sysfs, looked up in the PCI ID database."""
+    device_ids: set[str] = set()
+    for path in sorted((drm_root or LINUX_DRM_ROOT).glob("card*/device/vendor")):
+        try:
+            if _vendor_from_pci_id(path.read_text(encoding="utf-8")) == "intel":
+                device_ids.add(path.with_name("device").read_text(encoding="utf-8").strip().lower().removeprefix("0x"))
+        except OSError:
+            continue
+    database = next((candidate for candidate in databases if candidate.is_file()), None)
+    if not device_ids or database is None:
+        return []
+    names: list[str] = []
+    in_intel = False
+    with database.open(encoding="utf-8", errors="replace") as lines:
+        for line in lines:
+            if not line.strip() or line.startswith("#"):
+                continue
+            if not line[0].isspace():
+                if in_intel:
+                    break
+                in_intel = line.lower().startswith("8086 ")
+            elif in_intel and line.startswith("\t") and not line.startswith("\t\t"):
+                device_id, _, name = line.strip().partition(" ")
+                if device_id.lower() in device_ids:
+                    names.append(name.strip())
+    return names
+
+
+# PyTorch XPU is validated on Intel Arc graphics (A/B-Series cards and Core Ultra processors with
+# Arc graphics) and the Data Center GPU Max Series; Iris Xe and UHD graphics are not supported.
+_DISCRETE_XPU_GPU = re.compile(r"\bArc\b(?:\(TM\)|\u2122)?\s+(?:Pro\s+)?[AB]\d{2,3}[A-Z]?\b|Data Center GPU Max")
+_INTEGRATED_XPU_GPU = re.compile(r"\bArc\b")
+
+
+def _xpu_gpu_class(names: list[str]) -> str | None:
+    """``discrete`` or ``integrated`` when one of the Intel GPU ``names`` supports PyTorch XPU."""
+    if any(_DISCRETE_XPU_GPU.search(name) for name in names):
+        return "discrete"
+    return "integrated" if any(_INTEGRATED_XPU_GPU.search(name) for name in names) else None
+
+
+def _detect_xpu_gpu() -> str | None:
+    """Best-effort class of an XPU-capable Intel GPU, never raising. Unknown names yield None."""
+    try:
+        if sys.platform == "win32":
+            return _xpu_gpu_class([name for vendor, name in _windows_gpu_adapters() if vendor == "intel"])
+        if sys.platform.startswith("linux"):
+            return _xpu_gpu_class(_linux_intel_gpu_names())
+    except Exception:
+        return None
+    return None
 
 
 def _detect_gpu_vendors() -> list[str]:
@@ -2290,6 +2354,7 @@ def _runtime_info_payload(payload: dict[str, Any], *, repair: bool = True) -> di
         "logPath": str(install_state.get("logPath")) if install_state and install_state.get("logPath") else None,
         "installedEnvironments": environments,
         "gpuVendors": _detect_gpu_vendors(),
+        "xpuGpu": _detect_xpu_gpu(),
         "torchVersion": torch_version,
         "torchBackend": torch_backend,
         "acceleratorAvailable": accelerator_available,

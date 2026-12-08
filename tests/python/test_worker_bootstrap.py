@@ -1252,6 +1252,82 @@ class GpuVendorDetectionTests(unittest.TestCase):
             self.assertEqual(worker_bootstrap._detect_gpu_vendors(), [])
 
 
+class XpuGpuDetectionTests(unittest.TestCase):
+    """Intel graphics are recommended the XPU runtime only when PyTorch XPU supports them."""
+
+    def test_intel_gpu_names_are_classified_by_xpu_support(self):
+        cases = {
+            "Intel(R) Arc(TM) A770 Graphics": "discrete",
+            "Intel(R) Arc(TM) Pro A60 Graphics": "discrete",
+            "Intel(R) Arc(TM) A370M Graphics": "discrete",
+            "Intel(R) Arc(TM) B580 Graphics": "discrete",
+            "DG2 [Arc A770]": "discrete",
+            "Ponte Vecchio XT (1 Tile) [Data Center GPU Max 1100]": "discrete",
+            "Intel(R) Arc(TM) Graphics": "integrated",
+            "Intel(R) Arc(TM) 140V GPU (16GB)": "integrated",
+            "Meteor Lake-P [Intel Arc Graphics]": "integrated",
+            "Intel(R) Iris(R) Xe Graphics": None,
+            "Intel(R) UHD Graphics 770": None,
+            "DG1 [Iris Xe MAX Graphics]": None,
+            "Intel(R) Graphics": None,
+        }
+        for name, expected in cases.items():
+            with self.subTest(name=name):
+                self.assertEqual(worker_bootstrap._xpu_gpu_class([name]), expected)
+
+    def test_a_discrete_card_outranks_integrated_graphics(self):
+        names = ["Intel(R) Arc(TM) Graphics", "Intel(R) Arc(TM) B580 Graphics"]
+        self.assertEqual(worker_bootstrap._xpu_gpu_class(names), "discrete")
+
+    def _linux_tree(self, cards, database_text):
+        root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, root, True)
+        for card, vendor_id, device_id in cards:
+            device = root / "drm" / card / "device"
+            device.mkdir(parents=True)
+            (device / "vendor").write_text(vendor_id + "\n", encoding="utf-8")
+            (device / "device").write_text(device_id + "\n", encoding="utf-8")
+        database = root / "pci.ids"
+        if database_text is not None:
+            database.write_text(database_text, encoding="utf-8")
+        return root / "drm", database
+
+    PCI_IDS = (
+        "# comment\n"
+        "10de  NVIDIA Corporation\n"
+        "\t56a0  Not an Intel device\n"
+        "8086  Intel Corporation\n"
+        "\t46a6  Alder Lake-P GT2 [Iris Xe Graphics]\n"
+        "\t56a0  DG2 [Arc A770]\n"
+        "\t\t8086 1020  Arc A770 Graphics 16GB\n"
+        "8087  Intel Corporation\n"
+        "\t56a1  DG2 [Arc A750]\n"
+    )
+
+    def test_linux_names_intel_cards_from_the_pci_id_database(self):
+        drm, database = self._linux_tree(
+            [("card0", "0x8086", "0x56a0"), ("card1", "0x10de", "0x2484"), ("card2", "0x8086", "0x46a6"),
+             ("card3", "0x8086", "0x56a1")], self.PCI_IDS)
+        self.assertEqual(worker_bootstrap._linux_intel_gpu_names(drm, (database,)),
+                         ["Alder Lake-P GT2 [Iris Xe Graphics]", "DG2 [Arc A770]"])
+
+    def test_linux_without_a_pci_id_database_has_no_names(self):
+        drm, database = self._linux_tree([("card0", "0x8086", "0x56a0")], None)
+        self.assertEqual(worker_bootstrap._linux_intel_gpu_names(drm, (database,)), [])
+
+    def test_windows_classifies_intel_adapters_only(self):
+        adapters = [("nvidia", "NVIDIA GeForce RTX 4060 Arc"), ("intel", "Intel(R) Arc(TM) Graphics")]
+        with mock.patch.object(worker_bootstrap, "_windows_gpu_adapters", return_value=adapters), \
+             mock.patch.object(sys, "platform", "win32"):
+            self.assertEqual(worker_bootstrap._detect_xpu_gpu(), "integrated")
+            self.assertEqual(worker_bootstrap._windows_gpu_vendors(), ["nvidia", "intel"])
+
+    def test_detection_never_raises(self):
+        with mock.patch.object(worker_bootstrap, "_windows_gpu_adapters", side_effect=OSError("denied")), \
+             mock.patch.object(sys, "platform", "win32"):
+            self.assertIsNone(worker_bootstrap._detect_xpu_gpu())
+
+
 class EnvironmentSizeTests(unittest.TestCase):
     """Disk usage per environment — the number users need before stacking up several
     multi-GB backends."""

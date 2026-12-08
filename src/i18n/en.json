@@ -2035,7 +2035,7 @@
     "runtimeUnavailable": "Runtime needs attention",
     "runtimeChecking": "Checking environment…",
     "runtimeNvidiaHint": "An NVIDIA GPU was detected. CUDA acceleration is recommended.",
-    "runtimeIntelHint": "An Intel GPU was detected. Install the XPU runtime to run on Arc.",
+    "runtimeIntelHint": "An Intel Arc GPU was detected. Install the XPU runtime to run inference on the GPU.",
     "runtimeAmdHint": "An AMD GPU was detected. Confirm that your device and driver support ROCm.",
     "runtimeChooseHint": "Choose an environment for your hardware. CPU requires no GPU driver; GPU acceleration requires compatible hardware.",
     "runtimeFailed": "Environment check incomplete",

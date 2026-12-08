@@ -161,6 +161,8 @@ export type RuntimeInfo = RuntimeProfileState & {
   installedEnvironments?: InstalledRuntime[]
   /** GPU vendors detected without torch ('nvidia' | 'amd' | 'intel'); empty when undetectable. */
   gpuVendors?: string[]
+  /** An Intel GPU validated for PyTorch XPU, classed by its product name; null when there is none or it is unknown. */
+  xpuGpu?: 'discrete' | 'integrated' | null
   statePath?: string
   logPath?: string
   torchVersion?: string | null

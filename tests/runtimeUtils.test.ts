@@ -338,8 +338,18 @@ test('Linux GPU recommendations use the supported accelerator environments', () 
 test('Intel graphics require a positive XPU capability check for a recommendation', () => {
   for (const platform of ['win32', 'linux']) {
     assert.equal(recommendedRuntimeBackend({ platform, gpuVendors: ['intel'], torchBackend: 'xpu', acceleratorAvailable: false }), 'cpu')
+    assert.equal(recommendedRuntimeBackend({ platform, gpuVendors: ['intel'], xpuGpu: null }), 'cpu')
     assert.equal(recommendedRuntimeBackend({ platform, torchBackend: 'xpu', acceleratorAvailable: true }), 'xpu')
+    assert.equal(recommendedRuntimeBackend({ platform, gpuVendors: ['intel'], xpuGpu: 'integrated' }), 'xpu')
+    assert.equal(recommendedRuntimeBackend({ platform, gpuVendors: ['intel'], xpuGpu: 'discrete' }), 'xpu')
   }
+  assert.equal(recommendedRuntimeBackend({ platform: 'darwin', gpuVendors: ['intel'], xpuGpu: 'discrete' }), 'mlx')
+})
+
+test('a discrete Arc card outranks integrated AMD graphics but not an NVIDIA card', () => {
+  assert.equal(recommendedRuntimeBackend({ platform: 'win32', gpuVendors: ['amd', 'intel'], xpuGpu: 'discrete' }), 'xpu')
+  assert.equal(recommendedRuntimeBackend({ platform: 'win32', gpuVendors: ['amd', 'intel'], xpuGpu: 'integrated' }), 'rocm')
+  assert.equal(recommendedRuntimeBackend({ platform: 'linux', gpuVendors: ['intel', 'nvidia'], xpuGpu: 'discrete' }), 'cuda')
 })
 
 test('macOS recommends MLX even before its architecture is identified', () => {

@@ -2035,7 +2035,7 @@
     "runtimeUnavailable": "环境待检查",
     "runtimeChecking": "正在检查环境…",
     "runtimeNvidiaHint": "检测到 NVIDIA 显卡，建议使用 CUDA 加速。",
-    "runtimeIntelHint": "检测到 Intel 显卡，建议安装 XPU 运行环境，在 Arc 上使用 GPU 推理。",
+    "runtimeIntelHint": "检测到 Intel Arc 显卡，建议安装 XPU 运行环境以使用 GPU 推理。",
     "runtimeAmdHint": "检测到 AMD 显卡，请确认设备和驱动支持 ROCm。",
     "runtimeChooseHint": "按设备选择推理环境。CPU 无需显卡驱动，GPU 加速需要兼容的硬件。",
     "runtimeFailed": "环境检测未完成",

@@ -221,11 +221,14 @@ export function recommendedRuntimeBackend(info: RuntimeInfo | null | undefined):
   const { isMac } = detectRuntimePlatform(info)
   if (isMac) return 'mlx'
   const vendors = info?.gpuVendors
+  const managed = supportsRuntimeManagement(info)
   // A discrete NVIDIA card wins over an AMD integrated one when both are present.
   if (vendors?.includes('nvidia')) return 'cuda'
-  if (vendors?.includes('amd')) return supportsRuntimeManagement(info) ? 'rocm' : 'cpu'
-  // Intel vendor detection includes older integrated graphics that lack XPU support.
-  if (supportsRuntimeManagement(info) && info?.torchBackend === 'xpu' && info.acceleratorAvailable === true) return 'xpu'
+  // Likewise a discrete Arc card over the integrated graphics of a Ryzen processor.
+  if (managed && info?.xpuGpu === 'discrete') return 'xpu'
+  if (vendors?.includes('amd')) return managed ? 'rocm' : 'cpu'
+  // Intel graphics older than Arc report the same vendor but lack XPU support.
+  if (managed && (info?.xpuGpu === 'integrated' || (info?.torchBackend === 'xpu' && info.acceleratorAvailable === true))) return 'xpu'
   return vendors?.length ? 'cpu' : null
 }
 
