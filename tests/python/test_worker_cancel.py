@@ -43,10 +43,12 @@ class CooperativeCancellationTests(unittest.TestCase):
     def test_queued_work_is_finished_only_on_initialized_accelerators(self):
         cuda = types.SimpleNamespace(is_initialized=lambda: True, synchronize=mock.Mock())
         xpu = types.SimpleNamespace(is_initialized=lambda: False, synchronize=mock.Mock())
-        with mock.patch.dict("sys.modules", {"torch": types.SimpleNamespace(cuda=cuda, xpu=xpu)}):
+        npu = types.SimpleNamespace(is_initialized=lambda: True, synchronize=mock.Mock())
+        with mock.patch.dict("sys.modules", {"torch": types.SimpleNamespace(cuda=cuda, xpu=xpu, npu=npu)}):
             worker_cancel.finish_device_work()
         cuda.synchronize.assert_called_once_with()
         xpu.synchronize.assert_not_called()
+        npu.synchronize.assert_called_once_with()
 
 
 if __name__ == "__main__":

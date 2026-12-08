@@ -1191,6 +1191,8 @@ def cmd_env_info() -> int:
         payload.update(_xpu_env_fields(torch))
     except Exception as exc:
         payload["torchError"] = str(exc)
+    from worker_accelerators import accelerator_inventory
+    payload["accelerators"] = accelerator_inventory(sys.modules.get("torch") if payload["torchAvailable"] else None, payload)
 
     if payload["pymssAvailable"]:
         from worker_plugins import register_cli_environment

@@ -57,7 +57,8 @@ def finish_device_work() -> None:
     torch = sys.modules.get("torch")
     if torch is None:
         return
-    for name in ("cuda", "xpu"):
+    # Vendor extensions register their own module on torch (torch.npu, torch.musa, ...).
+    for name in ("cuda", "xpu", "npu", "musa", "mlu", "supa"):
         backend = getattr(torch, name, None)
         is_initialized = getattr(backend, "is_initialized", None)
         if callable(is_initialized) and is_initialized():

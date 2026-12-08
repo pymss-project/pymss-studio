@@ -1258,12 +1258,15 @@ class EnvInfoTorchDiagnosticsTests(unittest.TestCase):
         torch.cuda.get_device_name.side_effect = [RuntimeError("device 0 unavailable"), "GPU B"]
         torch.backends.mps.is_available.return_value = False
 
-        with mock.patch.dict("sys.modules", {"torch": torch}):
+        with mock.patch.dict("sys.modules", {"torch": torch}),              mock.patch("worker_accelerators._cuda_vendor", return_value="nvidia"),              mock.patch("worker_accelerators._vendor_backends", return_value=[]):
             payload = self._run_env_info()
 
         self.assertEqual(payload["cudaDeviceCount"], 2)
         self.assertEqual(payload["cudaDevices"], [{"id": 1, "name": "GPU B"}])
         self.assertIn("device 0: device 0 unavailable", payload["cudaDeviceNamesError"])
+        # The device whose name failed stays selectable.
+        self.assertEqual(payload["accelerators"], [{"backend": "cuda", "vendor": "nvidia", "available": True,
+                                                    "devices": [{"id": 0}, {"id": 1, "name": "GPU B"}]}])
 
     def test_records_availability_error_without_skipping_device_diagnostics(self):
         torch = mock.Mock()
