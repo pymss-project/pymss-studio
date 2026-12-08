@@ -55,6 +55,8 @@ pub(super) struct ExternalRegistration {
     python_path: String,
     #[serde(default)]
     pub(super) environment: CapturedEnvironment,
+    /// The torch build the environment provides, as probed at registration.
+    pub(super) torch_backend: Option<String>,
 }
 
 /// Registered environments are supported on Linux; other platforms only in developer mode.

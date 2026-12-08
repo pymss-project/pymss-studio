@@ -709,11 +709,13 @@ fn build_worker_command(
     let external_registration = active_runtime_python.as_deref().and_then(|python| {
         active_external_registration(&root, &root.join("active-runtime.json"), python, developer_mode)
     });
+    // A registered environment can live in any directory, so its probed torch build decides.
+    let runtime_backend = match &external_registration {
+        Some(registration) => registration.torch_backend.clone(),
+        None => active_runtime_python.as_deref().and_then(interpreter_backend_name),
+    };
     let xpu_amp = xpu_fp16_amp(
-        active_runtime_python
-            .as_deref()
-            .and_then(interpreter_backend_name)
-            .as_deref(),
+        runtime_backend.as_deref(),
         std::env::var("PYMSS_AMP").ok().as_deref(),
     );
     let python = select_worker_python(command, &bootstrap_python, active_runtime_python)?;
@@ -3675,7 +3677,7 @@ trigger_worker_native_fault()
         fs::write(&other, "stub").unwrap();
         fs::write(
             root.join("external").join("registration.json"),
-            serde_json::to_vec(&json!({"pythonPath": python.to_string_lossy()})).unwrap(),
+            serde_json::to_vec(&json!({"pythonPath": python.to_string_lossy(), "torchBackend": "xpu"})).unwrap(),
         )
         .unwrap();
         let pointer = |python: &Path, backend: &str| {
@@ -3689,6 +3691,9 @@ trigger_worker_native_fault()
 
         pointer(&python, "external");
         assert_eq!(super::active_python(&root, None, true).unwrap(), Some(expected.clone()));
+        let registration =
+            super::active_external_registration(&root, &root.join("active-runtime.json"), &expected, true).unwrap();
+        assert_eq!(registration.torch_backend.as_deref(), Some("xpu"));
         let without_developer_mode = super::active_python(&root, None, false).unwrap();
         if cfg!(target_os = "linux") {
             assert_eq!(without_developer_mode, Some(expected));

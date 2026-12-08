@@ -133,6 +133,16 @@ impl Context {
                     .env("OPENSSL_MODULES", modules);
             }
         }
+        if let Some(registration) = runtime::active_external_registration(
+            &self.root,
+            &self.root.join("active-runtime.json"),
+            &python.to_string_lossy(),
+            self.developer,
+        ) {
+            #[cfg(target_os = "linux")]
+            runtime::detach_appimage_libraries(&mut cmd, env::var_os("APPDIR").as_deref());
+            runtime::apply_captured_environment(&mut cmd, &registration.environment);
+        }
         Ok(cmd)
     }
 

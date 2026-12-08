@@ -74,6 +74,14 @@ class EnvironmentDeltaTests(unittest.TestCase):
         self.assertEqual(output, "configured")
 
     @unittest.skipUnless(os.name == "posix", "initialization scripts run in bash")
+    def test_a_sourced_script_receives_no_arguments(self):
+        with tempfile.TemporaryDirectory() as directory:
+            script = Path(directory) / "activate"
+            script.write_text('export SCRIPT_ARGUMENTS="$#"\n')
+            delta, _output = external.capture_environment(script, {"PATH": "/usr/bin:/bin"})
+        self.assertEqual(delta, {"set": {"SCRIPT_ARGUMENTS": "0"}})
+
+    @unittest.skipUnless(os.name == "posix", "initialization scripts run in bash")
     def test_a_script_that_exits_the_shell_is_reported(self):
         with tempfile.TemporaryDirectory() as directory:
             script = Path(directory) / "set_env.sh"
@@ -208,6 +216,16 @@ class RegisteredRuntimeTests(unittest.TestCase):
         active = json.loads(self.active_file.read_text(encoding="utf-8"))
         self.assertEqual((active["backend"], active["pythonPath"]), ("external", str(self.python)))
         self.assertEqual(events(output)[-1]["type"], "runtime_activated")
+
+    def test_an_environment_that_lost_pymss_is_not_activated(self):
+        record = self.register()
+        probed = {"pythonVersion": "3.11.9", "torchVersion": "2.4.0", "torchBackend": "cpu",
+                  "packages": {**record["packages"], "pymss": False}, "pymssGraphAvailable": False}
+        output = io.StringIO()
+        with mock.patch.object(worker_bootstrap, "_probe_python_runtime", return_value=probed), redirect_stdout(output):
+            self.assertEqual(worker_bootstrap.cmd_activate_runtime({"backend": "external"}), 1)
+        self.assertFalse(self.active_file.exists())
+        self.assertEqual(events(output)[-1]["payload"]["code"], "EXTERNAL_RUNTIME_UNAVAILABLE")
 
     def test_removal_forgets_the_registration_and_the_active_pointer_only(self):
         self.register()

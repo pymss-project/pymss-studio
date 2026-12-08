@@ -182,7 +182,8 @@ def capture_environment(script: Path, base: dict[str, str]) -> tuple[dict[str, d
     bash = shutil.which("bash", path=base.get("PATH")) or shutil.which("bash")
     if not bash:
         raise ExternalRuntimeError("EXTERNAL_RUNTIME_SHELL_MISSING", "bash is required to run the initialization script.")
-    command = 'env -0; printf "%s\\0" "$2"; . "$1" 1>&2 </dev/null; env -0'
+    # The script is sourced without arguments: scripts such as conda's ``activate`` pass "$@" on.
+    command = 'env -0; printf "%s\\0" "$2"; __pymss_studio_init=$1; set --; . "$__pymss_studio_init" 1>&2 </dev/null; env -0'
     try:
         completed = subprocess.run(
             [bash, "--noprofile", "--norc", "-c", command, "pymss-studio-init", str(script), _CAPTURE_SEPARATOR],
@@ -603,6 +604,15 @@ def activate_external_runtime(payload: dict[str, Any]) -> int:
         probed = bootstrap._probe_python_runtime(python_path, [], overlay, environment=registration["environment"])
     except Exception as error:
         return emit_error("EXTERNAL_RUNTIME_UNAVAILABLE", f"The registered environment could not be started: {error}", recoverable=True)
+    # The environment is maintained outside Studio, so it may have changed since registration.
+    packages = probed.get("packages") or {}
+    required = bootstrap._manifest_requirement_names(bootstrap._manifest(), EXTERNAL_BACKEND)
+    if probed.get("pymssGraphAvailable") is not True or not all(packages.get(name) is True for name in required):
+        return emit_error(
+            "EXTERNAL_RUNTIME_UNAVAILABLE",
+            "The registered environment no longer provides the required packages. Update it to repair the installation.",
+            recoverable=True,
+        )
     active = {
         "backend": EXTERNAL_BACKEND,
         "pythonPath": str(python_path),
