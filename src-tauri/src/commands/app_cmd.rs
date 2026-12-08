@@ -682,6 +682,47 @@ pub async fn start_runtime_install(
     Ok(serde_json::json!({ "taskId": task_id, "started": true }))
 }
 
+fn developer_mode_enabled(app: &AppHandle) -> AppResult<bool> {
+    let settings = storage::read_app_store(app, "app-settings")?;
+    Ok(settings.get("developerMode").and_then(Value::as_bool) == Some(true))
+}
+
+/// Registered Python environments are supported on Linux; other platforms only in developer mode.
+fn require_external_runtime(app: &AppHandle) -> AppResult<()> {
+    if cfg!(target_os = "linux") || developer_mode_enabled(app)? {
+        Ok(())
+    } else {
+        Err(AppError::Worker("EXTERNAL_RUNTIME_UNSUPPORTED: Registering a Python environment is available on Linux".into()))
+    }
+}
+
+#[tauri::command]
+pub async fn probe_external_runtime(app: AppHandle, payload: Value) -> AppResult<Value> {
+    require_external_runtime(&app)?;
+    run_worker_with_payload(&app, "probe_external_runtime", Some(payload))
+}
+
+#[tauri::command]
+pub async fn start_external_runtime_install(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    mut payload: Value,
+) -> AppResult<Value> {
+    require_external_runtime(&app)?;
+    let task_id = payload.get("taskId").and_then(Value::as_str).map(str::to_string)
+        .unwrap_or_else(|| format!("external_runtime_{}", chrono_like_timestamp()));
+    let object = payload.as_object_mut().ok_or_else(|| AppError::Worker("Invalid environment registration request".into()))?;
+    object.insert("taskId".into(), task_id.clone().into());
+    spawn_worker_background(app, state, "install_external_runtime", task_id.clone(), payload)?;
+    Ok(serde_json::json!({ "taskId": task_id, "started": true }))
+}
+
+#[tauri::command]
+pub async fn remove_external_runtime(app: AppHandle) -> AppResult<Value> {
+    require_external_runtime(&app)?;
+    run_worker_with_payload(&app, "remove_external_runtime", Some(serde_json::json!({})))
+}
+
 #[tauri::command]
 pub async fn runtime_hardware_inventory(app: AppHandle) -> AppResult<Value> {
     run_worker_with_payload(&app, "runtime_hardware_inventory", None)
@@ -769,7 +810,11 @@ pub async fn cancel_runtime_core_update(
 
 #[tauri::command]
 pub async fn activate_runtime(app: AppHandle, payload: Value) -> AppResult<Value> {
-    require_runtime_management()?;
+    if payload.get("backend").and_then(Value::as_str) == Some("external") {
+        require_external_runtime(&app)?;
+    } else {
+        require_runtime_management()?;
+    }
     run_worker_with_payload(&app, "activate_runtime", Some(payload))
 }
 
@@ -2674,6 +2719,23 @@ pub async fn pick_model_config_file(app: AppHandle, title: Option<String>) -> Ap
     let mut builder = app.dialog().file().add_filter("Model config", &["yaml", "yml"]);
     if let Some(title) = title.as_deref().filter(|value| !value.trim().is_empty()) {
         builder = builder.set_title(title);
+    }
+    Ok(builder.blocking_pick_file().map(|p| p.to_string()))
+}
+
+/// Interpreters and shell scripts usually have no extension, so no filter is applied.
+#[tauri::command]
+pub async fn pick_external_runtime_file(
+    app: AppHandle,
+    title: Option<String>,
+    directory: Option<String>,
+) -> AppResult<Option<String>> {
+    let mut builder = app.dialog().file();
+    if let Some(title) = title.as_deref().filter(|value| !value.trim().is_empty()) {
+        builder = builder.set_title(title);
+    }
+    if let Some(directory) = directory.map(PathBuf::from).filter(|path| path.is_dir()) {
+        builder = builder.set_directory(directory);
     }
     Ok(builder.blocking_pick_file().map(|p| p.to_string()))
 }

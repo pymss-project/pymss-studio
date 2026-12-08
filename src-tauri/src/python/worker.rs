@@ -41,7 +41,7 @@ pub(crate) fn recover_audio_output_temps(app: &AppHandle) {
 }
 
 fn requires_background_result(command: &str) -> bool {
-    matches!(command, "export_editor_mix" | "manage_plugin" | "run_operation" | "install_runtime" | "rollback_runtime" | "runtime_gpu_probe")
+    matches!(command, "export_editor_mix" | "manage_plugin" | "run_operation" | "install_runtime" | "rollback_runtime" | "runtime_gpu_probe" | "install_external_runtime")
 }
 
 fn take_cancelled_tasks(cancelled: &Mutex<HashSet<String>>, registered: &[String]) -> Vec<String> {
@@ -331,6 +331,9 @@ fn requires_bootstrap_python(command: &str) -> bool {
             | "delete_runtime"
             | "update_runtime_core"
             | "remap_custom_model_paths"
+            | "probe_external_runtime"
+            | "install_external_runtime"
+            | "remove_external_runtime"
     )
 }
 
@@ -359,7 +362,7 @@ fn acquire_runtime_access<'a>(
     command: &str,
 ) -> AppResult<Option<RuntimeAccessGuard<'a>>> {
     let installing_plugins = command == "install_plugin";
-    let updating = matches!(command, "update_runtime_core" | "manage_plugin" | "manage_optional_package" | "activate_runtime" | "delete_runtime" | "install_runtime" | "rollback_runtime" | "recover_runtime" | "runtime_gpu_probe");
+    let updating = matches!(command, "update_runtime_core" | "manage_plugin" | "manage_optional_package" | "activate_runtime" | "delete_runtime" | "install_runtime" | "rollback_runtime" | "recover_runtime" | "runtime_gpu_probe" | "install_external_runtime" | "remove_external_runtime");
     if !updating && matches!(command, "health" | "network_diagnostics" | "plugin_source_info" | "runtime_core_versions") {
         return Ok(None);
     }
@@ -413,6 +416,8 @@ fn query_timeout(command: &str) -> Option<std::time::Duration> {
         "audio_metadata" => 90,
         "runtime_hardware_inventory" => 90,
         "runtime_gpu_probe_report" => 15,
+        // An initialization script and a vendor extension import are bounded separately.
+        "probe_external_runtime" => 270,
         "recover_runtime" => 120,
         _ => return None,
     };
@@ -701,6 +706,9 @@ fn build_worker_command(
     let active_overlay = active_runtime_python
         .as_deref()
         .and_then(|python| active_overlay(&root, bundled.as_deref(), python));
+    let external_registration = active_runtime_python.as_deref().and_then(|python| {
+        active_external_registration(&root, &root.join("active-runtime.json"), python, developer_mode)
+    });
     let xpu_amp = xpu_fp16_amp(
         active_runtime_python
             .as_deref()
@@ -815,6 +823,11 @@ fn build_worker_command(
     }
     if let Ok(dir) = storage::data_root_dir(app).map(|root| root.join("debug")) {
         cmd.env("PYMSS_STUDIO_DEBUG_DIR", dir.to_string_lossy().to_string());
+    }
+    if let Some(registration) = &external_registration {
+        #[cfg(target_os = "linux")]
+        detach_appimage_libraries(&mut cmd, std::env::var_os("APPDIR").as_deref());
+        apply_captured_environment(&mut cmd, &registration.environment);
     }
     if let Some(path) = payload_file {
         cmd.arg("--payload").arg(path);
@@ -1082,6 +1095,7 @@ fn is_log_envelope(envelope: &WorkerEnvelope) -> bool {
             | "optional_package_log"
             | "runtime_install_log"
             | "runtime_core_update_log"
+            | "external_runtime_log"
     )
 }
 
@@ -1364,6 +1378,7 @@ fn is_background_terminal_event(command: &str, event_type: &str) -> bool {
         ),
         "rollback_runtime" => matches!(event_type, "error" | "runtime_rollback_finished" | "task_cancelled"),
         "runtime_gpu_probe" => matches!(event_type, "error" | "runtime_gpu_probe_finished" | "task_cancelled"),
+        "install_external_runtime" => matches!(event_type, "error" | "external_runtime_installed" | "task_cancelled"),
         "update_runtime_core" => matches!(
             event_type,
             "error"
@@ -3646,6 +3661,94 @@ trigger_worker_native_fault()
             &python.to_string_lossy()
         ));
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn registered_interpreter_is_selected_only_through_its_registration() {
+        let root = temp_root("registered-runtime");
+        let python = root.join("vendor").join("bin").join("python");
+        fs::create_dir_all(python.parent().unwrap()).unwrap();
+        fs::create_dir_all(root.join("external")).unwrap();
+        fs::write(&python, "stub").unwrap();
+        let other = root.join("other").join("bin").join("python");
+        fs::create_dir_all(other.parent().unwrap()).unwrap();
+        fs::write(&other, "stub").unwrap();
+        fs::write(
+            root.join("external").join("registration.json"),
+            serde_json::to_vec(&json!({"pythonPath": python.to_string_lossy()})).unwrap(),
+        )
+        .unwrap();
+        let pointer = |python: &Path, backend: &str| {
+            fs::write(
+                root.join("active-runtime.json"),
+                serde_json::to_vec(&json!({"backend": backend, "pythonPath": python.to_string_lossy()})).unwrap(),
+            )
+            .unwrap();
+        };
+        let expected = super::runtime_python_command_path(&python).unwrap().to_string_lossy().into_owned();
+
+        pointer(&python, "external");
+        assert_eq!(super::active_python(&root, None, true).unwrap(), Some(expected.clone()));
+        let without_developer_mode = super::active_python(&root, None, false).unwrap();
+        if cfg!(target_os = "linux") {
+            assert_eq!(without_developer_mode, Some(expected));
+        } else {
+            assert_eq!(without_developer_mode, None);
+        }
+        // Another interpreter, or the registered one under a managed backend name, is not accepted.
+        pointer(&other, "external");
+        assert_eq!(super::active_python(&root, None, true).unwrap(), None);
+        pointer(&python, "cuda");
+        assert_eq!(super::active_python(&root, None, true).unwrap(), None);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn captured_environment_extends_the_worker_paths() {
+        let separator = super::path_separator();
+        let environment: super::CapturedEnvironment = serde_json::from_value(json!({
+            "set": {"ASCEND_HOME_PATH": "/cann"},
+            "prepend": {"PYTHONPATH": "/cann/python", "PATH": "/cann/bin", "PYMSS_TEST_UNSET_PATH": "/cann/lib"},
+            "append": {"PATH": "/cann/tools"},
+        }))
+        .unwrap();
+        let mut command = std::process::Command::new("python");
+        command
+            .env("PATH", format!("/studio/tools{separator}/usr/bin"))
+            .env("PYTHONPATH", "/overlay")
+            .env_remove("PYMSS_TEST_UNSET_PATH");
+        super::apply_captured_environment(&mut command, &environment);
+        let value = |name: &str| {
+            command
+                .get_envs()
+                .find(|(key, _)| *key == std::ffi::OsStr::new(name))
+                .and_then(|(_, value)| value)
+                .map(|value| value.to_string_lossy().into_owned())
+        };
+        assert_eq!(value("ASCEND_HOME_PATH").as_deref(), Some("/cann"));
+        assert_eq!(value("PYTHONPATH"), Some(format!("/cann/python{separator}/overlay")));
+        assert_eq!(value("PATH"), Some(format!("/cann/bin{separator}/studio/tools{separator}/usr/bin{separator}/cann/tools")));
+        assert_eq!(value("PYMSS_TEST_UNSET_PATH").as_deref(), Some("/cann/lib"));
+    }
+
+    #[test]
+    fn host_interpreter_does_not_load_libraries_mounted_for_studio() {
+        let mount = std::env::temp_dir().join(".mount_studio");
+        let library = |command: &std::process::Command| {
+            command
+                .get_envs()
+                .find(|(key, _)| *key == std::ffi::OsStr::new("LD_LIBRARY_PATH"))
+                .map(|(_, value)| value.map(|value| value.to_string_lossy().into_owned()))
+        };
+        let vendor = std::env::temp_dir().join("vendor-lib");
+        let mut command = std::process::Command::new("python");
+        command.env("LD_LIBRARY_PATH", std::env::join_paths([mount.join("usr").join("lib"), vendor.clone()]).unwrap());
+        super::detach_appimage_libraries(&mut command, Some(mount.as_os_str()));
+        assert_eq!(library(&command), Some(Some(vendor.to_string_lossy().into_owned())));
+
+        command.env("LD_LIBRARY_PATH", mount.join("usr").join("lib"));
+        super::detach_appimage_libraries(&mut command, Some(mount.as_os_str()));
+        assert_eq!(library(&command), Some(None));
     }
 
     #[test]

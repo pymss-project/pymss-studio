@@ -1,5 +1,7 @@
 use crate::error::{AppError, AppResult};
 use serde::Deserialize;
+use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -31,6 +33,112 @@ struct ActiveRuntimeRecord {
     overlay_path: Option<String>,
     #[serde(default)]
     debug_override: bool,
+}
+
+/// Backend of a Python environment the user maintains and registered with Studio.
+pub(super) const EXTERNAL_BACKEND: &str = "external";
+
+/// Variables an initialization script changed, as recorded by `worker_runtime_external.py`.
+#[derive(Debug, Default, Deserialize)]
+pub(super) struct CapturedEnvironment {
+    #[serde(default)]
+    set: BTreeMap<String, String>,
+    #[serde(default)]
+    prepend: BTreeMap<String, String>,
+    #[serde(default)]
+    append: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct ExternalRegistration {
+    python_path: String,
+    #[serde(default)]
+    pub(super) environment: CapturedEnvironment,
+}
+
+/// Registered environments are supported on Linux; other platforms only in developer mode.
+pub(super) fn external_runtime_allowed(developer_mode: bool) -> bool {
+    cfg!(target_os = "linux") || developer_mode
+}
+
+fn read_external_registration(root: &Path) -> Option<ExternalRegistration> {
+    let content = std::fs::read_to_string(root.join("external").join("registration.json")).ok()?;
+    serde_json::from_str(&content).ok()
+}
+
+/// The registration selected by the active pointer `file` whose interpreter resolved to `python_path`.
+pub(super) fn active_external_registration(
+    root: &Path,
+    file: &Path,
+    python_path: &str,
+    developer_mode: bool,
+) -> Option<ExternalRegistration> {
+    if !external_runtime_allowed(developer_mode) {
+        return None;
+    }
+    let record: ActiveRuntimeRecord = serde_json::from_str(&std::fs::read_to_string(file).ok()?).ok()?;
+    if !record
+        .backend
+        .is_some_and(|backend| backend.trim().eq_ignore_ascii_case(EXTERNAL_BACKEND))
+    {
+        return None;
+    }
+    let registration = read_external_registration(root)?;
+    let registered = runtime_python_command_path(Path::new(&registration.python_path))?;
+    (runtime_python_command_path(Path::new(python_path))? == registered).then_some(registration)
+}
+
+/// The value `key` will have in the child: explicitly configured, removed, or inherited.
+fn configured_env(cmd: &Command, key: &str) -> Option<OsString> {
+    match cmd.get_envs().find(|(name, _)| *name == OsStr::new(key)) {
+        Some((_, value)) => value.map(OsStr::to_os_string),
+        None => std::env::var_os(key),
+    }
+}
+
+/// Applies an initialization script's variables with the rules of `apply_environment` in
+/// `worker_runtime_external.py`: values are set, search paths are extended around their
+/// current value.
+pub(super) fn apply_captured_environment(cmd: &mut Command, environment: &CapturedEnvironment) {
+    for (name, value) in &environment.set {
+        cmd.env(name, value);
+    }
+    let names: BTreeSet<&String> = environment.prepend.keys().chain(environment.append.keys()).collect();
+    for name in names {
+        let current = configured_env(cmd, name)
+            .map(|value| value.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let parts = [
+            environment.prepend.get(name).map(String::as_str).unwrap_or_default(),
+            current.as_str(),
+            environment.append.get(name).map(String::as_str).unwrap_or_default(),
+        ];
+        let joined = parts
+            .into_iter()
+            .filter(|part| !part.is_empty())
+            .collect::<Vec<_>>()
+            .join(path_separator());
+        if !joined.is_empty() {
+            cmd.env(name, joined);
+        }
+    }
+}
+
+/// Libraries AppRun mounted at `mount` for Studio must not shadow those of a host interpreter.
+#[cfg(any(target_os = "linux", test))]
+pub(super) fn detach_appimage_libraries(cmd: &mut Command, mount: Option<&OsStr>) {
+    let (Some(mount), Some(value)) = (mount, configured_env(cmd, "LD_LIBRARY_PATH")) else {
+        return;
+    };
+    match crate::appimage_environment::clean_value(&value, Path::new(mount)) {
+        Some(clean) => {
+            cmd.env("LD_LIBRARY_PATH", clean);
+        }
+        None => {
+            cmd.env_remove("LD_LIBRARY_PATH");
+        }
+    }
 }
 
 pub(super) fn runtime_python_command_path(python: &Path) -> Option<PathBuf> {
@@ -108,6 +216,9 @@ pub(super) fn active_python(
 ) -> AppResult<Option<String>> {
     let user_file = root.join("active-runtime.json");
     if let Some((path, _source)) = resolve_active_runtime_record(&user_file) {
+        if active_external_registration(root, &user_file, &path, developer_mode).is_some() {
+            return Ok(Some(path));
+        }
         let is_managed = is_user_runtime_python_path(root, &path);
         let is_debug_override =
             active_debug_override_path_allowed(&user_file, &path, developer_mode);
