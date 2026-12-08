@@ -4,9 +4,13 @@ Studio sends the ``backend`` of an entry as the separation ``device`` (``rocm`` 
 mapped to ``cuda`` by the front end), together with one device id. Vendor stacks
 that register their own torch device type are discovered from pymss-core's device
 table, so a backend added there is listed without changes here.
+
+The module uses only the standard library: it also describes a Python environment
+that is being registered, before pymss is installed into it.
 """
 from __future__ import annotations
 
+import importlib
 import importlib.util
 import sys
 from typing import Any
@@ -14,6 +18,15 @@ from typing import Any
 # Cloud-only accelerators are not offered by the desktop application. torch_tpu also
 # starts the libtpu runtime on import, which an inventory probe must not do.
 _EXCLUDED_VENDORS = frozenset({"tpu"})
+# ``(alias, vendor, plugin, device type)`` of the vendor extensions known to this release,
+# used while pymss-core is not importable yet. pymss-core's table takes precedence.
+_KNOWN_VENDOR_BACKENDS: tuple[tuple[str, str, str, str], ...] = (
+    ("npu", "ascend", "torch_npu", "npu"),
+    ("gcu", "enflame", "torch_gcu", "xla"),
+    ("mlu", "mlu", "torch_mlu", "mlu"),
+    ("supa", "biren", "torch_br", "supa"),
+    ("musa", "moore", "torch_musa", "musa"),
+)
 
 
 def _device_list(count: int, named: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -37,20 +50,20 @@ def _cuda_vendor(backend: str, available: bool) -> str:
     return vendor or fallback
 
 
-def _vendor_backends() -> list[tuple[str, str, str]]:
-    """List ``(alias, vendor, plugin)`` for vendors whose torch extension adds a device type."""
+def _vendor_backends() -> list[tuple[str, str, str, str]]:
+    """List ``(alias, vendor, plugin, device type)`` for vendors whose torch extension adds a device type."""
     try:
         from pymss_core.device import DEVICE_ALIASES, profile_for_alias
     except Exception:
-        return []
-    backends: list[tuple[str, str, str]] = []
+        return list(_KNOWN_VENDOR_BACKENDS)
+    backends: list[tuple[str, str, str, str]] = []
     seen: set[str] = set()
     for alias in DEVICE_ALIASES:
         profile = profile_for_alias(alias)
         if profile is None or not profile.plugin or profile.vendor in seen or profile.vendor in _EXCLUDED_VENDORS:
             continue
         seen.add(profile.vendor)
-        backends.append((alias, profile.vendor, profile.plugin))
+        backends.append((alias, profile.vendor, profile.plugin, profile.device_type))
     return backends
 
 
@@ -61,14 +74,24 @@ def _plugin_installed(plugin: str) -> bool:
         return False
 
 
-def _probe_vendor(torch_module: Any, alias: str, vendor: str, plugin: str) -> dict[str, Any] | None:
+def _prepare_vendor(torch_module: Any, alias: str, plugin: str, device_type: str) -> str:
+    """Load the vendor extension and return the torch device type it provides."""
+    try:
+        from pymss_core.device import prepare_device_alias
+    except ImportError:
+        importlib.import_module(plugin)
+        # Older BIRENSUPA releases expose SUPA devices through the CUDA API.
+        return "cuda" if device_type == "supa" and not hasattr(torch_module, "supa") else device_type
+    return prepare_device_alias(alias)
+
+
+def _probe_vendor(torch_module: Any, alias: str, vendor: str, plugin: str, device_type: str) -> dict[str, Any] | None:
     """Probe a vendor backend whose extension is installed. Returns ``None`` when it is absent."""
     if not _plugin_installed(plugin):
         return None
     entry: dict[str, Any] = {"backend": alias, "vendor": vendor, "available": False, "devices": []}
     try:
-        from pymss_core.device import prepare_device_alias
-        device_type = prepare_device_alias(alias)
+        device_type = _prepare_vendor(torch_module, alias, plugin, device_type)
     except Exception as exc:
         entry["error"] = f"{type(exc).__name__}: {exc}"
         return entry
@@ -127,8 +150,8 @@ def accelerator_inventory(torch_module: Any, env: dict[str, Any]) -> list[dict[s
             "devices": _device_list(int(env.get("xpuDeviceCount") or 0), env.get("xpuDevices") or []) if available else [],
         })
     if torch_module is not None:
-        for alias, vendor, plugin in _vendor_backends():
-            entry = _probe_vendor(torch_module, alias, vendor, plugin)
+        for alias, vendor, plugin, device_type in _vendor_backends():
+            entry = _probe_vendor(torch_module, alias, vendor, plugin, device_type)
             if entry is not None:
                 accelerators.append(entry)
     if env.get("mlxAvailable") is True:

@@ -58,11 +58,11 @@ class AcceleratorInventoryTests(unittest.TestCase):
 class VendorBackendTests(unittest.TestCase):
     def core_device(self, prepare):
         profiles = {
-            "npu": types.SimpleNamespace(vendor="ascend", plugin="torch_npu"),
-            "musa": types.SimpleNamespace(vendor="moore", plugin="torch_musa"),
-            "moore": types.SimpleNamespace(vendor="moore", plugin="torch_musa"),
-            "tpu": types.SimpleNamespace(vendor="tpu", plugin="torch_tpu"),
-            "cuda": types.SimpleNamespace(vendor="nvidia", plugin=None),
+            "npu": types.SimpleNamespace(vendor="ascend", plugin="torch_npu", device_type="npu"),
+            "musa": types.SimpleNamespace(vendor="moore", plugin="torch_musa", device_type="musa"),
+            "moore": types.SimpleNamespace(vendor="moore", plugin="torch_musa", device_type="musa"),
+            "tpu": types.SimpleNamespace(vendor="tpu", plugin="torch_tpu", device_type="tpu"),
+            "cuda": types.SimpleNamespace(vendor="nvidia", plugin=None, device_type="cuda"),
         }
         return types.SimpleNamespace(
             DEVICE_ALIASES=("cpu", "cuda", "npu", "musa", "moore", "tpu"),
@@ -73,7 +73,7 @@ class VendorBackendTests(unittest.TestCase):
     def test_vendor_list_comes_from_pymss_core_once_per_vendor_without_tpu(self):
         with mock.patch.dict("sys.modules", {"pymss_core.device": self.core_device(lambda alias: alias)}):
             self.assertEqual(worker_accelerators._vendor_backends(),
-                             [("npu", "ascend", "torch_npu"), ("musa", "moore", "torch_musa")])
+                             [("npu", "ascend", "torch_npu", "npu"), ("musa", "moore", "torch_musa", "musa")])
 
     def test_installed_extension_reports_its_devices(self):
         torch = types.SimpleNamespace(npu=vendor_device())
@@ -107,6 +107,20 @@ class VendorBackendTests(unittest.TestCase):
         with mock.patch.dict("sys.modules", {"pymss_core.device": self.core_device(lambda alias: "cuda")}), \
              mock.patch.object(worker_accelerators, "_plugin_installed", return_value=True):
             self.assertEqual(worker_accelerators.accelerator_inventory(types.SimpleNamespace(), {"torchBackend": "cpu"}), [])
+
+    def test_known_extensions_are_probed_before_pymss_core_is_installed(self):
+        torch = types.SimpleNamespace(npu=vendor_device(count=1, names=("Ascend 910B",)))
+        imported = []
+        with mock.patch.dict("sys.modules", {"pymss_core.device": None}),              mock.patch.object(worker_accelerators, "_plugin_installed", side_effect=lambda plugin: plugin == "torch_npu"),              mock.patch.object(worker_accelerators.importlib, "import_module", side_effect=imported.append):
+            self.assertEqual(worker_accelerators._vendor_backends(), list(worker_accelerators._KNOWN_VENDOR_BACKENDS))
+            inventory = worker_accelerators.accelerator_inventory(torch, {"torchBackend": "cpu"})
+        self.assertEqual(imported, ["torch_npu"])
+        self.assertEqual(inventory, [{"backend": "npu", "vendor": "ascend", "available": True, "devices": [
+            {"id": 0, "name": "Ascend 910B", "totalMemoryBytes": 32 * 1024 ** 3}]}])
+
+    def test_older_supa_releases_without_pymss_core_are_left_to_the_cuda_entry(self):
+        with mock.patch.dict("sys.modules", {"pymss_core.device": None}),              mock.patch.object(worker_accelerators.importlib, "import_module"):
+            self.assertEqual(worker_accelerators._prepare_vendor(types.SimpleNamespace(), "supa", "torch_br", "supa"), "cuda")
 
     def test_missing_extension_is_not_imported(self):
         prepare = mock.Mock()

@@ -116,7 +116,11 @@ def driver_status(support: dict[str, Any], installed: Any) -> str:
     return "current" if version >= minimum else "outdated"
 
 
-BASE_ACCELERATOR_PACKAGES = ("torch", "torchaudio", "torchvision", "triton", "mlx", "rocm")
+# Vendor torch extensions belong to the base as well; they only occur in registered environments.
+BASE_ACCELERATOR_PACKAGES = (
+    "torch", "torchaudio", "torchvision", "triton", "mlx", "rocm",
+    "torch-npu", "torch-musa", "torch-mlu", "torch-gcu", "torch-br",
+)
 BASE_ACCELERATOR_PREFIXES = (
     "nvidia-", "rocm-", "mlx-", "amd-torch-device-", "amd-torchvision-device-",
 )
