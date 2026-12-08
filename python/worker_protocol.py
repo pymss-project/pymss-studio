@@ -47,6 +47,7 @@ _LOG_EVENTS = {
     "optional_package_log": ("third_party", "pip"),
     "runtime_install_log": ("third_party", "pip"),
     "runtime_core_update_log": ("third_party", "pip"),
+    "external_runtime_log": ("third_party", "pip"),
 }
 _NOISY_THIRD_PARTY_LOGGER_PREFIXES = ("numba", "llvmlite")
 
