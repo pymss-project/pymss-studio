@@ -431,6 +431,13 @@ class OperationOutputTests(unittest.TestCase):
                 ("test.tools.stretch", {"source": str(source)}, {"audio": "Lead Vocal_stretch.wav"}),
                 ("test.tools.tone", {}, {"audio": "tone.wav"}),
             ]
+            # A long input name is shortened so that the output names stay distinct.
+            long_name = "Extended Remix " * 6
+            long_source = root / f"{long_name}.flac"
+            sf.write(long_source, np.zeros((1000, 2), dtype=np.float32), 44100)
+            prefix = long_name[:48].rstrip(" .")
+            cases.append(("test.tools.split", {"audio": {"kind": "file", "path": str(long_source)}},
+                          {"vocals": f"{prefix}_split_vocals.wav", "instrumental": f"{prefix}_split_instrumental.wav"}))
             for operation, inputs, expected in cases:
                 with self.subTest(operation=operation):
                     output = io.StringIO()
