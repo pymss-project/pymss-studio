@@ -29,7 +29,7 @@ const vite = await createServer({
         return `
           let loadModels = async () => undefined
           export function __setLoadModelsForTest(next) { loadModels = next }
-          export function useModelStore() { return { loadModels } }
+          export function useModelStore() { return { loadModels, loadModelStorageSummary: async () => undefined } }
         `
       }
       if (!normalized.endsWith('/src/utils/events.ts')) return null
@@ -1972,4 +1972,50 @@ test('a registration can be cancelled before activation and reports the cancella
   assert.equal(app.externalRuntimeStatus, 'error')
   assert.equal(app.externalRuntimeError?.code, 'TASK_CANCELLED')
   await within(app.checkRuntimeInfo(), 'query after cancellation')
+})
+
+test('a late conflict acknowledgement preserves the terminal migration event', async () => {
+  for (const [event, status] of [['aborted', 'aborted'], ['failed', 'failed'], ['done', 'success']]) {
+    const reply = deferred()
+    installTauriInvoke((command, { payload }) => {
+      assert.equal(command, 'respond_model_dir_migration_conflict')
+      assert.equal(payload.resolution, 'abort')
+      return reply.promise
+    })
+    setActivePinia(createPinia())
+    const settings = useSettingsStore()
+    const taskId = 'migration'
+    await settings.handleWorkerEvent({ type: 'model_dir_migration_conflict', taskId })
+    const response = settings.resolveModelDirConflict('abort')
+    assert.equal(settings.modelDirMigrationState.resolvingConflict, true)
+
+    await settings.handleWorkerEvent({ type: `model_dir_migration_${event}`, taskId })
+    reply.resolve({ accepted: true })
+    await response
+
+    assert.equal(settings.modelDirMigrationState.status, status)
+    assert.equal(settings.isModelDirMigrating, false)
+  }
+})
+
+test('a rejected conflict response allows a retry until the migration advances', async () => {
+  const replies = [deferred(), deferred()]
+  let requests = 0
+  installTauriInvoke(() => replies[requests++].promise)
+  setActivePinia(createPinia())
+  const settings = useSettingsStore()
+  const taskId = 'migration'
+  await settings.handleWorkerEvent({ type: 'model_dir_migration_conflict', taskId })
+
+  const first = settings.resolveModelDirConflict('skip')
+  replies[0].reject(new Error('unavailable'))
+  await assert.rejects(first, /unavailable/)
+  assert.equal(settings.modelDirMigrationState.status, 'conflict')
+  assert.equal(settings.modelDirMigrationState.resolvingConflict, false)
+
+  const second = settings.resolveModelDirConflict('skip')
+  replies[1].resolve({ accepted: true })
+  await second
+  assert.equal(settings.modelDirMigrationState.status, 'running')
+  assert.equal(settings.modelDirMigrationState.resolvingConflict, false)
 })

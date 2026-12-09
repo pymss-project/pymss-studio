@@ -1,6 +1,6 @@
 use crate::error::{AppError, AppResult};
 use crate::python::worker::run_worker_with_payload;
-use crate::state::{AppState, SharedMigrationSession};
+use crate::state::AppState;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::fs;
@@ -205,7 +205,7 @@ impl CopiedModelFile {
 
 #[derive(Debug, Default)]
 struct MigrationSessionState {
-    pending_conflict: Option<ModelDirMigrationConflictPayload>,
+    awaiting_resolution: bool,
     resolution: Option<ModelDirMigrationConflictResolution>,
     finalize_payload: Option<FinalizeMigrationPayload>,
 }
@@ -221,7 +221,7 @@ pub struct ModelDirMigrationSession {
 impl ModelDirMigrationSession {
     pub fn resolve_conflict(&self, resolution: ModelDirMigrationConflictResolution) -> bool {
         let mut guard = self.state.lock().expect("lock migration conflict state");
-        if guard.pending_conflict.is_none() {
+        if !guard.awaiting_resolution || guard.resolution.is_some() {
             return false;
         }
         guard.resolution = Some(resolution);
@@ -231,23 +231,22 @@ impl ModelDirMigrationSession {
 
     fn wait_for_resolution(
         &self,
-        conflict: ModelDirMigrationConflictPayload,
+        publish_conflict: impl FnOnce(),
     ) -> ModelDirMigrationConflictResolution {
-        let mut guard = self.state.lock().expect("lock migration conflict state");
-        guard.pending_conflict = Some(conflict);
-        guard.resolution = None;
-        while guard.resolution.is_none() {
-            guard = self
-                .condvar
-                .wait(guard)
-                .expect("wait for migration conflict resolution");
-        }
-        let resolution = guard
-            .resolution
-            .take()
-            .unwrap_or(ModelDirMigrationConflictResolution::Abort);
-        guard.pending_conflict = None;
-        resolution
+        self.state
+            .lock()
+            .expect("lock migration conflict state")
+            .awaiting_resolution = true;
+        // The event handler can respond as soon as it receives the notification.
+        publish_conflict();
+
+        let guard = self.state.lock().expect("lock migration conflict state");
+        let mut guard = self
+            .condvar
+            .wait_while(guard, |state| state.resolution.is_none())
+            .expect("wait for migration conflict resolution");
+        guard.awaiting_resolution = false;
+        guard.resolution.take().expect("conflict resolution is ready")
     }
 
     fn store_finalize_payload(&self, payload: FinalizeMigrationPayload) {
@@ -263,7 +262,7 @@ impl ModelDirMigrationSession {
     fn cancel(&self) {
         let mut guard = self.state.lock().expect("lock migration cancel state");
         guard.finalize_payload = None;
-        if guard.pending_conflict.is_some() {
+        if guard.awaiting_resolution {
             guard.resolution = Some(ModelDirMigrationConflictResolution::Abort);
             self.condvar.notify_all();
         }
@@ -772,13 +771,17 @@ fn migration_roots_for_start(request: &StartModelDirMigrationRequest) -> AppResu
     Ok((source, target))
 }
 
+enum MigrationCopyOutcome {
+    ReadyToSwitch,
+    Aborted,
+}
+
 fn run_model_dir_migration(
-    app: AppHandle,
-    task_id: String,
-    session: SharedMigrationSession,
-    request: StartModelDirMigrationRequest,
-) -> AppResult<()> {
-    let (source_root, target_root) = migration_roots_for_start(&request)?;
+    session: &ModelDirMigrationSession,
+    request: &StartModelDirMigrationRequest,
+    emit: impl Fn(&str, Value),
+) -> AppResult<MigrationCopyOutcome> {
+    let (source_root, target_root) = migration_roots_for_start(request)?;
     let files = collect_directory_files(&source_root)?;
     let dirs = collect_directory_dirs(&source_root)?;
     let total_files = files.len();
@@ -795,9 +798,7 @@ fn run_model_dir_migration(
         validate_migration_directory(&target_root, &directory)?;
         fs::create_dir_all(directory)?;
     }
-    emit_model_dir_migration_event(
-        &app,
-        &task_id,
+    emit(
         "model_dir_migration_started",
         json!({
             "sourceModelDir": display_path(&source_root),
@@ -833,23 +834,22 @@ fn run_model_dir_migration(
                 choice.clone()
             } else {
                 let conflict = build_conflict_payload(file, &destination);
-                emit_model_dir_migration_event(
-                    &app,
-                    &task_id,
-                    "model_dir_migration_conflict",
-                    json!({
-                        "sourceModelDir": display_path(&source_root),
-                        "targetModelDir": display_path(&target_root),
-                        "totalFiles": total_files,
-                        "completedFiles": completed_files,
-                        "totalBytes": total_bytes,
-                        "copiedBytes": copied_bytes,
-                        "currentPath": file.source_path,
-                        "conflict": conflict,
-                        "message": "目标目录存在同名文件，请选择处理方式",
-                    }),
-                );
-                let response = session.wait_for_resolution(conflict);
+                let response = session.wait_for_resolution(|| {
+                    emit(
+                        "model_dir_migration_conflict",
+                        json!({
+                            "sourceModelDir": display_path(&source_root),
+                            "targetModelDir": display_path(&target_root),
+                            "totalFiles": total_files,
+                            "completedFiles": completed_files,
+                            "totalBytes": total_bytes,
+                            "copiedBytes": copied_bytes,
+                            "currentPath": file.source_path,
+                            "conflict": conflict,
+                            "message": "目标目录存在同名文件，请选择处理方式",
+                        }),
+                    );
+                });
                 if response != ModelDirMigrationConflictResolution::Abort {
                     default_resolution = Some(response.clone());
                 }
@@ -864,9 +864,7 @@ fn run_model_dir_migration(
                 ModelDirMigrationConflictResolution::Skip => {
                     skipped_files.push(display_path(&destination));
                     completed_files += 1;
-                    emit_model_dir_migration_event(
-                        &app,
-                        &task_id,
+                    emit(
                         "model_dir_migration_progress",
                         json!({
                             "sourceModelDir": display_path(&source_root),
@@ -884,7 +882,7 @@ fn run_model_dir_migration(
                     continue;
                 }
                 ModelDirMigrationConflictResolution::Abort => {
-                    return Err(AppError::Worker("__user_aborted__".into()));
+                    return Ok(MigrationCopyOutcome::Aborted);
                 }
             }
         }
@@ -900,9 +898,7 @@ fn run_model_dir_migration(
         });
         completed_files += 1;
         copied_bytes = copied_bytes.saturating_add(file.size_bytes);
-        emit_model_dir_migration_event(
-            &app,
-            &task_id,
+        emit(
             "model_dir_migration_progress",
             json!({
                 "sourceModelDir": display_path(&source_root),
@@ -931,9 +927,7 @@ fn run_model_dir_migration(
         source_dirs: dirs,
     });
 
-    emit_model_dir_migration_event(
-        &app,
-        &task_id,
+    emit(
         "model_dir_migration_ready_to_switch",
         json!({
             "sourceModelDir": display_path(&source_root),
@@ -948,7 +942,7 @@ fn run_model_dir_migration(
             "overwrittenFiles": overwritten_files,
         }),
     );
-    Ok(())
+    Ok(MigrationCopyOutcome::ReadyToSwitch)
 }
 
 pub fn start_model_dir_migration(
@@ -973,41 +967,26 @@ pub fn start_model_dir_migration(
         .insert(task_id.clone(), session.clone());
 
     let response_task_id = task_id.clone();
-    let cleanup_task_id = task_id.clone();
-    let failed_source_dir = request.current_model_dir.clone();
-    let failed_target_dir = request.target_model_dir.clone();
     std::thread::spawn(move || {
         let _application_access = application_access;
-        let result = run_model_dir_migration(app.clone(), task_id.clone(), session, request);
-        if let Err(error) = result {
-            let msg = error.to_string();
-            if msg == "__user_aborted__" {
-                emit_model_dir_migration_event(
-                    &app,
-                    &task_id,
-                    "model_dir_migration_aborted",
-                    json!({
-                        "message": "用户终止了模型目录迁移",
-                        "sourceModelDir": failed_source_dir,
-                        "targetModelDir": failed_target_dir,
-                    }),
-                );
-            } else {
-                emit_model_dir_migration_event(
-                    &app,
-                    &task_id,
-                    "model_dir_migration_failed",
-                    json!({
-                        "message": msg,
-                        "sourceModelDir": failed_source_dir,
-                        "targetModelDir": failed_target_dir,
-                    }),
-                );
+        let emit = |kind: &str, payload| emit_model_dir_migration_event(&app, &task_id, kind, payload);
+        let result = run_model_dir_migration(&session, &request, emit);
+        let (event, message) = match result {
+            Ok(MigrationCopyOutcome::ReadyToSwitch) => return,
+            Ok(MigrationCopyOutcome::Aborted) => {
+                ("model_dir_migration_aborted", "用户终止了模型目录迁移".to_owned())
             }
-            let _ = migrations
-                .lock()
-                .map(|mut map| map.remove(&cleanup_task_id));
-        }
+            Err(error) => ("model_dir_migration_failed", error.to_string()),
+        };
+        emit(
+            event,
+            json!({
+                "message": message,
+                "sourceModelDir": request.current_model_dir,
+                "targetModelDir": request.target_model_dir,
+            }),
+        );
+        let _ = migrations.lock().map(|mut map| map.remove(&task_id));
     });
 
     Ok(json!({
@@ -1142,6 +1121,38 @@ pub fn cancel_model_dir_migration(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn abort_during_conflict_notification_preserves_both_model_files() {
+        use ModelDirMigrationConflictResolution::{Abort, Overwrite};
+
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("source");
+        let target = root.path().join("target");
+        fs::create_dir(&source).unwrap();
+        fs::create_dir(&target).unwrap();
+        fs::write(source.join("model.bin"), b"incoming").unwrap();
+        fs::write(target.join("model.bin"), b"existing").unwrap();
+        let request = StartModelDirMigrationRequest {
+            task_id: None,
+            current_model_dir: display_path(&source),
+            target_model_dir: display_path(&target),
+        };
+
+        let session = ModelDirMigrationSession::default();
+        let result = run_model_dir_migration(&session, &request, |event, _| {
+            if event == "model_dir_migration_conflict" {
+                assert!(session.resolve_conflict(Abort));
+                assert!(!session.resolve_conflict(Overwrite));
+            }
+        }).unwrap();
+
+        assert!(matches!(result, MigrationCopyOutcome::Aborted));
+        assert!(session.take_finalize_payload().is_none());
+        assert!(!session.resolve_conflict(Overwrite));
+        assert_eq!(fs::read(source.join("model.bin")).unwrap(), b"incoming");
+        assert_eq!(fs::read(target.join("model.bin")).unwrap(), b"existing");
+    }
 
     fn link_directory(link: &Path, target: &Path) {
         #[cfg(windows)]

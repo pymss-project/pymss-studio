@@ -700,6 +700,7 @@ export const useSettingsStore = defineStore('settings', () => {
       ...modelDirMigrationState.value,
       resolvingConflict: true,
     }
+    const pendingState = modelDirMigrationState.value
     try {
       await invoke('respond_model_dir_migration_conflict', {
         payload: {
@@ -707,6 +708,7 @@ export const useSettingsStore = defineStore('settings', () => {
           resolution,
         },
       })
+      if (modelDirMigrationState.value !== pendingState) return
       modelDirMigrationState.value = {
         ...modelDirMigrationState.value,
         status: 'running',
@@ -719,9 +721,8 @@ export const useSettingsStore = defineStore('settings', () => {
             : '正在终止模型目录迁移',
       }
     } catch (error) {
-      modelDirMigrationState.value = {
-        ...modelDirMigrationState.value,
-        resolvingConflict: false,
+      if (modelDirMigrationState.value === pendingState) {
+        modelDirMigrationState.value = { ...pendingState, resolvingConflict: false }
       }
       throw error
     }

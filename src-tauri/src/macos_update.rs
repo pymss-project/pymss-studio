@@ -133,30 +133,6 @@ fn extract_bundle(archive: &Path, destination: &Path) -> AppResult<PathBuf> {
     Ok(bundle)
 }
 
-// Retain the original until startup succeeds, including on filesystems without
-// directory exchange support. A failed second rename restores the original.
-fn replace_bundle_with(
-    target: &Path,
-    staged: &Path,
-    backup: &Path,
-    mut rename: impl FnMut(&Path, &Path) -> std::io::Result<()>,
-) -> AppResult<()> {
-    if !staged.is_dir() {
-        return Err(failure("The staged application is unavailable"));
-    }
-    if backup.exists() {
-        return Err(failure("The application backup path is already occupied"));
-    }
-    rename(target, backup)?;
-    if let Err(error) = rename(staged, target) {
-        if let Err(recovery) = rename(backup, target) {
-            return Err(failure(format!("Application replacement failed: {error}; restoring the previous application failed: {recovery}. Backup retained at {}", backup.display())));
-        }
-        return Err(error.into());
-    }
-    Ok(())
-}
-
 fn cleanup_legacy_stages_with(
     parent: &Path,
     current: Option<&Path>,
@@ -511,8 +487,7 @@ mod platform {
         }
 
         fn rollback(&self) -> AppResult<()> {
-            let rejected = self.directory.join("rejected.app");
-            replace_bundle_with(&self.target, &self.backup, &rejected, |from, to| fs::rename(from, to))
+            atomic_exchange(&self.target, &self.backup)
                 .map_err(|error| failure(format!("MACOS_UPDATE_ROLLBACK_FAILED: {error}. Previous application retained at {}", self.backup.display())))?;
             // Restoration has succeeded. Cleanup must not turn it into failure.
             if let Err(error) = fs::remove_dir_all(&self.directory) {
@@ -560,25 +535,17 @@ mod platform {
             return Err(failure("Unable to stage the updated application"));
         }
         validate_update_bundle(&staged, version)?;
-        // TempDir must no longer own cleanup once it can contain the only copy
-        // of the old application, even when restoration itself fails.
+        match atomic_exchange(target, &staged) {
+            Err(error) if error.kind() == std::io::ErrorKind::Unsupported => {
+                return Err(failure(format!(
+                    "This volume does not support atomic application replacement. Install the update manually. ({error})"
+                )));
+            }
+            result => result?,
+        }
+        // After the exchange the staging directory holds the previous version.
         let directory = stage.keep();
-        let backup = match atomic_exchange(target, &staged) {
-            Ok(()) => staged,
-            Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
-                let _ = fs::remove_dir_all(&directory);
-                return Err(error.into());
-            }
-            Err(_) => {
-                let backup = directory.join("obsolete.app");
-                if let Err(error) = replace_bundle_with(target, &staged, &backup, |from, to| fs::rename(from, to)) {
-                    if !backup.exists() { let _ = fs::remove_dir_all(&directory); }
-                    return Err(error);
-                }
-                backup
-            }
-        };
-        Ok(WritableInstallation { target: target.to_path_buf(), directory, backup })
+        Ok(WritableInstallation { target: target.to_path_buf(), directory, backup: staged })
     }
 
     pub fn confirm_startup(app: &AppHandle) -> AppResult<()> {
@@ -894,6 +861,38 @@ mod platform {
         }
 
         #[test]
+        fn writable_rollback_uses_the_two_existing_bundle_names() {
+            let root = tempfile::tempdir().unwrap();
+            let target = root.path().join("Installed.app");
+            let directory = root.path().join("transaction");
+            let backup = directory.join("staged.app");
+            fs::create_dir(&target).unwrap();
+            fs::create_dir_all(&backup).unwrap();
+            fs::write(target.join("version"), b"new").unwrap();
+            fs::write(backup.join("version"), b"old").unwrap();
+            fs::create_dir(directory.join("rejected.app")).unwrap();
+
+            let installed = WritableInstallation { target, directory, backup };
+            installed.rollback().unwrap();
+            assert_eq!(fs::read(installed.target.join("version")).unwrap(), b"old");
+            assert!(!installed.directory.exists());
+        }
+
+        #[test]
+        fn failed_writable_rollback_keeps_the_previous_bundle() {
+            let root = tempfile::tempdir().unwrap();
+            let target = root.path().join("missing.app");
+            let directory = root.path().join("transaction");
+            let backup = directory.join("staged.app");
+            fs::create_dir_all(&backup).unwrap();
+            fs::write(backup.join("version"), b"old").unwrap();
+
+            let installed = WritableInstallation { target, directory, backup };
+            assert!(installed.rollback().is_err());
+            assert_eq!(fs::read(installed.backup.join("version")).unwrap(), b"old");
+        }
+
+        #[test]
         fn startup_failure_restores_original_resources_even_if_the_old_seal_was_invalid() {
             let root = tempfile::tempdir().unwrap();
             let target = signed_bundle(root.path(), "Installed.app", "1.0.0");
@@ -1129,63 +1128,6 @@ mod tests {
         assert!(validate_entry(path, Some(Path::new("../lib/python3"))).is_ok());
         assert!(validate_entry(path, Some(Path::new("../../../../outside"))).is_err());
         assert!(validate_entry(path, Some(Path::new("/usr/bin/python3"))).is_err());
-    }
-
-    #[test]
-    fn missing_staged_application_never_deletes_the_installed_bundle() {
-        let root = tempfile::tempdir().unwrap();
-        let target = root.path().join("app");
-        let staged = root.path().join("missing");
-        fs::create_dir(&target).unwrap();
-        fs::write(target.join("version"), "old").unwrap();
-        assert!(replace_bundle_with(&target, &staged, &root.path().join("backup"), |from, to| fs::rename(from, to)).is_err());
-        assert_eq!(fs::read_to_string(target.join("version")).unwrap(), "old");
-    }
-
-    #[test]
-    fn direct_replacement_restores_on_failure_and_retains_backup_until_commit() {
-        let root = tempfile::tempdir().unwrap();
-        let target = root.path().join("app");
-        let staged = root.path().join("staged");
-        fs::create_dir(&target).unwrap();
-        fs::create_dir(&staged).unwrap();
-        fs::write(target.join("old-only"), "old").unwrap();
-        fs::write(staged.join("version"), "new").unwrap();
-        let backup = root.path().join("backup");
-        let mut moves = 0;
-        let result = replace_bundle_with(&target, &staged, &backup, |from, to| {
-            moves += 1;
-            if moves == 2 { return Err(std::io::Error::other("move failed")); }
-            fs::rename(from, to)
-        });
-        assert!(result.is_err());
-        assert_eq!(fs::read_to_string(target.join("old-only")).unwrap(), "old");
-        assert!(staged.join("version").exists());
-        assert!(!backup.exists());
-        replace_bundle_with(&target, &staged, &backup, |from, to| fs::rename(from, to)).unwrap();
-        assert_eq!(fs::read_to_string(target.join("version")).unwrap(), "new");
-        assert!(!target.join("old-only").exists());
-        assert_eq!(fs::read_to_string(backup.join("old-only")).unwrap(), "old");
-    }
-
-    #[test]
-    fn failed_restoration_preserves_the_only_previous_application() {
-        let root = tempfile::tempdir().unwrap();
-        let target = root.path().join("app");
-        let staged = root.path().join("staged");
-        let backup = root.path().join("backup");
-        fs::create_dir(&target).unwrap();
-        fs::create_dir(&staged).unwrap();
-        fs::write(target.join("version"), "old").unwrap();
-        let mut moves = 0;
-        let error = replace_bundle_with(&target, &staged, &backup, |from, to| {
-            moves += 1;
-            if moves > 1 { return Err(std::io::Error::other("blocked")); }
-            fs::rename(from, to)
-        }).unwrap_err();
-        assert!(error.to_string().contains("Backup retained at"));
-        assert_eq!(fs::read_to_string(backup.join("version")).unwrap(), "old");
-        assert!(staged.is_dir());
     }
 
     #[test]
