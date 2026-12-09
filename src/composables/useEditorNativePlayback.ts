@@ -11,12 +11,17 @@ type PlaybackHandoff = {
   takePosition: () => number
 }
 
-export function useEditorNativePlayback(editor: ReturnType<typeof useEditorStore>, followPlayhead: () => void) {
+export function useEditorNativePlayback(
+  editor: ReturnType<typeof useEditorStore>,
+  followPlayhead: () => void,
+  playbackRate = () => 1,
+  preferNativeTempo = () => false,
+) {
   const playback = useEditorPlaybackStore()
   // The native graph can finish the current playback after its last plugin is removed.
   const playingProjectId = ref<string | null>(null)
   const hasPlugins = computed(() => hasEditorPlugins(editor.session))
-  const required = computed(() => hasPlugins.value
+  const required = computed(() => hasPlugins.value || preferNativeTempo()
     || (playingProjectId.value !== null && playingProjectId.value === editor.session?.id
       && (playback.intent === 'play' || playback.status === 'pausing')))
   let activeProjectId: string | null = null
@@ -130,7 +135,7 @@ export function useEditorNativePlayback(editor: ReturnType<typeof useEditorStore
     // The host reports from its UI thread, which a plugin window can block while it is dragged.
     // The playhead follows elapsed time between reports, and each report corrects it.
     if (result.playing && !recording && !preservePosition && playback.status === 'playing') {
-      anchor = { position: result.position, duration: result.duration, at: performance.now() }
+      anchor = { position: result.position, duration: result.duration, at: performance.now(), rate: result.playbackRate ?? 1 }
       if (frame === null && typeof requestAnimationFrame === 'function') frame = requestAnimationFrame(advanceFrame)
     } else stopFrame()
     followPlayhead()
@@ -183,7 +188,11 @@ export function useEditorNativePlayback(editor: ReturnType<typeof useEditorStore
       if (handoff) position = handoff.takePosition()
       activeProjectId = project.id
       id ??= begin()
-      const result = await retryAfterDialog(current, () => pluginHostRequest<PluginHostStatus>({ op: 'play', projectId: project.id, position, loop: recordingOwnsPosition(project.id) ? false : playback.loop }))
+      const result = await retryAfterDialog(current, () => pluginHostRequest<PluginHostStatus>({
+        op: 'play', projectId: project.id, position,
+        playbackRate: recordingOwnsPosition(project.id) ? 1 : playbackRate(),
+        loop: recordingOwnsPosition(project.id) ? false : playback.loop,
+      }))
       if (!result || !current()) return false
       applyStatus(result, id, project.id, serial)
       pollingEnabled = playback.status !== 'error'

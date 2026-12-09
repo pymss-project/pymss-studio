@@ -10,6 +10,11 @@ describe('native transport position', () => {
     assert.equal(extrapolateTransportPosition(anchor, 3500, false), 12.5)
   })
 
+  it('tracks the source timeline at the reported tempo, including loop wrap', () => {
+    assert.equal(extrapolateTransportPosition({ ...anchor, rate: 0.5 }, 3000, false), 11)
+    assert.equal(extrapolateTransportPosition({ ...anchor, rate: 2 }, 27000, true), 2)
+  })
+
   it('never moves before the reported position', () => {
     assert.equal(extrapolateTransportPosition(anchor, 900, false), 10)
   })

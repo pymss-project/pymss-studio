@@ -11,7 +11,7 @@ export type PluginScanBlacklistEntry = { path: string; name: string; reason: 'ma
 export type PluginScanStatus = { scanId: string; phase: 'collecting' | 'scanning' | 'finished' | 'cancelled'; currentPath: string | null; currentName: string | null; elapsedMs: number; completed: number; total: number; canSkip: boolean }
 export type PluginScanReport = { plugins: PluginDescriptor[]; failures: { path: string; message: string }[]; scanned: number; cached: number; blacklisted?: PluginScanBlacklistEntry[]; cancelled?: boolean }
 export type UnavailablePlugin = { slotId: string; message: string }
-export type PluginHostStatus = { projectId?: string; sessionId?: string; stateRevision?: number; transportOwner?: string; transportRevision?: number; openEditors?: string[]; unavailablePlugins?: UnavailablePlugin[]; position: number; playing: boolean; duration: number; levels?: Record<string, [number, number]>; masterLevel?: [number, number]; error?: string }
+export type PluginHostStatus = { projectId?: string; sessionId?: string; stateRevision?: number; transportOwner?: string; transportRevision?: number; openEditors?: string[]; unavailablePlugins?: UnavailablePlugin[]; position: number; playing: boolean; duration: number; playbackRate?: number; levels?: Record<string, [number, number]>; masterLevel?: [number, number]; error?: string }
 export type PluginSessionState = { project: EditorSession; sessionId: string; revision: number; dirty: boolean; error: string | null; openEditors: string[]; unavailablePlugins: UnavailablePlugin[]; unavailable: boolean; transportOwner?: string; interactionRequired?: boolean }
 export class PluginHostDialogPendingError extends Error {
   constructor() { super(String(i18n.global.t('editor.plugins.dialogPending'))); this.name = 'PluginHostDialogPendingError' }
@@ -176,7 +176,7 @@ function acceptPluginLoad(project: EditorSession, signature: string, response: P
   recoveryGenerations.delete(project)
   pendingUpdate = null
   loaded = { project, sessionId: response.sessionId || `session-${++sessionSequence}`, revision: response.stateRevision || 0,
-    capturedRevision: -1, dirty: true, error: null, signature, unavailable: false, unavailablePlugins: response.unavailablePlugins || [], openEditors: response.openEditors || [], lastStatus: 0, lastFallback: Date.now(), nativeTransport: hostCapabilities.nativeTransport ?? Number.isSafeInteger(response.transportRevision), transportOwner: response.transportOwner,
+    capturedRevision: -1, dirty: projectPluginSlots(project).length > 0, error: null, signature, unavailable: false, unavailablePlugins: response.unavailablePlugins || [], openEditors: response.openEditors || [], lastStatus: 0, lastFallback: Date.now(), nativeTransport: hostCapabilities.nativeTransport ?? Number.isSafeInteger(response.transportRevision), transportOwner: response.transportOwner,
     transportRevision: Number.isSafeInteger(response.transportRevision) && Number(response.transportRevision) >= 0 ? response.transportRevision : undefined }
   publish()
   scheduleMonitor()

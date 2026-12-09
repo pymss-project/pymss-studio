@@ -8,11 +8,14 @@ import type { EditorClip, EditorSource } from '../types/editor'
  * assets through its custom asset protocol; WebKit otherwise treats the
  * media request as no-cors and a MediaElementAudioSourceNode outputs silence.
  */
-export function createEditorAudioElement(url: string): HTMLAudioElement {
+export function createEditorAudioElement(url: string, rate = 1): HTMLAudioElement {
   const audio = new Audio()
   audio.crossOrigin = 'anonymous'
   audio.preload = 'auto'
   audio.loop = false
+  audio.preservesPitch = true
+  audio.defaultPlaybackRate = rate
+  audio.playbackRate = rate
   audio.src = url
   return audio
 }

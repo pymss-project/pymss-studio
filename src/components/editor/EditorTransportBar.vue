@@ -48,6 +48,7 @@ const props = defineProps<{
   transportPendingAction: TransportPendingAction
   transportCanToggle: boolean
   loop: boolean
+  playbackRate: number
   followPlayback: boolean
   masterVolume: number
   masterPan: number
@@ -76,6 +77,7 @@ const emit = defineEmits<{
   toggleTransport: []
   stop: []
   'update:loop': [value: boolean]
+  'update:playbackRate': [value: number]
   'update:followPlayback': [value: boolean]
   'update:masterVolume': [value: number]
   beginMasterVolume: []
@@ -100,6 +102,8 @@ const emit = defineEmits<{
 }>()
 
 const { t } = useI18n()
+const draftRate = ref(props.playbackRate)
+watch(() => props.playbackRate, rate => { draftRate.value = rate })
 
 const optimisticVisualState = ref<TransportVisualState | null>(null)
 const renderedVisualState = computed<TransportVisualState>(() => optimisticVisualState.value || props.transportVisualState)
@@ -353,6 +357,30 @@ function clearTransportPressed() {
           >
             <n-icon :component="RepeatOutline" />
           </button>
+          <n-popover trigger="click" placement="bottom" :show-arrow="false">
+            <template #trigger>
+              <button
+                class="transport-chip transport-rate" type="button"
+                :disabled="disabled || recordingActive || recordingPending"
+                :title="t('editor.playbackSpeed')"
+                :aria-label="`${t('editor.playbackSpeed')} ${playbackRate}×`"
+              >{{ playbackRate }}×</button>
+            </template>
+            <div class="master-popover">
+              <div class="master-popover__head">
+                <strong>{{ t('editor.playbackSpeed') }}</strong>
+                <span>{{ draftRate }}×</span>
+              </div>
+              <EditorParameterSlider
+                :value="draftRate" :value-text="`${draftRate}×`"
+                :label="t('editor.playbackSpeed')" :reset-value="1" reset-label="1×"
+                :min="0.5" :max="2" :step="0.05" :tooltip="false"
+                :disabled="disabled || recordingActive || recordingPending"
+                @update:value="(value: number) => { draftRate = value }"
+                @dragend="emit('update:playbackRate', draftRate)"
+              />
+            </div>
+          </n-popover>
           <button
             class="transport-chip"
             type="button"
@@ -857,6 +885,8 @@ function clearTransportPressed() {
   fill: currentColor;
   transition: transform 160ms ease, opacity 140ms ease;
 }
+
+.transport-chip.transport-rate { width: auto; min-width: 42px; padding-inline: 5px; font-size: 12px; font-variant-numeric: tabular-nums; }
 
 .transport-timecode {
   min-width: 0;

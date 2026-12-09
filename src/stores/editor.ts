@@ -895,7 +895,14 @@ export const useEditorStore = defineStore('editor', () => {
 
   async function releasePluginSession(project: EditorSession) {
     if (await unloadPendingPluginLoad(project.id)) return
-    if (currentPluginSession()?.project.id !== project.id) return
+    const host = currentPluginSession()
+    if (host?.project.id !== project.id) return
+    // A tempo-only preview has no plugin state to capture or persist.
+    if (!hasEditorPlugins(project) && !host.dirty && !host.error) {
+      await drainPendingSaves()
+      await unloadPluginSession(project.id)
+      return
+    }
     if (pluginSaveTimer) clearTimeout(pluginSaveTimer)
     pluginSaveTimer = null
     await capturePluginState(project, true)

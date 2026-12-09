@@ -395,6 +395,9 @@ fn host_tick(
                 Some(rate) => Session::load_at_rate(spec, ffmpeg, rate, offline)?,
                 None => Session::load_mode(spec, ffmpeg, offline)?,
             };
+            if let Some(previous) = session.as_ref().filter(|_| op == "update") {
+                new_session.playback_rate = previous.playback_rate;
+            }
             if !suppressed.is_empty() {
                 new_session.monitor(suppressed)?;
             }
@@ -416,7 +419,7 @@ fn host_tick(
             *session = Some(new_session);
             let current = session.as_mut().ok_or("Audio session is unavailable")?;
             if resume {
-                current.play(position, looping)?;
+                current.play(position, looping, current.playback_rate)?;
             } else if op == "update" {
                 current.looping = looping;
                 current.seek(position)?;
@@ -447,6 +450,10 @@ fn host_tick(
                     .get("loop")
                     .and_then(Value::as_bool)
                     .unwrap_or(false),
+                match message.get("playbackRate") {
+                    Some(value) => value.as_f64().ok_or("Invalid playback rate")?,
+                    None => 1.0,
+                },
             )?,
             "pause" => current.pause()?,
             "seek" => current.seek(

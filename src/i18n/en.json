@@ -752,6 +752,7 @@
     "trackHeightResize": "Resize track “{name}”",
     "trackHeightResizeHint": "Drag to resize the track; double-click to reset",
     "addTrack": "Add track",
+    "playbackSpeed": "Playback speed",
     "followPlayback": "Follow the playhead during playback",
     "clipFadeInHandle": "Fade in: {seconds} s. Drag or use the arrow keys to adjust",
     "clipFadeOutHandle": "Fade out: {seconds} s. Drag or use the arrow keys to adjust",

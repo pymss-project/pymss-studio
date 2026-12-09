@@ -23,7 +23,7 @@ export function formatTimecode(value: number): string {
 }
 
 /** 原生宿主最近一次报告的播放状态，`at` 为收到报告时的 `performance.now()`（毫秒）。 */
-export type TransportAnchor = { position: number; duration: number; at: number }
+export type TransportAnchor = { position: number; duration: number; at: number; rate?: number }
 
 /**
  * 按最近一次报告推算当前播放位置（秒）。宿主两次报告之间，以及宿主主线程被插件窗口阻塞时，
@@ -31,7 +31,7 @@ export type TransportAnchor = { position: number; duration: number; at: number }
  */
 export function extrapolateTransportPosition(anchor: TransportAnchor, now: number, loop: boolean): number {
   const elapsed = Math.max(0, now - anchor.at) / 1000
-  const position = Math.max(0, anchor.position) + elapsed
+  const position = Math.max(0, anchor.position) + elapsed * (anchor.rate ?? 1)
   if (!(anchor.duration > 0)) return position
   if (loop) return position % anchor.duration
   return Math.min(position, anchor.duration)

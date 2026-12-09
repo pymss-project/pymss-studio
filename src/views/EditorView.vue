@@ -176,6 +176,8 @@ const {
   shouldFollowPlayhead,
   currentTime: playbackCurrentTime,
   loop: playbackLoop,
+  playbackRate,
+  setPlaybackRate,
   trackLevels,
   playbackError,
   stop: playbackStop,
@@ -204,7 +206,10 @@ const {
 } = useEditorRecording({
   editor,
   currentTime: playbackCurrentTime,
-  requestPlayback: playbackRequestPlay,
+  requestPlayback: offset => {
+    setPlaybackRate(1)
+    return playbackRequestPlay(offset)
+  },
   pausePlayback: () => playbackRequestPause(false),
   followPlayhead: () => playbackFollowPlayhead('recording'),
 })
@@ -712,6 +717,7 @@ watch(
         :transport-pending-action="transportPendingAction"
         :transport-can-toggle="transportCanToggle"
         :loop="playbackLoop"
+        :playback-rate="playbackRate"
         :follow-playback="followPlayback"
         :master-volume="editor.masterVolume"
         :master-pan="editor.masterPan"
@@ -741,6 +747,7 @@ watch(
         @stop="stopPlaybackAndReset"
         @toggle-transport="handleTransportToggleRequest"
         @update:loop="setPlaybackLoop"
+        @update:playback-rate="setPlaybackRate"
         @update:follow-playback="setFollowPlayback"
         @update:master-volume="setMasterVolume"
         @begin-master-volume="editor.beginInteraction"

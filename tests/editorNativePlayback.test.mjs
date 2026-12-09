@@ -20,7 +20,7 @@ Object.defineProperty(globalThis, 'navigator', { value: { language: 'en' }, conf
 const { useEditorNativePlayback } = await vite.ssrLoadModule('/src/composables/useEditorNativePlayback.ts')
 const { useEditorPlaybackStore } = await vite.ssrLoadModule('/src/stores/editorPlayback.ts')
 const { useEditorStore } = await vite.ssrLoadModule('/src/stores/editor.ts')
-const { ensurePluginSession, unloadPendingPluginLoad, unloadPluginSession } = await vite.ssrLoadModule('/src/utils/pluginHost.ts')
+const { currentPluginSession, ensurePluginSession, unloadPendingPluginLoad, unloadPluginSession } = await vite.ssrLoadModule('/src/utils/pluginHost.ts')
 
 const renderer = createRenderer({
   patchProp() {}, insert() {}, remove() {}, setText() {}, setElementText() {},
@@ -35,17 +35,18 @@ async function waitFor(condition) {
   assert.ok(condition(), 'Expected transport transition did not occur')
 }
 
-function setup(t, modalOp, deferredError) {
+function setup(t, modalOp, deferredError, tempoOnly = false) {
   const calls = []
+  const playRequests = []
   const received = []
   let playing = false
   let position = 0
   let dismissed = false
   let deferred = null
-  const project = { id: 'project', sources: [], tracks: [], pluginChain: [slot('first')], masterVolume: 1, masterPan: 0 }
+  const project = { id: 'project', sources: [], tracks: [], pluginChain: tempoOnly ? [] : [slot('first')], masterVolume: 1, masterPan: 0 }
   const execute = request => {
     received.push(request.op)
-    if (request.op === 'play') playing = true
+    if (request.op === 'play') { playing = true; playRequests.push(request) }
     if (request.op === 'pause') playing = false
     if (request.op === 'play' || request.op === 'seek') position = request.position
     return { projectId: project.id, sessionId: 'host', duration: 60, playing, position }
@@ -80,7 +81,7 @@ function setup(t, modalOp, deferredError) {
   const playback = useEditorPlaybackStore(pinia)
   const app = renderer.createApp({
     setup() {
-      native = useEditorNativePlayback(editor, () => {})
+      native = useEditorNativePlayback(editor, () => {}, () => tempoOnly ? 0.75 : 1, () => tempoOnly)
       return () => null
     },
   })
@@ -90,7 +91,7 @@ function setup(t, modalOp, deferredError) {
     app.unmount()
     await waitFor(() => received.includes('unload'))
   })
-  return { native, editor, playback, calls, received, dismiss: () => { dismissed = true } }
+  return { native, editor, playback, calls, received, playRequests, dismiss: () => { dismissed = true } }
 }
 
 test('capability queries retry a transient IPC failure and cache a successful response', async () => {
@@ -108,6 +109,21 @@ test('capability queries retry a transient IPC failure and cache a successful re
   assert.equal((await pluginHostCapabilities()).enabled, true)
   assert.equal((await pluginHostCapabilities()).enabled, true)
   assert.equal(calls, 2)
+})
+
+test('a plugin-free tempo preview uses source positions and recording plays at unity', async t => {
+  const { native, editor, playback, playRequests } = setup(t, null, null, true)
+  assert.equal(native.required.value, true)
+  assert.equal(await native.play(9), true)
+  assert.equal(playRequests[0].position, 9)
+  assert.equal(playRequests[0].playbackRate, 0.75)
+  assert.equal(currentPluginSession().dirty, false)
+  assert.equal(await native.pause(), true)
+  playback.setRecordingProjectId(editor.session.id)
+  playback.setLoop(true)
+  assert.equal(await native.play(9), true)
+  assert.equal(playRequests.at(-1).playbackRate, 1)
+  assert.equal(playRequests.at(-1).loop, false)
 })
 
 test('a seek during startup preserves the play request and uses the new position', async t => {

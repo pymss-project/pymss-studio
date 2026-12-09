@@ -45,7 +45,10 @@ describe('editor audio element setup', () => {
     })
 
     try {
-      const audio = createEditorAudioElement('asset://localhost/audio.wav')
+      const audio = createEditorAudioElement('asset://localhost/audio.wav', 0.75)
+      assert.equal(audio.preservesPitch, true)
+      assert.equal(audio.playbackRate, 0.75)
+      assert.equal(audio.defaultPlaybackRate, 0.75)
       assert.deepEqual(operations, ['crossOrigin', 'preload', 'loop', 'src'])
       assert.equal(audio.crossOrigin, 'anonymous')
       assert.equal(audio.preload, 'auto')

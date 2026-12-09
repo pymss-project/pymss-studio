@@ -3,6 +3,7 @@ use crate::graph::{
     prepare_plugin_update, same_plugin_instance,
 };
 use crate::output::{self, Clock, Frame, Output};
+use crate::preview_tempo::PreviewTempo;
 use crate::timeline::{PreparedMixUpdate, SessionSpec, monitor_mask, prepare_mix_update, same_sources};
 use base64::Engine;
 use crossbeam_channel::{Receiver, Sender, bounded};
@@ -16,7 +17,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 enum Control {
-    Play(u64, bool, u64),
+    Play(u64, bool, u64, f64),
     Pause,
     Seek(u64, u64),
     Mix(SessionSpec, PreparedMixUpdate, Sender<Result<(), String>>),
@@ -252,6 +253,7 @@ pub(crate) struct Session {
     output: Option<Output>,
     pub error: Option<String>,
     pub looping: bool,
+    pub playback_rate: f64,
     pub session_id: String,
     state_revision: u64,
     latency_recovery: LatencyRecovery,
@@ -353,6 +355,7 @@ impl Session {
             output: None,
             error: None,
             looping: false,
+            playback_rate: 1.0,
             session_id: session_id(),
             state_revision: 0,
             latency_recovery: LatencyRecovery::default(),
@@ -390,11 +393,14 @@ impl Session {
             "duration": self.spec.duration(), "sampleRate": self.sample_rate, "offline": self.offline,
             "playing": self.playback_intent(), "recovering": self.clock.recovering.load(Ordering::Acquire), "levels": levels,
             "masterLevel": [f32::from_bits(self.master_meter.left.load(Ordering::Relaxed)), f32::from_bits(self.master_meter.right.load(Ordering::Relaxed))],
-            "loop": self.looping, "suppressedTrackIds": self.suppressed_track_ids,
+            "loop": self.looping, "playbackRate": self.playback_rate, "suppressedTrackIds": self.suppressed_track_ids,
             "underruns": self.clock.underruns.load(Ordering::Relaxed), "error": self.error })
     }
 
-    pub fn play(&mut self, position: f64, looping: bool) -> Result<Value, String> {
+    pub fn play(&mut self, position: f64, looping: bool, rate: f64) -> Result<Value, String> {
+        if !(0.5..=2.0).contains(&rate) {
+            return Err("Playback rate must be between 0.5 and 2".into());
+        }
         if self.offline {
             return Err(
                 "Offline sessions cannot play to an audio device; reload the project for preview"
@@ -417,9 +423,10 @@ impl Session {
         }
         let frame = self.frame(position)?;
         self.looping = looping;
+        self.playback_rate = rate;
         self.transport_playing = true;
         let generation = self.clock.transition(frame, true);
-        if let Err(error) = self.send(Control::Play(frame, looping, generation)) {
+        if let Err(error) = self.send(Control::Play(frame, looping, generation, rate)) {
             self.fail(error.clone());
             return Err(error);
         }
@@ -905,7 +912,7 @@ impl Session {
         self.state_revision = 0;
         self.clock.recovering.store(false, Ordering::Release);
         if resume {
-            self.play(seconds, looping)?;
+            self.play(seconds, looping, self.playback_rate)?;
         } else {
             self.seek(seconds)?;
         }
@@ -1161,12 +1168,14 @@ fn process(
     let mut graph_revision = 0_u64;
     let mut input = 0;
     let mut position = 0;
+    let mut tempo: Option<PreviewTempo> = None;
     let mut warmup = graph.latency;
     let mut waiting = Instant::now();
     while !cancel.load(Ordering::Acquire) {
         for command in commands.try_iter() {
             match command {
-                Control::Play(frame, repeat, epoch) => {
+                Control::Play(frame, repeat, epoch, rate) => {
+                    tempo = (rate != 1.0).then(|| PreviewTempo::new(graph.sample_rate, rate, frame));
                     graph.reset();
                     input = frame;
                     position = frame;
@@ -1178,6 +1187,9 @@ fn process(
                 }
                 Control::Pause => active = false,
                 Control::Seek(frame, epoch) => {
+                    if let Some(tempo) = &mut tempo {
+                        tempo.reset(frame);
+                    }
                     graph.reset();
                     input = frame;
                     position = frame;
@@ -1274,15 +1286,37 @@ fn process(
         let end = graph
             .duration
             .saturating_add(if looping { 0 } else { graph.tail });
-        if position >= end {
+        let segment_done = if let Some(tempo) = &mut tempo {
+            let done = tempo.drain(&mut output, end, graph.duration, generation, looping);
+            if output.slots() <= 4096 - 1024 || done {
+                clock.prefilled(generation);
+            }
+            if !done && output.slots() < BLOCK {
+                continue;
+            }
+            if !done && position >= end {
+                tempo.pad_end();
+                continue;
+            }
+            done
+        } else {
+            position >= end
+        };
+        if segment_done {
             if looping && graph.duration > 0 {
                 graph.reset();
                 input = 0;
                 position = 0;
+                if let Some(tempo) = &mut tempo {
+                    tempo.reset(0);
+                }
                 warmup = graph.latency;
             } else {
                 active = false;
-                clock.finish(generation);
+                // The device callback commits the last audible stretched frame.
+                if !tempo.as_ref().is_some_and(|t| t.last_frame_queued) {
+                    clock.finish(generation);
+                }
                 continue;
             }
         }
@@ -1319,18 +1353,23 @@ fn process(
         waiting = Instant::now();
         let skip = warmup.min(frames);
         warmup -= skip;
-        for i in skip..frames {
-            position += 1;
-            let last = !looping && position >= end;
-            let _ = output.push(Frame {
-                samples: [graph.mix[0][i], graph.mix[1][i]],
-                position: position.min(graph.duration),
-                generation,
-                last,
-            });
-        }
-        if warmup == 0 && (output.slots() <= 4096 - 1024 || (!looping && position >= end)) {
-            clock.prefilled(generation);
+        if let Some(tempo) = &mut tempo {
+            tempo.push(&graph.mix[0][skip..frames], &graph.mix[1][skip..frames]);
+            position += (frames - skip) as u64;
+        } else {
+            for i in skip..frames {
+                position += 1;
+                let last = !looping && position >= end;
+                let _ = output.push(Frame {
+                    samples: [graph.mix[0][i], graph.mix[1][i]],
+                    position: position.min(graph.duration),
+                    generation,
+                    last,
+                });
+            }
+            if warmup == 0 && (output.slots() <= 4096 - 1024 || (!looping && position >= end)) {
+                clock.prefilled(generation);
+            }
         }
         for (meter, level) in meters.iter().zip(&graph.levels) {
             meter.left.store(level[0].to_bits(), Ordering::Relaxed);
@@ -1354,7 +1393,7 @@ fn process(
         );
         input += frames as u64;
         // The callback owns completion; queued final frames must remain audible.
-        if !looping && position >= end {
+        if tempo.is_none() && !looping && position >= end {
             active = false;
         }
     }
@@ -1364,6 +1403,46 @@ fn process(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn variable_tempo_wraps_and_seeks_on_the_source_clock() {
+        let spec: SessionSpec = serde_json::from_value(json!({
+            "id":"tempo", "name":"Audio",
+            "sources":[{"id":"offline", "path":"", "duration":1}],
+            "tracks":[{"id":"muted", "sourceId":"offline", "muted":true}]
+        })).unwrap();
+        let mut session = Session::load_at_rate(spec, "ffmpeg".into(), 8000, false).unwrap();
+        assert!(session.play(0.0, false, 0.0).is_err());
+        let mut consumer = session.consumer.take().unwrap();
+        let mut next_frame = |epoch| {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            loop {
+                if let Ok(frame) = consumer.pop() {
+                    if frame.generation == epoch { return frame; }
+                } else {
+                    assert!(Instant::now() < deadline, "timed out awaiting device frame");
+                    thread::sleep(Duration::from_millis(1));
+                }
+            }
+        };
+        let epoch = session.clock.transition(7994, true);
+        session.send(Control::Play(7994, true, epoch, 2.0)).unwrap();
+        for expected in [7996, 7998, 8000, 2] {
+            let frame = next_frame(epoch);
+            assert_eq!(frame.position, expected);
+            assert!(!frame.last);
+        }
+        session.seek(0.9995).unwrap();
+        let epoch = session.clock.generation.load(Ordering::Acquire);
+        assert_eq!(next_frame(epoch).position, 7998);
+        let epoch = session.clock.transition(7998, true);
+        session.send(Control::Play(7998, false, epoch, 0.5)).unwrap();
+        for i in 1..=4 {
+            let frame = next_frame(epoch);
+            assert_eq!(frame.last, i == 4);
+            if frame.last { assert_eq!(frame.position, 8000); }
+        }
+    }
 
     #[test]
     fn expired_timing_tickets_never_call_back_into_a_resumed_processor() {

@@ -4,6 +4,7 @@ mod graph;
 mod limiter;
 mod output;
 mod plugins;
+mod preview_tempo;
 mod protocol;
 mod protocol_output;
 mod render_tail;

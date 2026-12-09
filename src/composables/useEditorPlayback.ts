@@ -1,10 +1,11 @@
-import { computed, onBeforeUnmount, toValue, type MaybeRefOrGetter, type Ref, watch } from 'vue'
+import { computed, onBeforeUnmount, ref, toValue, type MaybeRefOrGetter, type Ref, watch } from 'vue'
 import { storeToRefs } from 'pinia'
 import { convertFileSrc, invoke } from '@tauri-apps/api/core'
 import i18n from '@/i18n'
 import { normalizeMasterLimiter } from '@/utils/masterLimiter'
 import masterLimiterWorkletUrl from '@/audio/masterLimiterProcessor.js?url'
 import { clipIsActive, clipMediaTime, clipsForTrack } from '@/utils/editorClips'
+import { pluginHostCapabilities } from '@/utils/pluginHost'
 import { pluginChainSignature } from '@/utils/editorPlugins'
 import { createEditorAudioElement, createPreviewChunkReader, EditorTimelinePlayback, type TimelineAudioClip } from '@/utils/editorAudio'
 import type { EditorClip, EditorSource, EditorTrack } from '@/types/editor'
@@ -88,7 +89,17 @@ export function useEditorPlayback(options: PlaybackOptions) {
   } = storeToRefs(playback)
   const shouldFollowPlayhead = computed(() => isActuallyPlaying.value && toValue(options.followPlayback ?? true))
 
-  const nativePlayback = useEditorNativePlayback(editor, () => followPlayhead())
+  const playbackRate = ref(1)
+  const nativeTempoAvailable = ref(false)
+  if (useScheduledAudio && '__TAURI_INTERNALS__' in window) {
+    void pluginHostCapabilities().then(capabilities => { nativeTempoAvailable.value = capabilities.enabled })
+  }
+  const nativePlayback = useEditorNativePlayback(
+    editor,
+    () => followPlayhead(),
+    () => playbackRate.value,
+    () => nativeTempoAvailable.value && playbackRate.value !== 1 && editor.duration > 0,
+  )
   const audioEntries = new Map<string, ManagedAudio>()
 
   let webPlaybackProjectId: string | null = null
@@ -505,10 +516,10 @@ export function useEditorPlayback(options: PlaybackOptions) {
     const primaryUrl = resolveAudioUrl(source.path)
     const fallbackUrl = resolveFileFallbackUrl(source.path)
     const ctx = ensureAudioContext()
-    const isScheduled = Boolean(ctx && useScheduledAudio)
+    const isScheduled = Boolean(ctx && useScheduledAudio && playbackRate.value === 1)
     // Scheduled audio connects directly to the graph; only the media transport
     // owns an HTMLAudioElement.
-    const audio = isScheduled ? null : createEditorAudioElement(primaryUrl)
+    const audio = isScheduled ? null : createEditorAudioElement(primaryUrl, playbackRate.value)
 
     const entry: ManagedAudio = {
       clipId: clip.id,
@@ -555,7 +566,7 @@ export function useEditorPlayback(options: PlaybackOptions) {
 
   function ensureTimelinePlayback() {
     const ctx = ensureAudioContext()
-    if (!ctx || !useScheduledAudio) return null
+    if (!ctx || !useScheduledAudio || playbackRate.value !== 1) return null
     if (!timelinePlayback) {
       timelinePlayback = new EditorTimelinePlayback(ctx, createPreviewChunkReader(ctx),
         cause => failPlayback(activeRequestId, cause), waiting => {
@@ -818,13 +829,17 @@ export function useEditorPlayback(options: PlaybackOptions) {
     }
   }
 
+  function anchorMediaClock(position: number) {
+    playbackAnchorTime = performance.now() / 1000 - position / playbackRate.value
+  }
+
   function sampleCurrentTime() {
     if (status.value !== 'playing') return currentTime.value
     if (timelinePlayback) return timelinePlayback.currentTime
     const time = currentTime.value
     const entries = activeClips()
     const active = entries.filter(({ clip }) => clipIsActive(clip, time))
-    let next = performance.now() / 1000 - playbackAnchorTime
+    let next = (performance.now() / 1000 - playbackAnchorTime) * playbackRate.value
     if (audioContext && audioContext.state !== 'running') {
       next = time
     } else if (active.length) {
@@ -844,7 +859,7 @@ export function useEditorPlayback(options: PlaybackOptions) {
       if (clip.start > time) next = Math.min(next, clip.start)
     }
     next = Math.max(time, next)
-    playbackAnchorTime = performance.now() / 1000 - next
+    anchorMediaClock(next)
     return next
   }
 
@@ -950,7 +965,7 @@ export function useEditorPlayback(options: PlaybackOptions) {
     const id = activeRequestId
     const nextTime = clampTime(time)
     playback.setCurrentTime(nextTime)
-    playbackAnchorTime = performance.now() / 1000 - nextTime
+    anchorMediaClock(nextTime)
     applyClipStates(nextTime, false)
 
     const entries = activeClips()
@@ -1013,7 +1028,7 @@ export function useEditorPlayback(options: PlaybackOptions) {
     }
     const nextTime = clampTime(targetTime)
     playback.setCurrentTime(nextTime)
-    playbackAnchorTime = performance.now() / 1000 - nextTime
+    anchorMediaClock(nextTime)
 
     for (const { entry, clip } of managed) {
       setAudioTime(entry, clipMediaTime(clip, nextTime))
@@ -1030,7 +1045,7 @@ export function useEditorPlayback(options: PlaybackOptions) {
     const activeManaged = managed.filter(({ clip }) => clipIsActive(clip, nextTime))
     await Promise.all(activeManaged.map(({ entry }) => playEntry(entry)))
     if (expectedRequestId !== activeRequestId) return false
-    playbackAnchorTime = performance.now() / 1000 - nextTime
+    anchorMediaClock(nextTime)
     return true
   }
 
@@ -1073,7 +1088,7 @@ export function useEditorPlayback(options: PlaybackOptions) {
     }
 
     if (!playback.finishPlay(id)) return false
-    playbackAnchorTime = performance.now() / 1000 - currentTime.value
+    anchorMediaClock(currentTime.value)
     followPlayhead('seek')
     stopRaf()
     rafId = requestAnimationFrame(tick)
@@ -1097,6 +1112,35 @@ export function useEditorPlayback(options: PlaybackOptions) {
     activeRequestId = id
     finishPaused(id, nextTime)
     return true
+  }
+
+  function setPlaybackRate(rate: number) {
+    if (!Number.isFinite(rate) || rate < 0.5 || rate > 2 || rate === playbackRate.value) return
+    const playing = intent.value === 'play'
+    const native = usesNativePlayback()
+    const position = native ? currentTime.value : clampTime(sampleCurrentTime())
+    // Media elements can change tempo in place. Rebuild only when moving
+    // between the shared desktop scheduler, media playback and the native host.
+    const staysOnMedia = !native && (!useScheduledAudio ||
+      (!nativeTempoAvailable.value && playbackRate.value !== 1 && rate !== 1))
+    if (staysOnMedia) {
+      playbackRate.value = rate
+      anchorMediaClock(position)
+      for (const { audio } of audioEntries.values()) {
+        if (audio) {
+          audio.defaultPlaybackRate = rate
+          audio.playbackRate = rate
+        }
+      }
+      return
+    }
+    if (!native) {
+      activeRequestId = playback.nextRequest()
+      stopRaf()
+      releaseAudios()
+    }
+    playbackRate.value = rate
+    if (playing) void requestPlay(position)
   }
 
   function toggleTransport() {
@@ -1193,6 +1237,7 @@ export function useEditorPlayback(options: PlaybackOptions) {
     () => editor.session?.id || '',
     () => {
       stop(true)
+      playbackRate.value = 1
       releaseAudios()
       playback.clearError()
     },
@@ -1293,6 +1338,8 @@ export function useEditorPlayback(options: PlaybackOptions) {
     isActuallyPlaying,
     shouldFollowPlayhead,
     playbackError: error,
+    playbackRate,
+    setPlaybackRate,
     currentTime,
     loop,
     level,
