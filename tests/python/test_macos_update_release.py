@@ -91,52 +91,68 @@ verify_signature() {
                     self.assertIn("Application code signature verification failed:", result.stderr)
 
     @unittest.skipUnless(BASH_EXECUTABLE, "Bash is required for application replacement checks")
-    def test_installer_retains_backup_and_restores_on_replacement_or_startup_failure(self):
+    def test_authorized_exchange_preserves_install_and_recovery_state(self):
         installer = (ROOT / "scripts/install-macos-update.sh").read_text(encoding="utf-8")
-        functions = "replace_application() {" + installer.split("replace_application() {", 1)[1].split("cleanup_legacy_stages() {", 1)[0]
-        for mode in ["success", "replacement-failed", "startup-failed", "rollback-failed"]:
+        functions = installer[installer.index("replace_application() {"):installer.index("trap finish 0")]
+        # Use fixture identities and inject faults only at the boundary of the atomic syscall.
+        harness = r"""set -eu
+target="$1/Installed app"
+stage="$1/Stage"
+staged="$stage/Pymss Studio.app"
+control="$1/Control"
+mode=$2
+previous_identity=
+replacement_identity=
+phase=preparing
+calls=0
+application_identity() { cat "$1/identity"; }
+exchange_applications() {
+    calls=$((calls + 1))
+    if [ "$calls:$mode" = 1:exchange-failed ] || [ "$calls:$mode" = 2:rollback-failed ]; then return 1; fi
+    mv "$1" "$stage/fixture-swap"
+    mv "$2" "$1"
+    mv "$stage/fixture-swap" "$2"
+    if [ "$calls:$mode" = 2:rollback-interrupted-after-swap ]; then return 1; fi
+    if [ "$calls:$mode" = 1:interrupted ] || [ "$calls:$mode" = 2:signal-during-cleanup ]; then kill -TERM "$$"; fi
+}
+trap finish 0
+trap 'exit 1' HUP INT TERM
+replace_application || exit 1
+phase=installed
+case "$mode" in
+    commit) phase=committed ;;
+    abort) rollback || { phase=rollback-failed; exit 1; } ;;
+    unexpected-target) printf other > "$target/identity"; exit 1 ;;
+    *) exit 1 ;;
+esac
+"""
+        for mode, installed, retained in [
+            ("commit", "new", False), ("abort", "old", False),
+            ("exchange-failed", "old", False), ("interrupted", "old", False),
+            ("startup-failed", "old", False), ("signal-during-cleanup", "old", False),
+            ("rollback-failed", "new", True), ("unexpected-target", "other", True),
+            ("rollback-interrupted-after-swap", "old", False),
+        ]:
             with self.subTest(mode=mode), tempfile.TemporaryDirectory() as value:
                 root = Path(value)
-                target, stage = root / "Installed app", root / "Stage"
-                staged = stage / "Pymss Studio.app"
-                target.mkdir()
-                staged.mkdir(parents=True)
-                (target / "version").write_text("old")
-                (target / "damaged-resource").write_text("retain original bytes")
-                (staged / "version").write_text("new")
-                setup = """set -eu
-target=$1
-stage=$2
-staged="$stage/Pymss Studio.app"
-mode=$3
-backup=
-phase=preparing
-moves=0
-move() {
-    moves=$((moves + 1))
-    if [ "$mode" = replacement-failed ] && [ "$moves" -eq 2 ]; then return 1; fi
-    if [ "$mode" = rollback-failed ] && [ "$moves" -ge 3 ]; then return 1; fi
-    /bin/mv "$1" "$2"
-}
-"""
-                action = """
-if ! replace_application; then
-    rollback
-    exit 0
-fi
-[ "$(cat "$backup/version")" = old ]
-if [ "$mode" != success ]; then rollback; fi
-"""
-                command = setup + functions.replace("/bin/mv", "move") + action
-                result = subprocess.run([BASH_EXECUTABLE, "-c", command, "replace-test", target.as_posix(), stage.as_posix(), mode], capture_output=True, text=True)
-                self.assertEqual(result.returncode == 0, mode != "rollback-failed", result.stderr)
-                if mode in ["success", "rollback-failed"]:
-                    self.assertEqual((target / "version").read_text(), "new")
-                    self.assertEqual((stage / "obsolete.app/version").read_text(), "old")
-                else:
-                    self.assertEqual((target / "version").read_text(), "old")
-                    self.assertEqual((target / "damaged-resource").read_text(), "retain original bytes")
-                    self.assertFalse((stage / "obsolete.app").exists())
+                stage = root / "Stage"
+                target, staged = root / "Installed app", stage / "Pymss Studio.app"
+                for bundle, identity in [(target, "old"), (staged, "new")]:
+                    bundle.mkdir(parents=True)
+                    (bundle / "identity").write_text(identity)
+                control = root / "Control"
+                (control / "private").mkdir(parents=True)
+                (control / "outcome").write_text("observed")
+                result = subprocess.run(
+                    [BASH_EXECUTABLE, "-c", functions + harness, "transaction-test", root.as_posix(), mode],
+                    capture_output=True, text=True, timeout=20,
+                )
+                self.assertEqual(result.returncode == 0, mode in ("commit", "abort"), result.stderr)
+                self.assertEqual((target / "identity").read_text(), installed)
+                self.assertEqual(stage.exists(), retained)
+                if retained:
+                    self.assertEqual((staged / "identity").read_text(), "old")
+                    self.assertIn("Update recovery files retained", result.stderr)
 
     @unittest.skipUnless(BASH_EXECUTABLE, "Bash is required for application cleanup checks")
     def test_legacy_stage_cleanup_preserves_active_unknown_and_invalid_directories(self):
@@ -185,43 +201,6 @@ validate_bundle() { [ -f "$1/valid-signature" ]; }
         self.assertIn('"abort"', authorized)
         self.assertIn("rollback || { phase=rollback-failed; exit 1; }", installer)
         self.assertIn('[ "$phase" != rollback-failed ]', installer)
-
-    @unittest.skipUnless(BASH_EXECUTABLE, "Bash is required for rollback cleanup checks")
-    def test_exit_trap_restores_on_failure_and_never_deletes_an_unrestored_backup(self):
-        installer = (ROOT / "scripts/install-macos-update.sh").read_text(encoding="utf-8")
-        rollback = "rollback() {" + installer.split("rollback() {", 1)[1].split("cleanup_legacy_stages() {", 1)[0]
-        finish = "finish() {" + installer.split("finish() {", 1)[1].split("trap finish 0", 1)[0]
-        for blocked in [False, True]:
-            with self.subTest(blocked=blocked), tempfile.TemporaryDirectory() as value:
-                root = Path(value)
-                target, stage, control = root / "Installed app", root / "Stage", root / "Control"
-                target.mkdir()
-                (stage / "obsolete.app").mkdir(parents=True)
-                (control / "private").mkdir(parents=True)
-                (target / "version").write_text("new")
-                (stage / "obsolete.app/version").write_text("old")
-                (control / "outcome").write_text("observed")
-                setup = """set -eu
-target=$1
-stage=$2
-control=$3
-backup="$stage/obsolete.app"
-phase=installed
-"""
-                if blocked:
-                    setup += "move() { return 1; }\n"
-                    rollback = rollback.replace("/bin/mv", "move")
-                result = subprocess.run(
-                    [BASH_EXECUTABLE, "-c", setup + rollback + finish + "\nfinish\n", "trap-test", target.as_posix(), stage.as_posix(), control.as_posix()],
-                    capture_output=True, text=True,
-                )
-                self.assertNotEqual(result.returncode, 0)
-                if blocked:
-                    self.assertEqual((stage / "obsolete.app/version").read_text(), "old")
-                    self.assertIn("Previous application retained at", result.stderr)
-                else:
-                    self.assertEqual((target / "version").read_text(), "old")
-                    self.assertFalse(stage.exists())
 
     @unittest.skipUnless(BASH_EXECUTABLE, "Bash is required for the installer snapshot check")
     def test_authorized_snapshot_rejects_changed_bytes_and_ignores_later_source_changes(self):

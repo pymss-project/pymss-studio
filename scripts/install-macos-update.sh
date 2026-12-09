@@ -10,6 +10,7 @@ identifier=$5
 token=$6
 caller_uid=$7
 parent_pid=$8
+exchange_program=$9
 case "$token" in macos-update-startup-*) ;; *) exit 1 ;; esac
 case "$token" in *[!a-zA-Z0-9-]*|'') exit 1 ;; esac
 case "$caller_uid:$parent_pid" in *[!0-9:]*|:*|*:) exit 1 ;; esac
@@ -30,7 +31,8 @@ printf '%64s' '' > "$control/outcome"
 /bin/chmod 600 "$control/outcome"
 stage=
 staged=
-backup=
+previous_identity=
+replacement_identity=
 phase=preparing
 
 validate_bundle_identity() {
@@ -48,24 +50,35 @@ validate_bundle() {
 }
 
 replace_application() {
-    backup="$stage/obsolete.app"
-    /bin/mv "$target" "$backup" || return 1
-    /bin/mv "$staged" "$target" || return 1
+    previous_identity=$(application_identity "$target") || return 1
+    replacement_identity=$(application_identity "$staged") || return 1
+    [ "$previous_identity" != "$replacement_identity" ] || return 1
+    phase=exchanging
+    exchange_applications "$staged" "$target"
 }
 
 rollback() {
-    [ -n "$backup" ] && [ -d "$backup" ] && [ ! -L "$backup" ] || return 1
-    if [ -e "$target" ] || [ -L "$target" ]; then
-        /bin/mv "$target" "$stage/rejected.app" || return 1
+    target_identity=$(application_identity "$target") || return 1
+    source_identity=$(application_identity "$staged") || return 1
+    if [ "$target_identity" = "$previous_identity" ] && [ "$source_identity" = "$replacement_identity" ]; then
+        phase=aborted
+        return 0
     fi
-    /bin/mv "$backup" "$target" || {
-        if [ ! -e "$target" ] && [ -d "$stage/rejected.app" ]; then
-            /bin/mv "$stage/rejected.app" "$target" || :
-        fi
-        echo "Unable to restore the previous application. Backup retained at $backup" >&2
-        return 1
-    }
+    [ "$target_identity" = "$replacement_identity" ] && [ "$source_identity" = "$previous_identity" ] || return 1
+    if ! exchange_applications "$staged" "$target"; then
+        # The helper may have been interrupted after the kernel completed the exchange.
+        [ "$(application_identity "$target")" = "$previous_identity" ] &&
+            [ "$(application_identity "$staged")" = "$replacement_identity" ] || return 1
+    fi
     phase=aborted
+}
+
+application_identity() {
+    /usr/bin/stat -f '%d:%i' "$1"
+}
+
+exchange_applications() {
+    /usr/bin/env -i "$control/private/exchange" "$1" "$2"
 }
 
 cleanup_legacy_stages() {
@@ -103,11 +116,13 @@ cleanup_legacy_stages() {
 
 finish() {
     status=$?
-    trap - 0 HUP INT TERM
+    trap '' HUP INT TERM
+    trap - 0
     case "$phase" in
         committed|aborted) ;;
+        rollback-failed) status=1 ;;
         *)
-            if [ -n "$backup" ] && [ -d "$backup" ]; then
+            if [ "$phase" = installed ] || [ "$phase" = exchanging ]; then
                 if ! rollback; then phase=rollback-failed; fi
             fi
             status=1
@@ -119,7 +134,7 @@ finish() {
     /bin/rm -rf "$control/private" || echo "Unable to clean private update files: $control/private" >&2
     if [ "$status" -ne 0 ]; then
         if [ "$phase" = rollback-failed ]; then
-            echo "Rollback failed. Previous application retained at $backup" >&2
+            echo "Rollback failed. Update recovery files retained in $stage" >&2
             printf 'rollback-failed' > "$control/status" || :
         else
             printf 'failed' > "$control/status" || :
@@ -135,6 +150,10 @@ finish() {
 }
 trap finish 0
 trap 'exit 1' HUP INT TERM
+
+# The calling Studio binary embeds the helper for its own architecture.
+printf '%s' "$exchange_program" | /usr/bin/base64 -D > "$control/private/exchange"
+/bin/chmod 700 "$control/private/exchange"
 
 # Hash and unpack a root-owned snapshot, never the caller's mutable extracted app.
 /bin/cp "$archive" "$control/private/update.app.tar.gz"
@@ -159,7 +178,6 @@ staged="$stage/Pymss Studio.app"
 /usr/bin/ditto "$source" "$staged"
 validate_bundle "$staged"
 
-phase=exchanging
 replace_application || exit 1
 phase=installed
 printf 'installed' > "$control/status"

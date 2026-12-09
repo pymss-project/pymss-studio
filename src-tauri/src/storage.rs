@@ -202,11 +202,16 @@ pub fn read_app_store(app: &AppHandle, name: &str) -> AppResult<Value> {
     if name == "workflow-state" {
         return read_workflow_store_file(&path);
     }
-    if !path.is_file() {
-        return Ok(Value::Null);
-    }
-    let content = std::fs::read_to_string(path)?;
-    Ok(serde_json::from_str(&content)?)
+    Ok(read_optional_json_file(&path)?.unwrap_or(Value::Null))
+}
+
+fn read_optional_json_file(path: &Path) -> AppResult<Option<Value>> {
+    let content = match std::fs::read_to_string(path) {
+        Ok(content) => content,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    Ok(Some(serde_json::from_str(&content)?))
 }
 
 pub fn write_app_store(app: &AppHandle, name: &str, data: &Value) -> AppResult<()> {
@@ -244,11 +249,7 @@ fn save_plugin_tool_settings_file(path: &Path, plugin_name: &str, view_id: &str,
     }
     // Keep the read/merge/write under the same lock used for atomic JSON publication.
     let _guard = JSON_WRITE_LOCK.lock().unwrap_or_else(|error| error.into_inner());
-    let mut state = if path.is_file() {
-        serde_json::from_str::<Value>(&std::fs::read_to_string(path)?)?
-    } else {
-        serde_json::json!({})
-    };
+    let mut state = read_optional_json_file(path)?.unwrap_or_else(|| serde_json::json!({}));
     let object = state.as_object_mut().ok_or_else(|| AppError::Worker("Invalid plugin tool settings store".into()))?;
     object.insert(key, data.clone());
     write_json_file_locked(path, &state)
@@ -315,6 +316,33 @@ fn write_json_file_locked(path: &Path, data: &Value) -> AppResult<()> {
     write_json_file_with_replace(path, data, replace_file)
 }
 
+fn create_json_temporary(
+    path: &Path,
+    write_sequence: &AtomicU64,
+) -> AppResult<(PathBuf, std::fs::File)> {
+    let file_name = path
+        .file_name()
+        .and_then(|value| value.to_str())
+        .unwrap_or("store.json");
+    loop {
+        let sequence = write_sequence.fetch_add(1, Ordering::Relaxed);
+        let temporary = path.with_file_name(format!(
+            ".{file_name}.{}.{}.tmp",
+            std::process::id(),
+            sequence,
+        ));
+        match std::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&temporary)
+        {
+            Ok(file) => return Ok((temporary, file)),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error.into()),
+        }
+    }
+}
+
 fn write_json_file_with_replace(
     path: &Path,
     data: &Value,
@@ -324,21 +352,8 @@ fn write_json_file_with_replace(
         std::fs::create_dir_all(parent)?;
     }
     let content = serde_json::to_vec_pretty(data)?;
-    let sequence = JSON_WRITE_SEQUENCE.fetch_add(1, Ordering::Relaxed);
-    let file_name = path
-        .file_name()
-        .and_then(|value| value.to_str())
-        .unwrap_or("store.json");
-    let temporary = path.with_file_name(format!(
-        ".{file_name}.{}.{}.tmp",
-        std::process::id(),
-        sequence,
-    ));
+    let (temporary, mut file) = create_json_temporary(path, &JSON_WRITE_SEQUENCE)?;
     let result = (|| -> AppResult<()> {
-        let mut file = std::fs::OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .open(&temporary)?;
         file.write_all(&content)?;
         file.sync_all()?;
         drop(file);
@@ -837,6 +852,42 @@ mod tests {
     use serde_json::json;
     use std::path::PathBuf;
     use std::sync::atomic::Ordering;
+
+    #[test]
+    fn optional_json_only_defaults_for_a_missing_file() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("settings.json");
+        assert_eq!(super::read_optional_json_file(&path).unwrap(), None);
+        assert!(super::read_optional_json_file(root.path()).is_err());
+        std::fs::write(&path, b"{invalid").unwrap();
+        assert!(super::save_plugin_tool_settings_file(&path, "plugin", "tool", &json!({})).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"{invalid");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn saving_after_a_non_not_found_read_error_preserves_the_existing_entry() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("settings.json");
+        std::os::unix::fs::symlink("settings.json", &path).unwrap();
+        assert!(super::save_plugin_tool_settings_file(&path, "plugin", "tool", &json!({})).is_err());
+        assert_eq!(std::fs::read_link(&path).unwrap(), std::path::Path::new("settings.json"));
+    }
+
+    #[test]
+    fn creating_a_json_temporary_skips_existing_files_without_modifying_them() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("settings.json");
+        let candidate = |sequence| root.path().join(format!(".settings.json.{}.{}.tmp", std::process::id(), sequence));
+        std::fs::write(candidate(41), b"first").unwrap();
+        std::fs::write(candidate(42), b"second").unwrap();
+        let sequence = std::sync::atomic::AtomicU64::new(41);
+        let (selected, file) = super::create_json_temporary(&path, &sequence).unwrap();
+        assert_eq!(selected, candidate(43));
+        assert_eq!(std::fs::read(candidate(41)).unwrap(), b"first");
+        assert_eq!(std::fs::read(candidate(42)).unwrap(), b"second");
+        drop(file);
+    }
 
     fn path(name: &str) -> PathBuf {
         PathBuf::from(name)

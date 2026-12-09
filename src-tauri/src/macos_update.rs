@@ -211,10 +211,6 @@ fn shell_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
 }
 
-fn applescript_quote(value: &str) -> String {
-    format!("\"{}\"", value.replace('\\', "\\\\").replace('"', "\\\""))
-}
-
 #[cfg(target_os = "macos")]
 mod platform {
     use super::*;
@@ -950,10 +946,10 @@ mod platform {
             let control =
                 Path::new("/private/tmp").join(format!("pymss-studio-authorized-{token}"));
             let command = authorized::command(target, archive, digest, "1.1.0", token);
-            let script = format!("do shell script {}", applescript_quote(&command));
             // Exercise the same script and shell quoting as production, as the CI user.
             let mut child = Command::new("/usr/bin/osascript")
-                .args(["-e", &script])
+                .args(["-e", "on run argv\nreturn do shell script (item 1 of argv)\nend run"])
+                .arg(command)
                 .spawn()
                 .unwrap();
             let started = Instant::now();
@@ -1231,9 +1227,8 @@ mod tests {
     }
 
     #[test]
-    fn command_arguments_are_quoted_for_both_shells() {
+    fn command_arguments_are_quoted_for_the_shell() {
         assert_eq!(shell_quote("Bob's app"), "'Bob'\\''s app'");
-        assert_eq!(applescript_quote("a\\b\"c"), "\"a\\\\b\\\"c\"");
     }
 
     #[test]
