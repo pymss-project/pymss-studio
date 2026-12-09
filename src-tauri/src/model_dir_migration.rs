@@ -619,47 +619,24 @@ fn migration_destination_exists(destination: &Path) -> AppResult<bool> {
     }
 }
 
-fn relocated_link_target(target: &Path, source_root: &Path, target_root: &Path) -> AppResult<PathBuf> {
-    if !target.is_absolute() {
-        return Ok(target.to_path_buf());
-    }
-    // Match components, including ordinary and extended Windows spellings of the same root.
-    let Some(suffix) = target.ancestors()
-        .find(|ancestor| path_eq(ancestor, source_root))
-        .and_then(|ancestor| target.strip_prefix(ancestor).ok())
-    else {
-        return Ok(target.to_path_buf());
-    };
-    if suffix.components().any(|part| part == Component::ParentDir) {
-        // Resolve the original path before moving it: a directory before ".." may itself be a link.
-        // A dangling link has nothing to relocate and is copied unchanged.
-        let Ok(resolved) = target.canonicalize() else {
-            return Ok(target.to_path_buf());
-        };
-        return Ok(match resolved.strip_prefix(source_root.canonicalize()?) {
-            Ok(relative) => target_root.join(relative),
-            Err(_) => resolved,
-        });
-    }
-    Ok(target_root.join(suffix))
-}
-
 #[cfg(unix)]
-fn copy_symlink(_source: &Path, destination: &Path, target: &Path) -> AppResult<()> {
+fn copy_symlink(source: &Path, destination: &Path) -> AppResult<()> {
     use std::os::unix::fs::symlink;
+    let target = fs::read_link(source)?;
     symlink(target, destination)?;
     Ok(())
 }
 
 #[cfg(windows)]
-fn copy_symlink(source: &Path, destination: &Path, target: &Path) -> AppResult<()> {
+fn copy_symlink(source: &Path, destination: &Path) -> AppResult<()> {
     use std::os::windows::fs::{symlink_dir, symlink_file};
+    let target = fs::read_link(source)?;
     let target_metadata = fs::metadata(source).ok();
     let is_dir = target_metadata.as_ref().map(|m| m.is_dir()).unwrap_or(false);
     let result = if is_dir {
-        symlink_dir(target, destination)
+        symlink_dir(&target, destination)
     } else {
-        symlink_file(target, destination)
+        symlink_file(&target, destination)
     };
     if result.is_err() {
         // Symlink creation requires SeCreateSymbolicLinkPrivilege or Developer Mode.
@@ -675,7 +652,7 @@ fn copy_symlink(source: &Path, destination: &Path, target: &Path) -> AppResult<(
     Ok(())
 }
 
-fn copy_entry(source: &Path, destination: &Path, link_target: Option<&Path>, overwrite: bool) -> AppResult<()> {
+fn copy_entry(source: &Path, destination: &Path, kind: ModelDirMigrationFileKind, overwrite: bool) -> AppResult<()> {
     let (Some(parent), Some(name)) = (destination.parent(), destination.file_name()) else {
         return Err(AppError::Worker("无效的模型迁移目标路径".into()));
     };
@@ -688,10 +665,13 @@ fn copy_entry(source: &Path, destination: &Path, link_target: Option<&Path>, ove
     let destination = parent.join(name);
     let staging = tempfile::tempdir_in(&parent)?;
     let staged_path = staging.path().join("entry");
-    if let Some(target) = link_target {
-        copy_symlink(source, &staged_path, target)?;
-    } else {
-        fs::copy(source, &staged_path)?;
+    match kind {
+        ModelDirMigrationFileKind::File => {
+            fs::copy(source, &staged_path)?;
+        }
+        ModelDirMigrationFileKind::Symlink => {
+            copy_symlink(source, &staged_path)?;
+        }
     }
     let staged_path = tempfile::TempPath::try_from_path(staged_path)?;
     if overwrite {
@@ -910,10 +890,7 @@ fn run_model_dir_migration(
         validate_migration_directory(&source_root, source.parent().unwrap_or(&source_root))?;
         validate_migration_directory(&target_root, destination.parent().unwrap_or(&target_root))?;
         let source_snapshot = ModelFileSnapshot::read(&source)?;
-        let link_target = source_snapshot.link_target.as_deref()
-            .map(|target| relocated_link_target(target, &source_root, &target_root))
-            .transpose()?;
-        copy_entry(&source, &destination, link_target.as_deref(), should_overwrite)?;
+        copy_entry(&source, &destination, file.kind, should_overwrite)?;
         copied_files.push(CopiedModelFile {
             relative_path: file.relative_path.clone(),
             source: source_snapshot,
@@ -1273,7 +1250,7 @@ mod tests {
         fs::write(&existing, b"existing").unwrap();
 
         assert!(migration_destination_exists(&destination).is_err());
-        assert!(copy_entry(&source, &destination, None, true).is_err());
+        assert!(copy_entry(&source, &destination, ModelDirMigrationFileKind::File, true).is_err());
         assert_eq!(fs::read(&source).unwrap(), b"model");
         assert_eq!(fs::read(&existing).unwrap(), b"existing");
     }
@@ -1287,9 +1264,9 @@ mod tests {
         fs::write(&destination, b"existing").unwrap();
 
         assert!(migration_destination_exists(&destination).unwrap());
-        assert!(copy_entry(&source, &destination, None, false).is_err());
+        assert!(copy_entry(&source, &destination, ModelDirMigrationFileKind::File, false).is_err());
         assert_eq!(fs::read(&destination).unwrap(), b"existing");
-        copy_entry(&source, &destination, None, true).unwrap();
+        copy_entry(&source, &destination, ModelDirMigrationFileKind::File, true).unwrap();
         assert_eq!(fs::read(&destination).unwrap(), b"model");
     }
 
@@ -1306,7 +1283,7 @@ mod tests {
         let _locked_source = fs::OpenOptions::new().read(true).share_mode(0).open(&source).unwrap();
 
         assert!(ModelFileSnapshot::read(&source).is_ok());
-        assert!(copy_entry(&source, &destination, None, true).is_err());
+        assert!(copy_entry(&source, &destination, ModelDirMigrationFileKind::File, true).is_err());
         assert_eq!(fs::read(&destination).unwrap(), b"existing");
         assert_eq!(fs::read_dir(sandbox.path()).unwrap().count(), 2);
     }
@@ -1319,7 +1296,7 @@ mod tests {
         let destination = sandbox.path().join("a".repeat(120)).join("b".repeat(120)).join("model.ckpt");
         fs::write(&source, b"model").unwrap();
 
-        copy_entry(&source, &destination, None, false).unwrap();
+        copy_entry(&source, &destination, ModelDirMigrationFileKind::File, false).unwrap();
         assert_eq!(fs::read(&destination).unwrap(), b"model");
     }
 
@@ -1347,7 +1324,7 @@ mod tests {
         let new = target.join(relative_path);
         fs::write(&old, b"weights").unwrap();
         let snapshot = ModelFileSnapshot::read(&old).unwrap();
-        copy_entry(&old, &new, None, false).unwrap();
+        copy_entry(&old, &new, ModelDirMigrationFileKind::File, false).unwrap();
         CopiedModelFile {
             relative_path: relative_path.into(),
             source: snapshot,
@@ -1373,63 +1350,6 @@ mod tests {
         assert!(result.is_err());
         assert_eq!(fs::read(source.join("nested/model.ckpt")).unwrap(), b"weights");
         assert_eq!(fs::read(target.join("nested/model.ckpt")).unwrap(), b"weights");
-    }
-
-    #[test]
-    fn migration_relocates_only_absolute_targets_in_the_source_tree() {
-        let temp = tempfile::tempdir().unwrap();
-        let base = temp.path().canonicalize().unwrap();
-        let old = base.join("models");
-        let new = base.join("new-models");
-        fs::create_dir_all(old.join("bank")).unwrap();
-        fs::write(old.join("weights"), b"model").unwrap();
-        let outside = base.join("models-other");
-        fs::write(&outside, b"external").unwrap();
-
-        for (original, expected) in [
-            (old.join("weights"), new.join("weights")),
-            (old.join("bank/../weights"), new.join("weights")),
-            (old.join("../models-other"), outside.clone()),
-            (outside.clone(), outside),
-            (PathBuf::from("../weights"), PathBuf::from("../weights")),
-        ] {
-            assert_eq!(relocated_link_target(&original, &old, &new).unwrap(), expected);
-        }
-
-        // Joining onto a verbatim Windows path folds "..", so the dangling target uses the plain spelling.
-        let plain_old = temp.path().join("models");
-        let dangling = plain_old.join("missing").join("..").join("gone");
-        assert_eq!(relocated_link_target(&dangling, &plain_old, &new).unwrap(), dangling);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn absolute_model_alias_resolves_after_source_cleanup() {
-        let temp = tempfile::tempdir().unwrap();
-        let old = temp.path().join("old");
-        let new = temp.path().join("new");
-        fs::create_dir(&old).unwrap();
-        let weights = old.join("weights");
-        fs::write(&weights, b"model").unwrap();
-        std::os::unix::fs::symlink(&weights, old.join("alias")).unwrap();
-        let request = StartModelDirMigrationRequest {
-            task_id: None,
-            current_model_dir: display_path(&old),
-            target_model_dir: display_path(&new),
-        };
-        let session = ModelDirMigrationSession::default();
-        assert!(matches!(
-            run_model_dir_migration(&session, &request, |_, _| {}).unwrap(),
-            MigrationCopyOutcome::ReadyToSwitch
-        ));
-        let files = session.take_finalize_payload().unwrap();
-        let remaining = finalize_migrated_files(
-            &old, &new, &files.copied_files, &files.source_dirs, |_| Ok(())
-        ).unwrap();
-        assert!(remaining.is_empty());
-        assert!(!old.exists());
-        assert_eq!(fs::read_link(new.join("alias")).unwrap(), new.join("weights"));
-        assert_eq!(fs::read(new.join("alias")).unwrap(), b"model");
     }
 
     #[test]

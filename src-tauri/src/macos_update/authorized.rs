@@ -1,6 +1,5 @@
-use super::{failure, shell_quote, startup, BUNDLE_ID};
+use super::{applescript_quote, failure, shell_quote, startup, BUNDLE_ID};
 use crate::error::AppResult;
-use base64::{engine::general_purpose::STANDARD, Engine as _};
 use std::fs;
 use std::io::{Read, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
@@ -30,11 +29,11 @@ fn check_control(directory: &Path) -> AppResult<bool> {
     }
 }
 
-fn open_status(directory: &Path) -> AppResult<Option<std::fs::File>> {
+fn read_status(directory: &Path) -> AppResult<Option<String>> {
     if !check_control(directory)? {
         return Ok(None);
     }
-    let file = match fs::OpenOptions::new()
+    let mut file = match fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(directory.join("status"))
@@ -54,18 +53,9 @@ fn open_status(directory: &Path) -> AppResult<Option<std::fs::File>> {
     if !metadata.is_file() || metadata.uid() != 0 || metadata.mode() & 0o022 != 0 {
         return Err(failure("The authorized update status file is invalid"));
     }
-    Ok(Some(file))
-}
-
-fn read_status_file(file: &mut std::fs::File) -> AppResult<String> {
-    std::io::Seek::rewind(file)?;
     let mut value = String::new();
-    Read::by_ref(file).take(64).read_to_string(&mut value)?;
-    Ok(value)
-}
-
-fn read_status(directory: &Path) -> AppResult<Option<String>> {
-    open_status(directory)?.map(|mut file| read_status_file(&mut file)).transpose()
+    (&mut file).take(64).read_to_string(&mut value)?;
+    Ok(Some(value))
 }
 
 fn signal(directory: &Path, value: &str) -> AppResult<()> {
@@ -109,9 +99,8 @@ pub(super) fn command(
 ) -> String {
     // SAFETY: geteuid has no preconditions. The GUI process remains this user throughout.
     let user_id = unsafe { libc::geteuid() };
-    let helper = STANDARD.encode(include_bytes!(concat!(env!("OUT_DIR"), "/pymss-exchange")));
     format!(
-        "/bin/sh -c {} pymss-update {} {} {} {} {} {} {} {} {}",
+        "/bin/sh -c {} pymss-update {} {} {} {} {} {} {} {}",
         shell_quote(include_str!("../../../scripts/install-macos-update.sh")),
         shell_quote(&target.to_string_lossy()),
         shell_quote(&archive.to_string_lossy()),
@@ -120,8 +109,7 @@ pub(super) fn command(
         shell_quote(BUNDLE_ID),
         shell_quote(token),
         user_id,
-        std::process::id(),
-        shell_quote(&helper)
+        std::process::id()
     )
 }
 
@@ -146,10 +134,12 @@ impl Session {
             .create(true)
             .append(true)
             .open(log_path)?;
-        let command = command(target, archive, digest, version, token);
+        let script = format!(
+            "do shell script {} with administrator privileges",
+            applescript_quote(&command(target, archive, digest, version, token))
+        );
         let child = Command::new("/usr/bin/osascript")
-            .args(["-e", "on run argv\nreturn do shell script (item 1 of argv) with administrator privileges\nend run"])
-            .arg(command)
+            .args(["-e", &script])
             .stdin(Stdio::null())
             .stdout(log.try_clone()?)
             .stderr(log)
@@ -200,33 +190,27 @@ impl Session {
         if self.finished {
             return Err(self.error("The authorized update transaction has already ended"));
         }
-        // Keep the verified inode readable after the installer removes the control directory.
-        let result_file = open_status(&self.directory)?
-            .ok_or_else(|| self.error("The authorized update status file is unavailable"))?;
+        let expected = if commit { "committed" } else { "aborted" };
         signal(&self.directory, if commit { "commit" } else { "abort" })?;
-        self.await_completion(result_file, if commit { "committed" } else { "aborted" })
-    }
-
-    fn await_completion(&mut self, mut result_file: fs::File, expected: &str) -> AppResult<()> {
         let started = Instant::now();
         loop {
-            let exited = self.child.try_wait()?;
-            let status = read_status_file(&mut result_file)?;
-            if matches!(status.as_str(), "committed" | "aborted" | "failed" | "rollback-failed") {
-                let _ = signal(&self.directory, "observed");
-                let exit_status = self.child.wait()?;
-                self.finished = true;
-                return if status == expected && exit_status.success() {
-                    Ok(())
-                } else {
-                    Err(self.error(if status == "rollback-failed" {
-                        "MACOS_UPDATE_ROLLBACK_FAILED: The previous application could not be restored; its backup has been retained"
+            if let Some(status) = read_status(&self.directory)? {
+                if matches!(status.as_str(), "committed" | "aborted" | "failed" | "rollback-failed") {
+                    let _ = signal(&self.directory, "observed");
+                    let exit_status = self.child.wait()?;
+                    self.finished = true;
+                    return if status == expected && exit_status.success() {
+                        Ok(())
                     } else {
-                        "The authorized update could not complete the requested operation"
-                    }))
-                };
+                        Err(self.error(if status == "rollback-failed" {
+                            "MACOS_UPDATE_ROLLBACK_FAILED: The previous application could not be restored; its backup has been retained"
+                        } else {
+                            "The authorized update could not complete the requested operation"
+                        }))
+                    };
+                }
             }
-            if let Some(status) = exited {
+            if let Some(status) = self.child.try_wait()? {
                 self.finished = true;
                 return Err(self.error(&format!(
                     "The authorized update process exited without confirming {expected}: {status}"
@@ -246,39 +230,6 @@ impl Drop for Session {
             if let Err(error) = self.complete(false) {
                 crate::session_log::early("WARN", "update.diagnostic", &format!("Unable to finish authorized macOS update cleanup: {error}"));
             }
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn completion_reads_the_pinned_status_after_cleanup_and_checks_the_exit_code() {
-        for (expected, reported, code, success) in [
-            ("committed", "committed", "0", true),
-            ("aborted", "aborted", "0", true),
-            ("committed", "aborted", "0", false),
-            ("aborted", "rollback-failed", "0", false),
-            ("committed", "installed", "0", false),
-            ("committed", "committed", "1", false),
-        ] {
-            let root = tempfile::tempdir().unwrap();
-            let directory = root.path().join("control");
-            fs::create_dir(&directory).unwrap();
-            let path = directory.join("status");
-            fs::write(&path, "installed").unwrap();
-            let mut reader = fs::File::open(&path).unwrap();
-            assert_eq!(read_status_file(&mut reader).unwrap(), "installed");
-            fs::write(&path, reported).unwrap();
-            fs::remove_dir_all(&directory).unwrap();
-
-            let mut child = Command::new("/bin/sh").args(["-c", &format!("exit {code}")]).spawn().unwrap();
-            child.wait().unwrap();
-            let mut session = Session { directory, child, finished: false, log_path: root.path().join("update.log") };
-            assert_eq!(session.await_completion(reader, expected).is_ok(), success, "{expected}/{reported}/{code}");
-            assert!(session.finished);
         }
     }
 }

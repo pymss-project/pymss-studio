@@ -316,33 +316,6 @@ fn write_json_file_locked(path: &Path, data: &Value) -> AppResult<()> {
     write_json_file_with_replace(path, data, replace_file)
 }
 
-fn create_json_temporary(
-    path: &Path,
-    write_sequence: &AtomicU64,
-) -> AppResult<(PathBuf, std::fs::File)> {
-    let file_name = path
-        .file_name()
-        .and_then(|value| value.to_str())
-        .unwrap_or("store.json");
-    loop {
-        let sequence = write_sequence.fetch_add(1, Ordering::Relaxed);
-        let temporary = path.with_file_name(format!(
-            ".{file_name}.{}.{}.tmp",
-            std::process::id(),
-            sequence,
-        ));
-        match std::fs::OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .open(&temporary)
-        {
-            Ok(file) => return Ok((temporary, file)),
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(error) => return Err(error.into()),
-        }
-    }
-}
-
 fn write_json_file_with_replace(
     path: &Path,
     data: &Value,
@@ -352,8 +325,21 @@ fn write_json_file_with_replace(
         std::fs::create_dir_all(parent)?;
     }
     let content = serde_json::to_vec_pretty(data)?;
-    let (temporary, mut file) = create_json_temporary(path, &JSON_WRITE_SEQUENCE)?;
+    let sequence = JSON_WRITE_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    let file_name = path
+        .file_name()
+        .and_then(|value| value.to_str())
+        .unwrap_or("store.json");
+    let temporary = path.with_file_name(format!(
+        ".{file_name}.{}.{}.tmp",
+        std::process::id(),
+        sequence,
+    ));
     let result = (|| -> AppResult<()> {
+        let mut file = std::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&temporary)?;
         file.write_all(&content)?;
         file.sync_all()?;
         drop(file);
@@ -872,21 +858,6 @@ mod tests {
         std::os::unix::fs::symlink("settings.json", &path).unwrap();
         assert!(super::save_plugin_tool_settings_file(&path, "plugin", "tool", &json!({})).is_err());
         assert_eq!(std::fs::read_link(&path).unwrap(), std::path::Path::new("settings.json"));
-    }
-
-    #[test]
-    fn creating_a_json_temporary_skips_existing_files_without_modifying_them() {
-        let root = tempfile::tempdir().unwrap();
-        let path = root.path().join("settings.json");
-        let candidate = |sequence| root.path().join(format!(".settings.json.{}.{}.tmp", std::process::id(), sequence));
-        std::fs::write(candidate(41), b"first").unwrap();
-        std::fs::write(candidate(42), b"second").unwrap();
-        let sequence = std::sync::atomic::AtomicU64::new(41);
-        let (selected, file) = super::create_json_temporary(&path, &sequence).unwrap();
-        assert_eq!(selected, candidate(43));
-        assert_eq!(std::fs::read(candidate(41)).unwrap(), b"first");
-        assert_eq!(std::fs::read(candidate(42)).unwrap(), b"second");
-        drop(file);
     }
 
     fn path(name: &str) -> PathBuf {

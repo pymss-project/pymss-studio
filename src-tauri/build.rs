@@ -1,22 +1,4 @@
-use std::{env, path::PathBuf};
-
-fn build_macos_exchange() {
-    const SOURCE: &str = "src/macos_update/exchange.c";
-    println!("cargo:rerun-if-changed={SOURCE}");
-    let output = PathBuf::from(env::var_os("OUT_DIR").expect("Cargo build output directory"));
-    let compiler = cc::Build::new().get_compiler();
-    let status = compiler.to_command()
-        .args(["-Os", "-g0", "-mmacosx-version-min=14.0", SOURCE, "-o"])
-        .arg(output.join("pymss-exchange"))
-        .status()
-        .expect("launch the macOS C compiler");
-    assert!(status.success(), "could not build the macOS update exchange helper");
-}
-
 fn main() {
-    if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
-        build_macos_exchange();
-    }
     println!("cargo:rerun-if-changed=icons");
     println!("cargo:rerun-if-changed=tauri.conf.json");
     println!("cargo:rerun-if-changed=windows-app-manifest.xml");
