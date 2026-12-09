@@ -414,13 +414,14 @@ mod platform {
                 "The macOS update archive exceeds the supported size limit",
             ));
         }
+        // A failed mirror may have left a partial download in this staging file.
+        let mut file = fs::File::create(path)?;
         require_space(
             path.parent().unwrap(),
             total
                 .unwrap_or(MAX_ARCHIVE_BYTES)
                 .saturating_add(unpacked_size(update)?),
         )?;
-        let mut file = fs::File::create(path)?;
         let started = Instant::now();
         let mut last_event = Instant::now();
         let mut received = 0_u64;

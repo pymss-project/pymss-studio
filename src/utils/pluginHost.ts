@@ -162,7 +162,10 @@ export function pluginHostRequest<T = Record<string, unknown>>(request: Record<s
   return enqueue(() => requestNow<T>(request))
 }
 export function pluginHostCapabilities() {
-  capabilities ||= invoke<PluginHostCapabilities>('plugin_host_capabilities').catch(() => ({ enabled: false, platform: '', formats: [], nativeEditor: false, experimental: true }))
+  capabilities ||= invoke<PluginHostCapabilities>('plugin_host_capabilities').catch(() => {
+    capabilities = null
+    return { enabled: false, platform: '', formats: [], nativeEditor: false, experimental: true }
+  })
   return capabilities
 }
 export function assertPluginProjectSupported(project: EditorSession, formats?: readonly string[]) {

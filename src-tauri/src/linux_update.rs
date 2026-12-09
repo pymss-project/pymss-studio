@@ -179,11 +179,12 @@ mod platform {
                 "The AppImage update exceeds the supported size limit",
             ));
         }
+        // A failed mirror may have left a partial download in this staging file.
+        let mut output = fs::File::create(file)?;
         require_space(
             file.parent().unwrap(),
             total.unwrap_or(MAX_BYTES).saturating_add(old_size),
         )?;
-        let mut output = fs::File::create(file)?;
         let mut received = 0_u64;
         let started = Instant::now();
         let mut last_event = Instant::now();

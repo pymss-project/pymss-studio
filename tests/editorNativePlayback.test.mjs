@@ -93,6 +93,23 @@ function setup(t, modalOp, deferredError) {
   return { native, editor, playback, calls, received, dismiss: () => { dismissed = true } }
 }
 
+test('capability queries retry a transient IPC failure and cache a successful response', async () => {
+  const { pluginHostCapabilities } = await vite.ssrLoadModule('/src/utils/pluginHost.ts?capability-retry')
+  let calls = 0
+  window.__TAURI_INTERNALS__.invoke = async command => {
+    assert.equal(command, 'plugin_host_capabilities')
+    if (++calls === 1) throw new Error('IPC unavailable')
+    return { enabled: true, formats: ['vst3'] }
+  }
+  const [first, concurrent] = await Promise.all([pluginHostCapabilities(), pluginHostCapabilities()])
+  assert.equal(first.enabled, false)
+  assert.equal(concurrent.enabled, false)
+  assert.equal(calls, 1)
+  assert.equal((await pluginHostCapabilities()).enabled, true)
+  assert.equal((await pluginHostCapabilities()).enabled, true)
+  assert.equal(calls, 2)
+})
+
 test('a seek during startup preserves the play request and uses the new position', async t => {
   const { native, playback, calls, received, dismiss } = setup(t, 'monitor')
   void native.play(1)
