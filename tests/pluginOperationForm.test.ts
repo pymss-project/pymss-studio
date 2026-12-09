@@ -135,12 +135,14 @@ test('measurement operations hide the output directory but still save nested fil
   assert.equal(operationRequest(form, description, { audio: 'a.wav' }, {}, 'D:/Output').outputDir, 'D:/Output')
 })
 
-test('a cleared text parameter is sent so that its default does not apply', () => {
+test('a cleared text parameter with a default stays empty; without one it is left unset', () => {
   const description: OperationDescription = { id: 'demo.rename', inputs: {}, outputs: {}, params: { type: 'object', properties: {
-    suffix: { type: 'string', default: '_out' }, gain: { type: 'number' },
+    suffix: { type: 'string', default: '_out' }, note: { type: 'string' }, gain: { type: 'number' },
   } } }
   const form = buildOperationForm(description)
-  assert.deepEqual(operationRequest(form, description, {}, { suffix: '', gain: null }, '').params, { suffix: '' })
+  const cleared = { suffix: '', note: '', gain: null }
+  assert.deepEqual(operationRequest(form, description, {}, cleared, '').params, { suffix: '' })
+  assert.deepEqual(restoreValues(form, cleared), { suffix: '' })
 })
 
 test('inputs accept the formats they declare', () => {

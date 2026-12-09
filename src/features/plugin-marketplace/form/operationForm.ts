@@ -215,13 +215,19 @@ export function defaultValues(form: OperationForm): Record<string, unknown> {
   return Object.fromEntries(form.fields.flatMap(field => field.default === undefined ? [] : [[field.name, field.default]]))
 }
 
+/** An empty text value is kept only where it replaces a default; elsewhere it means unset. */
+function clearsDefault(field: FormField, value: unknown) {
+  return value === '' && field.kind === 'text' && field.default !== undefined
+}
+
 /** Saved values that are still valid for the current description; defaults fill the rest. */
 export function restoreValues(form: OperationForm, saved: unknown): Record<string, unknown> {
   const values = defaultValues(form)
   if (!isRecord(saved)) return values
   for (const field of form.fields) {
     const value = saved[field.name]
-    if (value !== undefined && value !== null && value !== '' && fieldError(field, value) === null) values[field.name] = value
+    if (value === undefined || value === null || (value === '' && !clearsDefault(field, value))) continue
+    if (fieldError(field, value) === null) values[field.name] = value
   }
   return values
 }
@@ -250,10 +256,10 @@ export function operationRequest(form: OperationForm, description: OperationDesc
       const path = (inputs[input.name] || '').trim()
       return [input.name, input.kind === 'audio' ? { kind: 'file', path } : path]
     })),
-    // A cleared text field is sent as an empty string so that its default does not return.
+    // A cleared text field with a default is sent empty so that the default does not return.
     params: Object.fromEntries(form.fields.flatMap(field => {
       const value = values[field.name]
-      return value === undefined || value === null || (value === '' && field.kind !== 'text') ? [] : [[field.name, value]]
+      return value === undefined || value === null || (value === '' && !clearsDefault(field, value)) ? [] : [[field.name, value]]
     })),
     ...(description.specDigest ? { expectedSpecDigest: description.specDigest } : {}),
     // Files nested in structured outputs are saved too, so the directory is always sent.

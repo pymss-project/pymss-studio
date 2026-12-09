@@ -162,7 +162,9 @@ function touch(name: string) {
   touched.value = new Set(touched.value).add(name)
 }
 function setInput(name: string, path: string) {
-  inputs.value = { ...inputs.value, [name]: path }
+  // "Copy as path" in Windows Explorer wraps the path in quotes.
+  const quoted = /^\s*"([^"]+)"\s*$/.exec(path)
+  inputs.value = { ...inputs.value, [name]: quoted ? quoted[1] : path }
   const { [name]: _removed, ...rest } = inputErrors.value
   inputErrors.value = rest
 }
