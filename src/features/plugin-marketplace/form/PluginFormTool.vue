@@ -73,6 +73,8 @@ const showActivity = ref(false)
 const outcome = ref<RunOutcome | null>(null)
 const dropTarget = ref<string | null>(null)
 const picking = ref(false)
+// Operations switch only after the stored settings are read, so none is described without them.
+const settingsLoaded = ref(false)
 
 const tasks = createOperationTasks(tauriTaskBackend(), { prefix: 'plugin_form', onBusyChange: busy => emit('busy-change', busy) })
 const unregisterCloseGuard = registerWindowCloseGuard(() => tasks.cancelAll(), 80)
@@ -218,7 +220,7 @@ async function describe(operation: string, refresh = false) {
 }
 
 function selectOperation(id: string) {
-  if (running.value || id === operationId.value) return
+  if (running.value || !settingsLoaded.value || id === operationId.value) return
   operationId.value = id
 }
 
@@ -386,6 +388,7 @@ onMounted(async () => {
     log.warn('Failed to load plugin form settings; changes will not be saved', failure)
   }
   if (disposed) return
+  settingsLoaded.value = true
   void describe(operationId.value)
   try {
     const remove = await getCurrentWebview().onDragDropEvent(event => onNativeDrop(event.payload))
@@ -426,7 +429,7 @@ onBeforeUnmount(() => {
 
       <div v-if="operationOptions.length > 1" class="plugin-form-operations" role="radiogroup" :aria-label="t('pluginForm.operation')">
         <button v-for="option in operationOptions" :key="option.id" type="button" role="radio" :aria-checked="option.id === operationId"
-          :class="{ active: option.id === operationId }" :disabled="running" @click="selectOperation(option.id)">{{ option.label }}</button>
+          :class="{ active: option.id === operationId }" :disabled="running || !settingsLoaded" @click="selectOperation(option.id)">{{ option.label }}</button>
       </div>
 
       <div v-if="loading && !form" class="plugin-form-loading" role="status">
@@ -536,7 +539,7 @@ onBeforeUnmount(() => {
       </div>
       <template v-else-if="result">
         <div class="plugin-form-section-heading">
-          <h3>{{ t('pluginForm.results') }}</h3>
+          <h3>{{ t('pluginForm.completed') }}</h3>
           <span class="plugin-form-elapsed">{{ t('pluginForm.elapsed', { time: elapsedLabel }) }}</span>
         </div>
         <WorkflowResultPreview v-if="resultFiles.length" :outputs="resultFiles" :output-directory="outcome.outputDir" @reveal="reveal" />

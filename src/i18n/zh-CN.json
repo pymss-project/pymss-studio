@@ -3407,7 +3407,6 @@
     "unexpectedResult": "处理结果与所选操作不一致，请重新运行。",
     "unsupportedInput": "此操作需要专用界面，无法通过通用表单使用。",
     "unsupportedParameter": "此操作包含通用表单不支持的参数类型。",
-    "results": "处理结果",
     "noOutputs": "处理已完成，未返回输出内容。",
     "errorRequired": "请填写此项。",
     "errorType": "请输入有效的值。",

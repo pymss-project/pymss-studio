@@ -3407,7 +3407,6 @@
     "unexpectedResult": "The result does not match the selected operation. Run it again.",
     "unsupportedInput": "This operation requires a dedicated interface and cannot be used from a form.",
     "unsupportedParameter": "This operation has parameters that the form does not support.",
-    "results": "Results",
     "noOutputs": "Processing completed without returning any output.",
     "errorRequired": "This field is required.",
     "errorType": "Enter a valid value.",
