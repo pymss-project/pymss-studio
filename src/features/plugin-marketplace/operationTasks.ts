@@ -1,5 +1,6 @@
 import { invoke } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
+import { readonly, ref } from 'vue'
 
 /**
  * Lifecycle of plugin background tasks (Operations and optional runtime
@@ -35,6 +36,10 @@ const RESULT_EVENTS: Record<TaskKind, string> = {
 }
 
 export const TASK_OWNER_CLOSED = 'PLUGIN_VIEW_CLOSED'
+
+const runningCount = ref(0)
+/** Plugin tasks still running in this window, across every tool and page that owns one. */
+export const runningPluginTasks = readonly(runningCount)
 
 export class TaskCancelledError extends Error {
   readonly code = 'TASK_CANCELLED'
@@ -123,6 +128,7 @@ export function createOperationTasks(
     const entry = tasks.get(requestId)
     if (!entry) return
     tasks.delete(requestId)
+    runningCount.value -= 1
     syncBusy()
     if (failure) entry.reject(failure)
     else entry.resolve(value || {})
@@ -188,6 +194,7 @@ export function createOperationTasks(
     })
     entry.settled = result.then(() => undefined, () => undefined)
     tasks.set(requestId, entry)
+    runningCount.value += 1
     syncBusy()
     void launch(entry, payload)
     return { requestId, result, cancel: () => cancelEntry(entry) }

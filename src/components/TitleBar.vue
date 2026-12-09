@@ -10,6 +10,7 @@ import { invoke } from '@tauri-apps/api/core'
 import AppBrandMark from '@/components/AppBrandMark.vue'
 import { useSettingsStore } from '@/stores/settings'
 import { useTaskStore } from '@/stores/task'
+import { runningPluginTasks } from '@/features/plugin-marketplace/operationTasks'
 import { runWindowCloseGuards, runWindowCloseRecoveries, type WindowClosePersistenceError, type WindowCloseRecovery } from '@/utils/windowCloseGuards'
 import { routeNavKey } from '@/utils/routeTitle'
 
@@ -35,6 +36,8 @@ const pageTitle = computed(() => {
 })
 const isMainWindow = computed(() => !appWindow || appWindow.label === 'main')
 const runningTaskCount = computed(() => task.runningTasks.length)
+// Plugin tasks are cancelled by their owners' close guards once the window closes.
+const closeConfirmationCount = computed(() => runningTaskCount.value + runningPluginTasks.value)
 const closeDisabled = computed(() => settings.isModelDirMigrating || closeInProgress.value)
 const isMacOS = typeof navigator !== 'undefined' && /Mac/i.test(navigator.platform)
 
@@ -191,7 +194,7 @@ async function requestClose() {
     return
   }
   if (!appWindow || closeInProgress.value) return
-  if (!isMainWindow.value || runningTaskCount.value <= 0) {
+  if (!isMainWindow.value || closeConfirmationCount.value <= 0) {
     closeInProgress.value = true
     const closed = await performWindowClose()
     if (!closed) {
@@ -204,7 +207,7 @@ async function requestClose() {
   closeDialogOpen.value = true
   dialog.warning({
     title: t('tasks.closeRunningTasksTitle'),
-    content: t('tasks.closeRunningTasksContent', { count: runningTaskCount.value }),
+    content: t('tasks.closeRunningTasksContent', { count: closeConfirmationCount.value }),
     positiveText: t('tasks.closeAndCancelAllAction'),
     negativeText: t('common.continueUsing'),
     positiveButtonProps: { type: 'error' },

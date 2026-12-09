@@ -3,6 +3,7 @@ import test from 'node:test'
 
 import {
   createOperationTasks,
+  runningPluginTasks,
   TASK_OWNER_CLOSED,
   TaskCancelledError,
   WorkerRequestError,
@@ -184,4 +185,21 @@ test('disposal before the listener is ready never starts the task and still rele
   await tick()
   assert.deepEqual(host.commands(), [])
   assert.equal(host.unlistened, 1)
+})
+
+test('the window-wide count covers every owner until each task settles', async () => {
+  const form = harness()
+  const page = harness()
+  const before = runningPluginTasks.value
+  const finished = form.tasks.start({ kind: 'operation', payload: {} })
+  page.tasks.start({ kind: 'package', payload: {} })
+  page.tasks.start({ kind: 'operation', payload: {} })
+  assert.equal(runningPluginTasks.value, before + 3)
+  await tick()
+  form.emit({ type: 'operation_result', requestId: finished.requestId, payload: {} })
+  form.emit({ type: 'operation_result', requestId: finished.requestId, payload: {} })
+  await finished.result
+  assert.equal(runningPluginTasks.value, before + 2)
+  page.tasks.dispose()
+  assert.equal(runningPluginTasks.value, before)
 })
