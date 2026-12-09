@@ -123,6 +123,11 @@ test('download log severity excludes normal messages and retains errors', () => 
   assert.equal(isDiagnosticIssueEvent({ type: 'download_log', payload: { level: 'debug', message: 'Retry state' } }), false)
 })
 
+test('external runtime installer warnings count as diagnostic issues', () => {
+  assert.equal(isDiagnosticIssueEvent({ type: 'external_runtime_log', payload: { level: 'warn', message: 'Dependency conflict' } }), true)
+  assert.equal(isDiagnosticIssueEvent({ type: 'external_runtime_log', payload: { level: 'info', message: 'Collecting packages' } }), false)
+})
+
 test('issue filtering preserves terminal error events and excludes normal progress', () => {
   assert.equal(isDiagnosticIssueEvent({ type: 'error', payload: { code: 'INVALID_INPUT' } }), true)
   assert.equal(isDiagnosticIssueEvent({ type: 'task_cancelled' }), false)

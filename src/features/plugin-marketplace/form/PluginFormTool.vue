@@ -3,7 +3,7 @@
  * Native tool page for plugins that declare `form_operations`: the form is
  * built from each operation's description, so the plugin ships no front end.
  */
-import { computed, onBeforeUnmount, onMounted, ref, shallowRef, watch, type Component } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, shallowRef, useId, watch, type Component } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { invoke } from '@tauri-apps/api/core'
 import { getCurrentWebview, type DragDropEvent } from '@tauri-apps/api/webview'
@@ -50,6 +50,8 @@ const ERROR_KEYS = {
 } as const
 
 const root = ref<HTMLElement | null>(null)
+// Several form tools can stay mounted at once; control ids must not collide between them.
+const domId = useId()
 const operationId = ref(props.view.operations[0])
 const descriptions = shallowRef(new Map<string, OperationDescription>())
 // Description requests and their failures belong to one operation each.
@@ -120,8 +122,10 @@ const resultFiles = computed<StemOutput[]>(() => (result.value?.files || []).map
 })))
 
 function operationLabel(id: string) {
-  return pluginLocale(props.locales, locale.value).operations?.[id] || props.operationTitles?.[id]
-    || descriptions.value.get(id)?.title || humanizeName(id.split('.').pop() || id)
+  // Manifests without a title report the operation id in its place.
+  const titled = (title?: string) => (title && title !== id ? title : undefined)
+  return pluginLocale(props.locales, locale.value).operations?.[id] || titled(props.operationTitles?.[id])
+    || titled(descriptions.value.get(id)?.title) || humanizeName(id.split('.').pop() || id)
 }
 function inputLabel(input: FormInput) {
   if (input.label) return input.label
@@ -452,9 +456,9 @@ onBeforeUnmount(() => {
 
         <div v-for="input in form.inputs" :key="input.name" class="plugin-form-field plugin-form-input"
           :class="{ 'plugin-form-input--drop': dropTarget === input.name }" :data-form-input="input.name">
-          <label :for="`plugin-form-input-${view.id}-${input.name}`">{{ inputLabel(input) }}</label>
+          <label :for="`plugin-form-input-${domId}-${input.name}`">{{ inputLabel(input) }}</label>
           <div class="plugin-form-path">
-            <n-input :input-props="{ id: `plugin-form-input-${view.id}-${input.name}` }" :value="inputs[input.name] ?? ''" :disabled="locked"
+            <n-input :input-props="{ id: `plugin-form-input-${domId}-${input.name}` }" :value="inputs[input.name] ?? ''" :disabled="locked"
               :placeholder="t(input.kind === 'audio' ? 'pluginForm.chooseAudio' : 'pluginForm.chooseFile')"
               :status="inputError(input) ? 'error' : undefined" @update:value="(value: string) => setInput(input.name, value)">
               <template v-if="inputs[input.name]" #suffix>
@@ -479,19 +483,19 @@ onBeforeUnmount(() => {
           </div>
           <div class="plugin-form-grid">
             <div v-for="field in form.fields" :key="field.name" class="plugin-form-field" :class="{ 'plugin-form-field--wide': field.kind === 'text' }">
-              <label v-if="field.kind !== 'boolean'" :for="`plugin-form-param-${view.id}-${field.name}`">{{ field.label }}</label>
-              <n-input-number v-if="field.kind === 'number'" :input-props="{ id: `plugin-form-param-${view.id}-${field.name}` }" :value="values[field.name] as number | null ?? null"
+              <label v-if="field.kind !== 'boolean'" :for="`plugin-form-param-${domId}-${field.name}`">{{ field.label }}</label>
+              <n-input-number v-if="field.kind === 'number'" :input-props="{ id: `plugin-form-param-${domId}-${field.name}` }" :value="values[field.name] as number | null ?? null"
                 :min="field.minimum" :max="field.maximum" :step="field.step" :precision="field.integer ? 0 : undefined" :disabled="locked"
                 :clearable="clearable(field)" :status="visibleError(field) ? 'error' : undefined"
                 @update:value="(value: number | null) => setValue(field.name, value)" @blur="touch(field.name)">
                 <template v-if="field.unit" #suffix><span class="plugin-form-unit">{{ field.unit }}</span></template>
               </n-input-number>
-              <AppSelect v-else-if="field.kind === 'choice'" :id="`plugin-form-param-${view.id}-${field.name}`" :aria-label="field.label"
+              <AppSelect v-else-if="field.kind === 'choice'" :id="`plugin-form-param-${domId}-${field.name}`" :aria-label="field.label"
                 :value="values[field.name] as string | number | undefined" :options="field.options" :clearable="clearable(field)" :disabled="locked"
                 @update:value="value => { setValue(field.name, value ?? undefined); touch(field.name) }" />
               <n-checkbox v-else-if="field.kind === 'boolean'" :checked="values[field.name] === true" :disabled="locked"
                 @update:checked="(value: boolean) => setValue(field.name, value)">{{ field.label }}</n-checkbox>
-              <n-input v-else :input-props="{ id: `plugin-form-param-${view.id}-${field.name}` }" :value="values[field.name] as string ?? ''" :disabled="locked"
+              <n-input v-else :input-props="{ id: `plugin-form-param-${domId}-${field.name}` }" :value="values[field.name] as string ?? ''" :disabled="locked"
                 :clearable="clearable(field)" :status="visibleError(field) ? 'error' : undefined"
                 @update:value="(value: string) => setValue(field.name, value)" @blur="touch(field.name)" />
               <small v-if="visibleError(field)" class="plugin-form-error" role="alert">{{ visibleError(field) }}</small>
@@ -501,9 +505,9 @@ onBeforeUnmount(() => {
         </section>
 
         <div v-if="form.writesFiles" class="plugin-form-field">
-          <label :for="`plugin-form-output-${view.id}`">{{ t('pluginForm.outputDirectory') }}</label>
+          <label :for="`plugin-form-output-${domId}`">{{ t('pluginForm.outputDirectory') }}</label>
           <div class="plugin-form-path">
-            <n-input :input-props="{ id: `plugin-form-output-${view.id}` }" v-model:value="outputDir" clearable :disabled="locked" :placeholder="settings.outputDir" />
+            <n-input :input-props="{ id: `plugin-form-output-${domId}` }" v-model:value="outputDir" clearable :disabled="locked" :placeholder="settings.outputDir" />
             <n-button secondary :disabled="locked" :aria-label="t('pluginForm.chooseOutputDirectory')" @click="pickOutputDirectory">
               <template #icon><n-icon :component="FolderOpenOutline" /></template>{{ t('common.browse') }}
             </n-button>

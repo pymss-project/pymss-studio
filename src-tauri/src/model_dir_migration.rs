@@ -632,7 +632,10 @@ fn relocated_link_target(target: &Path, source_root: &Path, target_root: &Path) 
     };
     if suffix.components().any(|part| part == Component::ParentDir) {
         // Resolve the original path before moving it: a directory before ".." may itself be a link.
-        let resolved = target.canonicalize()?;
+        // A dangling link has nothing to relocate and is copied unchanged.
+        let Ok(resolved) = target.canonicalize() else {
+            return Ok(target.to_path_buf());
+        };
         return Ok(match resolved.strip_prefix(source_root.canonicalize()?) {
             Ok(relative) => target_root.join(relative),
             Err(_) => resolved,
@@ -1392,6 +1395,11 @@ mod tests {
         ] {
             assert_eq!(relocated_link_target(&original, &old, &new).unwrap(), expected);
         }
+
+        // Joining onto a verbatim Windows path folds "..", so the dangling target uses the plain spelling.
+        let plain_old = temp.path().join("models");
+        let dangling = plain_old.join("missing").join("..").join("gone");
+        assert_eq!(relocated_link_target(&dangling, &plain_old, &new).unwrap(), dangling);
     }
 
     #[cfg(unix)]
