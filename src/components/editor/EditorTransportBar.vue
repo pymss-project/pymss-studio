@@ -103,7 +103,24 @@ const emit = defineEmits<{
 
 const { t } = useI18n()
 const draftRate = ref(props.playbackRate)
+let rateGesture = false
 watch(() => props.playbackRate, rate => { draftRate.value = rate })
+
+// Restarting playback on every drag step would stutter, so a drag commits once it ends.
+// A double-click reset changes the value outside a gesture and commits immediately.
+function beginRateGesture() {
+  rateGesture = true
+}
+
+function updateDraftRate(value: number) {
+  draftRate.value = value
+  if (!rateGesture) emit('update:playbackRate', value)
+}
+
+function commitDraftRate() {
+  rateGesture = false
+  emit('update:playbackRate', draftRate.value)
+}
 
 const optimisticVisualState = ref<TransportVisualState | null>(null)
 const renderedVisualState = computed<TransportVisualState>(() => optimisticVisualState.value || props.transportVisualState)
@@ -376,8 +393,9 @@ function clearTransportPressed() {
                 :label="t('editor.playbackSpeed')" :reset-value="1" reset-label="1×"
                 :min="0.5" :max="2" :step="0.05" :tooltip="false"
                 :disabled="disabled || recordingActive || recordingPending"
-                @update:value="(value: number) => { draftRate = value }"
-                @dragend="emit('update:playbackRate', draftRate)"
+                @dragstart="beginRateGesture"
+                @update:value="updateDraftRate"
+                @dragend="commitDraftRate"
               />
             </div>
           </n-popover>
