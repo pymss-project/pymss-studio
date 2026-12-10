@@ -14,7 +14,7 @@ import {
   TrashOutline,
 } from '@vicons/ionicons5'
 import { useTaskStore, type SeparationJob, type SeparationTask } from '@/stores/task'
-import { useEditorStore, type OrphanedEditorProject } from '@/features/editor/stores/editor'
+import { useEditorStore, type OrphanedEditorProject } from '@/features/editor'
 import { usePagedSelection } from '@/composables/usePagedSelection'
 import { segmentIntersectsRect, type SelectionPoint } from '@/utils/selection'
 import { resultType, RESULT_TYPE_KEYS, type ResultType } from '@/utils/resultType'

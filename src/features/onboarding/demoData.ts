@@ -1,5 +1,5 @@
 import type { ModelEntry } from '@/stores/model'
-import type { EditorSource, EditorTrack } from '@/features/editor/types'
+import type { EditorSource, EditorTrack } from '@/features/editor'
 
 export const DEMO_INFERENCE_DEFAULTS = { batch_size: 1, overlap_size: 97020, chunk_size: 485100, standardize: true, normalize: false }
 
