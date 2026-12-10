@@ -23,7 +23,7 @@ import {
 import { normalizeLocaleSetting, setLocale, type LocaleSetting } from '@/i18n'
 import { isTauriRuntime, loadAppStore, saveAppStore } from '@/utils/appStore'
 import { isMainTaskOwner } from '@/utils/taskOwner'
-import { requestEditorExportPreference, type EditorExportPreference } from '@/utils/editorExportPreferences'
+import { requestEditorExportPreference, type EditorExportPreference } from '@/features/editor/utils/editorExportPreferences'
 import {
   DEFAULT_CONCURRENT_SEPARATIONS,
   MAX_CONCURRENT_SEPARATIONS,

@@ -60,7 +60,7 @@ const DYNAMIC_KEY_PREFIXES = [
  * Copy for features that exist in code but are not surfaced yet. Unreferenced on purpose —
  * listing them here is what separates "kept deliberately" from "forgotten".
  *
- *   projects.* — createBlankProject() in stores/editor.ts is kept for the import-first
+ *   projects.* — createBlankProject() in features/editor/stores/editor.ts is kept for the import-first
  *                editor flow; its entry point stays hidden until external audio import
  *                has a proper UI.
  *

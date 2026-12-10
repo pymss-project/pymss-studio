@@ -6,7 +6,7 @@ import {
   shortcutKeyCaps,
   type EditorShortcutHandlers,
   type ShortcutChord,
-} from '../src/utils/editorShortcuts.ts'
+} from '../src/features/editor/utils/editorShortcuts.ts'
 
 // The dispatcher only reads these DOM globals; node has neither.
 globalThis.Element ??= class {} as typeof Element

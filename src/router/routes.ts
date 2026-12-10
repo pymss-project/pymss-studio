@@ -14,6 +14,6 @@ export const appRoutes: RouteRecordRaw[] = [
   { path: '/plugin-view/:plugin/:viewId', name: 'plugin-view', component: () => import('@/views/PluginWorkspaceView.vue') },
   { path: '/debug', name: 'debug', component: () => import('@/views/DebugView.vue') },
   { path: '/projects', redirect: { name: 'results' } },
-  { path: '/editor', name: 'editor', component: () => import('@/views/EditorView.vue') },
+  { path: '/editor', name: 'editor', component: () => import('@/features/editor/EditorView.vue') },
   { path: '/settings', name: 'settings', component: () => import('@/views/SettingsView.vue') },
 ]

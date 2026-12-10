@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import type { EditorSession } from '../src/types/editor.ts'
-import { applyPluginStates, clonePluginChain, hasEditorPlugins, neutralPluginRenderProject, normalizePluginChain, pluginAudioUnitVersion, pluginDescriptorCategory, pluginDescriptorFamilies, pluginDescriptorFormat, pluginDescriptorLabels, pluginDescriptorVariant, pluginProcessingProject, pluginProjectBlockReason, pluginProjectSignature, pluginProjectVersion, pluginSlotMatchesDescriptor } from '../src/utils/editorPlugins.ts'
+import type { EditorSession } from '../src/features/editor/types.ts'
+import { applyPluginStates, clonePluginChain, hasEditorPlugins, neutralPluginRenderProject, normalizePluginChain, pluginAudioUnitVersion, pluginDescriptorCategory, pluginDescriptorFamilies, pluginDescriptorFormat, pluginDescriptorLabels, pluginDescriptorVariant, pluginProcessingProject, pluginProjectBlockReason, pluginProjectSignature, pluginProjectVersion, pluginSlotMatchesDescriptor } from '../src/features/editor/utils/editorPlugins.ts'
 
 function project(): EditorSession {
   return { id: 'project', name: 'Project', masterVolume: 0.6, masterPan: -0.4,

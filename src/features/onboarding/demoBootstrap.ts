@@ -54,7 +54,7 @@ export async function bootstrapTutorial() {
   }, true)
   const routes = appRoutes.filter(route => !['editor', 'workflow-simple-editor', 'workflow-node-editor'].includes(String(route.name)))
   routes.push(
-    { path: '/editor', name: 'editor', components: { default: () => import('@/views/ResultsView.vue'), popup: () => import('@/views/EditorView.vue') } },
+    { path: '/editor', name: 'editor', components: { default: () => import('@/views/ResultsView.vue'), popup: () => import('@/features/editor/EditorView.vue') } },
     { path: '/workflow-simple-editor', name: 'workflow-simple-editor', components: { default: () => import('@/views/WorkflowsView.vue'), popup: () => import('@/views/WorkflowSimpleEditorView.vue') } },
     { path: '/workflow-node-editor', name: 'workflow-node-editor', components: { default: () => import('@/views/WorkflowsView.vue'), popup: () => import('@/views/WorkflowNodeEditorView.vue') } },
   )

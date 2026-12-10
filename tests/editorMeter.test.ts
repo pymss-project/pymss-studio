@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
-import { dbPosition, faderGain, faderPosition, formatTickDb, meterScale, METER_TICKS, normalizeLevel, positionDb } from '../src/utils/editorMeter.ts'
+import { dbPosition, faderGain, faderPosition, formatTickDb, meterScale, METER_TICKS, normalizeLevel, positionDb } from '../src/features/editor/utils/editorMeter.ts'
 
 describe('editor meter scale', () => {
   it('reserves 6 dB of headroom above full scale', () => {

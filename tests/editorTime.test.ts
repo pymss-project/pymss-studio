@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
-import { extrapolateTransportPosition, formatTimecodeMs, parseTimecode } from '../src/utils/editorTime.ts'
+import { extrapolateTransportPosition, formatTimecodeMs, parseTimecode } from '../src/features/editor/utils/editorTime.ts'
 
 describe('native transport position', () => {
   const anchor = { position: 10, duration: 60, at: 1000 }

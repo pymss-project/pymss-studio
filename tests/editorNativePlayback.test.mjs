@@ -17,10 +17,10 @@ after(() => vite.close())
 
 globalThis.window = { __TAURI_INTERNALS__: {}, matchMedia: () => ({ matches: false }), addEventListener() {}, removeEventListener() {} }
 Object.defineProperty(globalThis, 'navigator', { value: { language: 'en' }, configurable: true })
-const { useEditorNativePlayback } = await vite.ssrLoadModule('/src/composables/useEditorNativePlayback.ts')
-const { useEditorPlaybackStore } = await vite.ssrLoadModule('/src/stores/editorPlayback.ts')
-const { useEditorStore } = await vite.ssrLoadModule('/src/stores/editor.ts')
-const { currentPluginSession, ensurePluginSession, unloadPendingPluginLoad, unloadPluginSession } = await vite.ssrLoadModule('/src/utils/pluginHost.ts')
+const { useEditorNativePlayback } = await vite.ssrLoadModule('/src/features/editor/composables/useEditorNativePlayback.ts')
+const { useEditorPlaybackStore } = await vite.ssrLoadModule('/src/features/editor/stores/editorPlayback.ts')
+const { useEditorStore } = await vite.ssrLoadModule('/src/features/editor/stores/editor.ts')
+const { currentPluginSession, ensurePluginSession, unloadPendingPluginLoad, unloadPluginSession } = await vite.ssrLoadModule('/src/features/editor/utils/pluginHost.ts')
 
 const renderer = createRenderer({
   patchProp() {}, insert() {}, remove() {}, setText() {}, setElementText() {},
@@ -95,7 +95,7 @@ function setup(t, modalOp, deferredError, tempoOnly = false) {
 }
 
 test('capability queries retry a transient IPC failure and cache a successful response', async () => {
-  const { pluginHostCapabilities } = await vite.ssrLoadModule('/src/utils/pluginHost.ts?capability-retry')
+  const { pluginHostCapabilities } = await vite.ssrLoadModule('/src/features/editor/utils/pluginHost.ts?capability-retry')
   let calls = 0
   window.__TAURI_INTERNALS__.invoke = async command => {
     assert.equal(command, 'plugin_host_capabilities')

@@ -14,9 +14,9 @@ const vite = await createServer({
 after(() => vite.close())
 globalThis.window = { matchMedia: () => ({ matches: false }), addEventListener() {}, removeEventListener() {} }
 Object.defineProperty(globalThis, 'navigator', { value: { language: 'en' }, configurable: true })
-const { useEditorStore } = await vite.ssrLoadModule('/src/stores/editor.ts')
-const { normalizeTrackHeight } = await vite.ssrLoadModule('/src/utils/editorTrackHeight.ts')
-const { pluginProjectSignature } = await vite.ssrLoadModule('/src/utils/editorPlugins.ts')
+const { useEditorStore } = await vite.ssrLoadModule('/src/features/editor/stores/editor.ts')
+const { normalizeTrackHeight } = await vite.ssrLoadModule('/src/features/editor/utils/editorTrackHeight.ts')
+const { pluginProjectSignature } = await vite.ssrLoadModule('/src/features/editor/utils/editorPlugins.ts')
 
 function environment(t) {
   const saved = []

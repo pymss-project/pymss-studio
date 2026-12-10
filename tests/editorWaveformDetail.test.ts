@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
-import { DETAIL_BLOCK_SECONDS, DETAIL_POINTS_PER_SECOND, detailBlockRange, detailPeak, type DetailBlock } from '../src/utils/editorWaveformDetail.ts'
+import { DETAIL_BLOCK_SECONDS, DETAIL_POINTS_PER_SECOND, detailBlockRange, detailPeak, type DetailBlock } from '../src/features/editor/utils/editorWaveformDetail.ts'
 
 const points = DETAIL_BLOCK_SECONDS * DETAIL_POINTS_PER_SECOND
 

@@ -15,8 +15,8 @@ import {
   syncSingleClipFadeCompatibility,
   timelineClipEdges,
   timelineDuration,
-} from '../src/utils/editorClips.ts'
-import type { EditorClip, EditorSource, EditorTrack } from '../src/types/editor.ts'
+} from '../src/features/editor/utils/editorClips.ts'
+import type { EditorClip, EditorSource, EditorTrack } from '../src/features/editor/types.ts'
 
 const source: EditorSource = {
   id: 'source-a',

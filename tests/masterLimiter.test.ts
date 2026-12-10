@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { DEFAULT_MASTER_LIMITER, masterLimiterRenderRate, normalizeMasterLimiter } from '../src/utils/masterLimiter.ts'
-import { MasterLimiterDSP } from '../src/audio/masterLimiterProcessor.js'
+import { DEFAULT_MASTER_LIMITER, masterLimiterRenderRate, normalizeMasterLimiter } from '../src/features/editor/utils/masterLimiter.ts'
+import { MasterLimiterDSP } from '../src/features/editor/audio/masterLimiterProcessor.js'
 
 function render(input: number[], config: object, rate = 8000, block = 127) {
   const dsp = new MasterLimiterDSP(rate, { ...DEFAULT_MASTER_LIMITER, enabled: true, ...config })
