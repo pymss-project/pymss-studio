@@ -54,6 +54,21 @@ def _separator_cache_scope(manager: Any):
             manager.__exit__(None, None, None)
 
 
+@contextmanager
+def _output_staging_dir(parent: Path, prefix: str):
+    """Create a task-owned directory whose files can be published into ``parent``.
+
+    ``tempfile`` directories carry a private ACL on Windows, and hard links and
+    renames keep it on the published file. Recreating the directory lets it
+    inherit the permissions of the output directory instead.
+    """
+    with tempfile.TemporaryDirectory(prefix=prefix, dir=parent) as name:
+        path = Path(name)
+        path.rmdir()
+        path.mkdir()
+        yield path
+
+
 def _normalize_output_layout(value: Any) -> str:
     text = str(value or "").strip().lower()
     return text if text in ("folders", "flat") else "folders"
@@ -1399,15 +1414,11 @@ def _run_pymss(payload: dict[str, Any], task_id: str, input_path: str | None,
             # Never let pymss write a simple-workflow output directly into the
             # shared destination.  Publishing below atomically claims the
             # final filename, including when multiple workers finish together.
-            graph_output_dir = Path(cleanup.enter_context(tempfile.TemporaryDirectory(
-                prefix=".pymss-workflow-", dir=task_output_dir,
-            )))
+            graph_output_dir = cleanup.enter_context(_output_staging_dir(task_output_dir, ".pymss-workflow-"))
         elif ensemble_stem is not None:
             # The ensemble node loses source/stem metadata and saves as audio.ext. Isolate that
             # intermediate file, then reserve and rename the final output on the same filesystem.
-            graph_output_dir = Path(cleanup.enter_context(tempfile.TemporaryDirectory(
-                prefix=".pymss-ensemble-", dir=task_output_dir,
-            )))
+            graph_output_dir = cleanup.enter_context(_output_staging_dir(task_output_dir, ".pymss-ensemble-"))
         node_results: dict[int, Any] = {}
         from worker_workflow_logs import workflow_logging
 

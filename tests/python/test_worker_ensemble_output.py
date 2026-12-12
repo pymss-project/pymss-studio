@@ -3,6 +3,7 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import subprocess
 import sys
 import tempfile
 import types
@@ -127,6 +128,41 @@ class EnsembleOutputTests(unittest.TestCase):
         self.assertEqual(len(set(paths)), 4)
         self.assertTrue(all(path.read_bytes() == b"encoded" for path in paths))
         self.assertFalse(list((self.root / "results").glob(".pymss-ensemble-*")))
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows ACL inheritance")
+    def test_published_outputs_inherit_output_directory_permissions(self):
+        def permissions(path):
+            path = Path(path)
+            listing = subprocess.run(["icacls", path.name], cwd=path.parent, capture_output=True, check=True).stdout
+            return [line.strip() for line in listing.replace(path.name.encode("ascii"), b"").splitlines()]
+
+        output = self.root / "results"
+        output.mkdir()
+        subprocess.run(["icacls", str(output), "/grant", "*S-1-1-0:(OI)(CI)R"], capture_output=True, check=True)
+        reference = output / "reference.wav"
+        reference.write_bytes(b"reference")
+
+        ensemble = self.run_workflow(input_name="song.mp3")["files"][0]
+        with worker_workflows._output_staging_dir(output, ".pymss-workflow-") as staging:
+            source = staging / "audio.wav"
+            source.write_bytes(b"encoded")
+            published = worker_workflows._finalize_simple_output_paths(
+                [str(source)], [{"filename": "workflow.wav"}], output, source_root=staging,
+            )
+        self.assertEqual(permissions(ensemble), permissions(reference))
+        self.assertEqual(permissions(published[0]), permissions(reference))
+
+    def test_read_only_outputs_do_not_block_staging_cleanup(self):
+        output = self.root / "results"
+        output.mkdir()
+        with worker_workflows._output_staging_dir(output, ".pymss-workflow-") as staging:
+            source = staging / "audio.wav"
+            source.write_bytes(b"encoded")
+            source.chmod(0o444)
+            worker_workflows._finalize_simple_output_paths(
+                [str(source)], [{"filename": "workflow.wav"}], output, source_root=staging,
+            )
+        self.assertEqual([path.name for path in output.iterdir()], ["workflow.wav"])
 
     def test_invalid_stem_is_rejected_before_running_the_graph(self):
         self.payload["workflow"]["extra"]["studioEnsemble"]["outputStem"] = " "
