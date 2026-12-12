@@ -1178,23 +1178,23 @@ defineExpose({
                   @pointerdown.stop="beginClipPointer($event, track, clip, 'trim-start')"
                   @click.stop
                 />
+                <svg
+                  v-if="(clip.fadeIn > 0 || clip.fadeOut > 0) && sourceForClip(clip) && !sourceForClip(clip)?.missing"
+                  class="track-wave__fades"
+                  :viewBox="`0 0 ${Math.max(1, clipWaveWidth(clip))} 100`"
+                  preserveAspectRatio="none"
+                  aria-hidden="true"
+                >
+                  <template v-if="clip.fadeIn > 0">
+                    <polygon class="track-wave__fade-shade" :points="`0,0 ${fadeWidth(clip, 'fadeIn')},0 0,100`" />
+                    <line class="track-wave__fade-line" x1="0" y1="100" :x2="fadeWidth(clip, 'fadeIn')" y2="0" />
+                  </template>
+                  <template v-if="clip.fadeOut > 0">
+                    <polygon class="track-wave__fade-shade" :points="`${clipWaveWidth(clip) - fadeWidth(clip, 'fadeOut')},0 ${clipWaveWidth(clip)},0 ${clipWaveWidth(clip)},100`" />
+                    <line class="track-wave__fade-line" :x1="clipWaveWidth(clip) - fadeWidth(clip, 'fadeOut')" y1="0" :x2="clipWaveWidth(clip)" y2="100" />
+                  </template>
+                </svg>
                 <template v-if="timelineTool === 'selection' && sourceForClip(clip) && !sourceForClip(clip)?.missing">
-                  <svg
-                    v-if="clip.fadeIn > 0 || clip.fadeOut > 0"
-                    class="track-wave__fades"
-                    :viewBox="`0 0 ${Math.max(1, clipWaveWidth(clip))} 100`"
-                    preserveAspectRatio="none"
-                    aria-hidden="true"
-                  >
-                    <template v-if="clip.fadeIn > 0">
-                      <polygon class="track-wave__fade-shade" :points="`0,0 ${fadeWidth(clip, 'fadeIn')},0 0,100`" />
-                      <line class="track-wave__fade-line" x1="0" y1="100" :x2="fadeWidth(clip, 'fadeIn')" y2="0" />
-                    </template>
-                    <template v-if="clip.fadeOut > 0">
-                      <polygon class="track-wave__fade-shade" :points="`${clipWaveWidth(clip) - fadeWidth(clip, 'fadeOut')},0 ${clipWaveWidth(clip)},0 ${clipWaveWidth(clip)},100`" />
-                      <line class="track-wave__fade-line" :x1="clipWaveWidth(clip) - fadeWidth(clip, 'fadeOut')" y1="0" :x2="clipWaveWidth(clip)" y2="100" />
-                    </template>
-                  </svg>
                   <button
                     v-for="edge in FADE_EDGES"
                     :key="edge"
