@@ -674,6 +674,13 @@ fn apply_plugin_source_override(cmd: &mut Command, developer_mode: bool, source:
     Ok(())
 }
 
+/// Only the model list downloads catalog updates. Every worker is a new process, so on a network
+/// that cannot reach the catalog each separation would otherwise wait for the request to time out.
+/// Other commands read the cache the model list wrote, or the packaged catalog.
+fn refreshes_model_catalog(command: &str) -> bool {
+    command == "list_models"
+}
+
 fn apply_plugin_marketplace_source(cmd: &mut Command, source: Option<&Value>) {
     let preference = source.and_then(Value::as_str)
         .filter(|value| matches!(*value, "github" | "gitcode"))
@@ -822,6 +829,9 @@ fn build_worker_command(
     // Same reasoning for the downloaded model catalog cache (pymss defaults to ~/.cache/pymss).
     if let Ok(dir) = storage::settings_dir(app).map(|dir| dir.join("model-catalog")) {
         cmd.env("PYMSS_CATALOG_CACHE_DIR", dir.to_string_lossy().to_string());
+    }
+    if !refreshes_model_catalog(command) {
+        cmd.env("PYMSS_CATALOG_OFFLINE", "1");
     }
     if let Ok(dir) = storage::data_root_dir(app).map(|root| root.join("debug")) {
         cmd.env("PYMSS_STUDIO_DEBUG_DIR", dir.to_string_lossy().to_string());
@@ -2760,6 +2770,14 @@ mod tests {
         let recovery = super::acquire_runtime_access(&access, super::runtime_access_command("plugin_marketplace", &json!({"recoverBinding": true}))).unwrap();
         assert!(super::acquire_runtime_access(&access, "infer").is_err());
         drop(recovery);
+    }
+
+    #[test]
+    fn only_the_model_list_downloads_catalog_updates() {
+        assert!(super::refreshes_model_catalog("list_models"));
+        for command in ["infer", "serve", "infer_workflow", "model_info", "download_model", "env_info"] {
+            assert!(!super::refreshes_model_catalog(command));
+        }
     }
 
     #[test]
