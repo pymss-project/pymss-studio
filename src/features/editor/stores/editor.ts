@@ -166,7 +166,8 @@ export class EditorExportCancelledError extends Error {
 
 type PersistedSession = EditorSession & { version?: number }
 
-const HISTORY_LIMIT = 80
+/** Repeated changes to one value within this interval, such as a held stepper button, form one undo step. */
+const HISTORY_MERGE_INTERVAL_MS = 500
 const AUTO_SAVE_DELAY = 420
 const NATIVE_RENDER_PROGRESS_WEIGHT = 75
 const WAVEFORM_FULL_RESOLUTION = 2200
@@ -598,6 +599,7 @@ export const useEditorStore = defineStore('editor', () => {
   const redoStack = ref<HistorySnapshot[]>([])
   const interactionDepth = ref(0)
   let interactionStart: HistorySnapshot | null = null
+  let lastHistoryMerge: { key: string; time: number } | null = null
   const pendingPeaks = new Map<string, Promise<EditorSource | null>>()
   let pendingExport: PendingEditorExport | null = null
   let exportUnlisten: UnlistenFn | null = null
@@ -732,20 +734,27 @@ export const useEditorStore = defineStore('editor', () => {
 
   function recordHistory(previous: HistorySnapshot) {
     undoStack.value.push(previous)
-    if (undoStack.value.length > HISTORY_LIMIT) undoStack.value.shift()
     redoStack.value = []
+    lastHistoryMerge = null
   }
 
-  function pushHistory() {
+  function pushHistory(mergeKey?: string) {
     if (interactionDepth.value > 0) return
-    const previous = snapshot()
-    if (previous) recordHistory(previous)
+    const time = performance.now()
+    const merges = mergeKey !== undefined && lastHistoryMerge?.key === mergeKey
+      && time - lastHistoryMerge.time < HISTORY_MERGE_INTERVAL_MS
+    if (!merges) {
+      const previous = snapshot()
+      if (previous) recordHistory(previous)
+    }
+    lastHistoryMerge = mergeKey === undefined ? null : { key: mergeKey, time }
   }
 
   function undo() {
     if (!session.value || !canUndo.value) return
     const current = snapshot()
     const previous = undoStack.value.pop()!
+    lastHistoryMerge = null
     if (current) redoStack.value.push(current)
     applySnapshot(previous)
     scheduleSave()
@@ -755,6 +764,7 @@ export const useEditorStore = defineStore('editor', () => {
     if (!session.value || !canRedo.value) return
     const current = snapshot()
     const next = redoStack.value.pop()!
+    lastHistoryMerge = null
     if (current) undoStack.value.push(current)
     applySnapshot(next)
     scheduleSave()
@@ -789,6 +799,7 @@ export const useEditorStore = defineStore('editor', () => {
     redoStack.value = []
     interactionDepth.value = 0
     interactionStart = null
+    lastHistoryMerge = null
   }
 
   let pluginSaveTimer: ReturnType<typeof setTimeout> | null = null
@@ -1873,7 +1884,7 @@ export const useEditorStore = defineStore('editor', () => {
       return height === track.height ? [] : [{ track, height }]
     })
     if (!changes.length) return
-    pushHistory()
+    pushHistory(`height:${changes.map(({ track }) => track.id).join()}`)
     for (const { track, height } of changes) {
       if (height === undefined) delete track.height
       else track.height = height
@@ -1897,9 +1908,12 @@ export const useEditorStore = defineStore('editor', () => {
     const clip = track?.clips?.find((item) => item.id === clipId)
     if (!track || !clip || clip.locked) return
     const maxDuration = Math.max(0, Number(clip.duration || 0))
-    pushHistory()
-    if (patch.fadeIn !== undefined) clip.fadeIn = clamp(Number(patch.fadeIn || 0), 0, maxDuration)
-    if (patch.fadeOut !== undefined) clip.fadeOut = clamp(Number(patch.fadeOut || 0), 0, maxDuration)
+    const fadeIn = patch.fadeIn === undefined ? clip.fadeIn : clamp(Number(patch.fadeIn || 0), 0, maxDuration)
+    const fadeOut = patch.fadeOut === undefined ? clip.fadeOut : clamp(Number(patch.fadeOut || 0), 0, maxDuration)
+    if (fadeIn === clip.fadeIn && fadeOut === clip.fadeOut) return
+    pushHistory(`fade:${clipId}:${Object.keys(patch).join()}`)
+    clip.fadeIn = fadeIn
+    clip.fadeOut = fadeOut
     syncSingleClipFadeCompatibility(track)
     scheduleSave()
   }
@@ -1927,7 +1941,7 @@ export const useEditorStore = defineStore('editor', () => {
     const nextFadeOut = clamp(original?.fadeOut ?? clip.fadeOut, 0, nextDuration)
     if (nextStart === clip.start && nextOffset === clip.offset && nextDuration === clip.duration
       && nextFadeIn === clip.fadeIn && nextFadeOut === clip.fadeOut) return
-    pushHistory()
+    pushHistory(`timing:${clipId}:${Object.keys(patch).join()}`)
     clip.start = nextStart
     clip.offset = nextOffset
     clip.duration = nextDuration
@@ -2003,7 +2017,7 @@ export const useEditorStore = defineStore('editor', () => {
     }
     if (origin !== destination) moved.color = clipColor(clip, origin)
     const remaining = overwriteClipsInRange(destinationClips, moved.start, moved.duration, () => makeId('clip'), 0)
-    pushHistory()
+    pushHistory(!drop.copy && origin === destination ? `move:${clip.id}` : undefined)
     if (!drop.copy && origin !== destination) {
       replaceTrackClips(origin, origin.clips.filter((item) => item.id !== clip.id))
     }

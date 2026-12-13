@@ -489,3 +489,51 @@ test('splits multiple tracks at one time with one undo and leaves locked clips i
   editor.redo()
   assert.deepEqual(editor.session.tracks.map(track => track.clips.length), [4, 2])
 })
+
+test('undoes every edit back to the opened project', t => {
+  const { editor, clip } = environment(t)
+  const opened = JSON.stringify(editor.session.tracks)
+  for (let index = 0; index < 150; index += 1) editor.setClipMuted('a', clip.id, index % 2 === 0)
+  for (let index = 0; index < 150; index += 1) editor.undo()
+  assert.equal(editor.canUndo, false)
+  assert.equal(JSON.stringify(editor.session.tracks), opened)
+})
+
+test('merges a continuous fade adjustment into one undo step', t => {
+  const { editor, clip } = environment(t)
+  let time = 1000
+  t.mock.method(performance, 'now', () => time)
+  const fadeIn = () => editor.session.tracks[0].clips[0].fadeIn
+  const step = (value, elapsed = 100) => {
+    time += elapsed
+    editor.setClipFades('a', clip.id, { fadeIn: value })
+  }
+
+  step(1)
+  assert.equal(editor.canUndo, false, 'An unchanged fade must not add a history step')
+  for (let value = 1.1; value < 2; value += 0.1) step(value)
+  step(2)
+  step(3, 1000)
+  editor.undo()
+  assert.equal(fadeIn(), 2)
+  step(2.5)
+  editor.undo()
+  assert.equal(fadeIn(), 2, 'A change after undo starts a new step')
+  editor.undo()
+  assert.equal(fadeIn(), 1)
+  assert.equal(editor.canUndo, false)
+})
+
+test('keeps an edit between fade adjustments as its own undo step', t => {
+  const { editor, clip } = environment(t)
+  t.mock.method(performance, 'now', () => 1000)
+  editor.setClipFades('a', clip.id, { fadeIn: 1.5 })
+  editor.setClipMuted('a', clip.id, true)
+  editor.setClipFades('a', clip.id, { fadeIn: 2 })
+  editor.undo()
+  assert.equal(editor.session.tracks[0].clips[0].fadeIn, 1.5)
+  editor.undo()
+  assert.equal(editor.session.tracks[0].clips[0].muted, false)
+  editor.undo()
+  assert.equal(editor.canUndo, false)
+})

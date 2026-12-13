@@ -359,7 +359,7 @@ function beginTrackResize(event: PointerEvent, track: EditorTrack) {
 function updateTrackResize(event: PointerEvent, track: EditorTrack) {
   if (trackResize?.trackId !== track.id) return
   const height = clampTrackHeight(track, trackResize.startHeight + event.clientY - trackResize.startY)
-  if (height !== rowHeight(track) || track.height === undefined) emit('setTrackHeights', { [track.id]: height })
+  if (height !== rowHeight(track)) emit('setTrackHeights', { [track.id]: height })
 }
 
 function finishTrackResize() {
