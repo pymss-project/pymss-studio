@@ -56,6 +56,7 @@ import { SEPARATE_MODEL_PAGE_SIZES } from '@/utils/pagination'
 import { audioTrackLanguageLabel } from '@/utils/audioTracks'
 import AppBrandMark from '@/components/AppBrandMark.vue'
 import AudioTrackPicker from '@/components/AudioTrackPicker.vue'
+import SeparationQueuePopover from '@/components/SeparationQueuePopover.vue'
 import ModelCategorySelect from '@/components/ModelCategorySelect.vue'
 import ModelPreparationPanel from '@/components/ModelPreparationPanel.vue'
 import TaskRecoveryActions from '@/components/TaskRecoveryActions.vue'
@@ -294,10 +295,8 @@ const showModelNoteEditor = ref(false)
 const noteEditorModel = ref<ModelEntry | null>(null)
 const noteDraft = ref('')
 const showWorkflowMetaEditor = ref(false)
-const showQueueModal = ref(false)
-const queueScope = ref<'session' | 'no-results'>('session')
+const showQueuePopover = ref(false)
 const removingRunRecords = ref(false)
-watch(showQueueModal, show => { if (!show) queueScope.value = 'session' })
 const workflowMetaEditor = ref<WorkflowEntry | null>(null)
 const workflowMetaCurrent = computed(() => workflows.value.find(item => item.id === workflowMetaEditor.value?.id))
 const workflowNameDraft = ref('')
@@ -1029,14 +1028,13 @@ const recentFailedJobs = computed(() => separationSessionJobs.value
 const cancelledSessionJobs = computed(() => separationSessionJobs.value
   .filter(job => job.status === 'cancelled')
   .sort((left, right) => right.updatedAt - left.updatedAt))
-const queueJobs = computed(() => queueScope.value === 'no-results' ? noResultSeparationJobs.value : [
+const queueJobs = computed(() => [
   ...backgroundRunningJobs.value,
   ...backgroundQueuedJobs.value,
   ...recentFailedJobs.value,
   ...completedSessionJobs.value,
   ...cancelledSessionJobs.value,
 ])
-const finishedSessionJobCount = computed(() => recentFailedJobs.value.length + completedSessionJobs.value.length + cancelledSessionJobs.value.length)
 const hasQueueEntries = computed(() => queueJobs.value.length > 0 || noResultSeparationJobs.value.length > 0)
 const focusedJob = computed(() => separationJobs.value.find(job => job.id === focusedSeparationJobId.value) || null)
 const currentJob = computed(() => composingNewJob.value ? null : (focusedJob.value || newestRunningJob.value))
@@ -2151,7 +2149,7 @@ function focusQueueJob(target: SeparationJob) {
   if (!isSeparationJob(target)) return false
   composingNewJob.value = false
   focusedSeparationJobId.value = target.id
-  showQueueModal.value = false
+  showQueuePopover.value = false
   return true
 }
 
@@ -2230,6 +2228,24 @@ function requestCancelQueueJob(job: SeparationJob) {
     onPositiveClick: () => cancelQueueJob(job),
   })
 }
+
+/** The queue is reachable from every stage; only the visible stage renders it. */
+const queuePopover = computed(() => ({
+  show: showQueuePopover.value,
+  jobs: queueJobs.value,
+  noResultJobs: noResultSeparationJobs.value,
+  cancellingId: cancellingQueueJobId.value,
+  removingRecords: removingRunRecords.value,
+  inputSummary: queueJobInputSummary,
+  statusLabel,
+  'onUpdate:show': (show: boolean) => { showQueuePopover.value = show },
+  onOpen: focusQueueJob,
+  onLogs: viewQueueJobLogs,
+  onCancel: requestCancelQueueJob,
+  onDismiss: dismissQueueJob,
+  onClearFinished: clearFinishedQueueJobs,
+  onRemoveRecords: removeSeparationRunRecords,
+}))
 
 function goToResults() {
   router.push('/results')
@@ -2332,7 +2348,7 @@ async function retryFailedBatch() {
     if (result.errors.length) message.error(t('taskRecovery.retryFailedCount', {
       count: result.errors.length, detail: result.errors[0]!.message,
     }))
-    if (result.tasks.length) { stopAllPreviewAudio(); showQueueModal.value = true }
+    if (result.tasks.length) { stopAllPreviewAudio(); showQueuePopover.value = true }
   } finally { retryingFailed.value = false }
 }
 </script>
@@ -2577,9 +2593,7 @@ async function retryFailedBatch() {
                   {{ statusLabel(currentTask.status) }}
                 </span>
                 <div class="stage-hero__top-actions">
-                  <n-button text size="small" data-guide="task-queue" @click="showQueueModal = true">
-                    {{ t('separate.batchQueue') }} ({{ queueJobs.length }})
-                  </n-button>
+                  <SeparationQueuePopover v-bind="queuePopover" text />
                   <n-button text size="small" :disabled="!currentTask.logs.length" @click="openCurrentLogs">
                     <template #icon><n-icon :component="TerminalOutline" /></template>
                     {{ t('tasks.logs') }}
@@ -2644,9 +2658,7 @@ async function retryFailedBatch() {
                   {{ statusLabel(currentTask.status) }}
                 </span>
                 <div class="stage-hero__top-actions">
-                  <n-button v-if="hasQueueEntries" text size="small" data-guide="task-queue" @click="showQueueModal = true">
-                    {{ t('separate.batchQueue') }} ({{ queueJobs.length }})
-                  </n-button>
+                  <SeparationQueuePopover v-if="hasQueueEntries" v-bind="queuePopover" text />
                   <n-button v-if="taskPanelState !== 'done' && currentTask.logs.length" text size="small" @click="openCurrentLogs">
                     <template #icon><n-icon :component="TerminalOutline" /></template>
                     {{ t('tasks.logs') }}
@@ -2778,11 +2790,7 @@ async function retryFailedBatch() {
                   <n-radio-button :value="false">{{ t('separate.singleModelMode') }}</n-radio-button>
                   <n-radio-button :value="true">{{ t('separate.ensembleMode') }}</n-radio-button>
                 </n-radio-group>
-                <n-button class="stage-head__queue" size="small" secondary data-guide="task-queue" @click="showQueueModal = true">
-                  <template #icon><n-icon :component="ListOutline" /></template>
-                  {{ t('separate.batchQueue') }}
-                  <span class="stage-head__queue-count" :class="{ 'stage-head__queue-count--active': hasQueueEntries }">{{ queueJobs.length }}</span>
-                </n-button>
+                <SeparationQueuePopover v-bind="queuePopover" />
               </div>
             </div>
 
@@ -3321,89 +3329,6 @@ async function retryFailedBatch() {
         </template>
       </n-card>
     </n-modal>
-    <n-modal v-model:show="showQueueModal" style="width:var(--modal-width-md)">
-      <n-card :aria-label="t('separate.batchQueue')"
-        class="batch-queue-modal"
-        :title="t('separate.batchQueue')"
-        :bordered="false"
-        closable
-        role="dialog"
-        aria-modal="true"
-        @close="showQueueModal = false"
-      >
-        <template #header-extra>
-          <n-button
-            v-if="queueScope === 'session' && finishedSessionJobCount"
-            size="small"
-            quaternary
-            @click="clearFinishedQueueJobs"
-          >
-            {{ t('separate.clearFinishedTasks') }}
-          </n-button>
-          <n-button v-else-if="queueScope === 'no-results' && noResultSeparationJobs.length" size="small" quaternary type="error"
-            :loading="removingRunRecords" :disabled="removingRunRecords" @click="removeSeparationRunRecords(noResultSeparationJobs)">
-            {{ t('separate.clearNoResultHistory') }}
-          </n-button>
-        </template>
-        <n-radio-group v-model:value="queueScope" size="small" class="batch-queue-scopes">
-          <n-radio-button value="session">{{ t('separate.queueCurrent') }}</n-radio-button>
-          <n-radio-button value="no-results">{{ t('separate.queueNoResultHistory') }} · {{ noResultSeparationJobs.length }}</n-radio-button>
-        </n-radio-group>
-        <div v-if="queueJobs.length" class="batch-queue-list">
-          <article
-            v-for="job in queueJobs"
-            :key="job.id"
-            class="batch-queue-row"
-            :class="`batch-queue-row--${job.status}`"
-          >
-            <button type="button" class="batch-queue-row__main" @click="focusQueueJob(job)">
-              <span class="batch-queue-row__status">
-                <i></i>
-                {{ statusLabel(job.status) }}
-              </span>
-              <strong>{{ job.model }}</strong>
-              <span class="batch-queue-row__input" :title="job.primary.input">{{ queueJobInputSummary(job) }}</span>
-              <n-progress :aria-label="job.model + ' · ' + queueJobInputSummary(job)" :aria-valuetext="`${Math.round(job.progress)}% · ${statusLabel(job.status)}`"
-                type="line"
-                :percentage="job.progress"
-                :show-indicator="false"
-                :height="5"
-                :border-radius="3"
-              />
-            </button>
-            <div class="batch-queue-row__meta">
-              <span>{{ job.inputCount }} {{ t('separate.queueFileUnit') }}</span>
-              <div class="batch-queue-row__actions">
-                <template v-if="['done', 'failed', 'cancelled'].includes(job.status)">
-                  <n-button size="small" secondary @click="job.status === 'failed' ? viewQueueJobLogs(job) : focusQueueJob(job)">
-                    {{ job.status === 'failed' ? t('tasks.logs') : t('separate.viewTaskDetails') }}
-                  </n-button>
-                  <n-button v-if="isNoResultSeparationJob(job)" size="small" quaternary type="error"
-                    :loading="removingRunRecords" :disabled="removingRunRecords" @click="removeSeparationRunRecords([job])">
-                    {{ t('workbench.removeRun') }}
-                  </n-button>
-                  <n-button v-else size="small" quaternary @click="dismissQueueJob(job)">
-                    {{ t('common.remove') }}
-                  </n-button>
-                </template>
-                <n-button
-                  v-else
-                  size="small"
-                  tertiary
-                  type="error"
-                  :loading="cancellingQueueJobId === job.id"
-                  :disabled="Boolean(cancellingQueueJobId)"
-                  @click="requestCancelQueueJob(job)"
-                >
-                  {{ t('tasks.cancelAction') }}
-                </n-button>
-              </div>
-            </div>
-          </article>
-        </div>
-        <n-empty v-else :description="t(queueScope === 'no-results' ? 'separate.queueNoResultEmpty' : 'separate.queueEmpty')" />
-      </n-card>
-    </n-modal>
     <n-modal v-model:show="showLogModal" style="width:var(--modal-width-lg)">
       <n-card :aria-label="currentTask ? `${currentTaskFileName} - ${t('tasks.logs')}` : t('tasks.logs')"
         class="task-log-modal"
@@ -3471,7 +3396,6 @@ async function retryFailedBatch() {
   .task-log-progress__rail > span { animation: none; transition: none; }
 }
 
-.batch-queue-scopes { margin-bottom: 14px; }
 /* ============ Workstation shell ============ */
 .separate-page {
   max-width: var(--page-max-width);
@@ -4774,10 +4698,6 @@ async function retryFailedBatch() {
   gap: 12px;
 }
 
-.stage-head__queue {
-  flex: 0 0 auto;
-}
-
 .stage-head__controls {
   flex: 0 0 auto;
   display: flex;
@@ -4785,25 +4705,6 @@ async function retryFailedBatch() {
   justify-content: flex-end;
   gap: 8px;
   margin-left: auto;
-}
-
-.stage-head__queue-count {
-  min-width: 20px;
-  height: 20px;
-  display: inline-grid;
-  place-items: center;
-  margin-left: 3px;
-  padding: 0 6px;
-  border-radius: 999px;
-  color: var(--on-surface-muted);
-  background: color-mix(in srgb, var(--outline) 42%, transparent);
-  font-size: 10px;
-  font-variant-numeric: tabular-nums;
-}
-
-.stage-head__queue-count--active {
-  color: var(--primary-strong);
-  background: var(--primary-soft);
 }
 
 .stage-hero__top-actions {
@@ -5137,80 +5038,6 @@ async function retryFailedBatch() {
 .stage-actions__primary { min-width: 150px; font-weight: 600; }
 .stage-view--running .stage-actions { justify-content: flex-end; }
 
-
-.batch-queue-list {
-  display: grid;
-  gap: 9px;
-  max-height: min(64vh, 560px);
-  overflow: auto;
-  padding-right: 2px;
-}
-
-.batch-queue-row {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
-  align-items: center;
-  gap: 14px;
-  padding: 11px 12px;
-  border: 1px solid color-mix(in srgb, var(--outline) 76%, transparent);
-  border-radius: 13px;
-  background: color-mix(in srgb, var(--surface-2) 36%, transparent);
-}
-
-.batch-queue-row__main {
-  min-width: 0;
-  display: grid;
-  grid-template-columns: auto minmax(0, 1fr);
-  align-items: center;
-  gap: 4px 10px;
-  padding: 0;
-  border: 0;
-  background: transparent;
-  color: inherit;
-  text-align: left;
-  cursor: pointer;
-}
-
-.batch-queue-row__main:focus-visible {
-  outline: 2px solid var(--primary);
-  outline-offset: 4px;
-  border-radius: 6px;
-}
-
-.batch-queue-row__status {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  color: var(--on-surface-muted);
-  font-size: 11px;
-  white-space: nowrap;
-}
-
-.batch-queue-row__status i {
-  width: 7px;
-  height: 7px;
-  border-radius: 999px;
-  background: var(--primary);
-}
-
-.batch-queue-row--queued .batch-queue-row__status i { background: var(--on-surface-muted); }
-.batch-queue-row--failed { border-color: color-mix(in srgb, var(--danger) 36%, var(--outline)); }
-.batch-queue-row--failed .batch-queue-row__status { color: var(--danger); }
-.batch-queue-row--failed .batch-queue-row__status i { background: var(--danger); }
-.batch-queue-row__main strong { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; }
-.batch-queue-row__input { grid-column: 1 / -1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--on-surface-muted); font-size: 11px; }
-.batch-queue-row__main :deep(.n-progress) { grid-column: 1 / -1; }
-
-.batch-queue-row__meta {
-  display: grid;
-  justify-items: end;
-  gap: 7px;
-  color: var(--on-surface-muted);
-  font-size: 11px;
-  white-space: nowrap;
-}
-
-.batch-queue-row__actions { display: flex; align-items: center; justify-content: flex-end; gap: 6px; }
 
 
 .naming-modal {
@@ -5575,11 +5402,8 @@ async function retryFailedBatch() {
 }
 
 @media (max-width: 640px) {
-  .batch-queue-row { grid-template-columns: minmax(0, 1fr); }
-  .batch-queue-row__meta { grid-template-columns: 1fr auto; align-items: center; justify-items: start; }
   .stage-head { align-items: flex-start; flex-direction: column; }
   .stage-head__controls { width: 100%; margin-left: 0; }
-  .stage-head__queue { flex: 1 1 auto; }
   .model-mode-control { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .model-mode-control__tab { min-width: 0; }
   .console-topbar {

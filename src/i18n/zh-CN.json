@@ -207,7 +207,6 @@
     "queueFileUnit": "个文件",
     "queueEmpty": "本次启动尚未创建分离任务",
     "clearFinishedTasks": "清空已结束",
-    "viewTaskDetails": "查看详情",
     "cancelBatchTitle": "取消任务",
     "cancelBatchHint": "确定取消“{name}”中所有未完成的分离项？",
     "newSeparation": "新建分离",

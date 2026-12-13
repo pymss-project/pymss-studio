@@ -207,7 +207,6 @@
     "queueFileUnit": "files",
     "queueEmpty": "No separation tasks have been created in this session",
     "clearFinishedTasks": "Clear Finished",
-    "viewTaskDetails": "View Details",
     "cancelBatchTitle": "Cancel Task",
     "cancelBatchHint": "Cancel every unfinished separation item in “{name}”?",
     "newSeparation": "New Separation",
