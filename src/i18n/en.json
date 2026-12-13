@@ -205,7 +205,7 @@
     "batchQueue": "Task Queue",
     "queueBatchInputs": "{count} files · {name} and others",
     "queueFileUnit": "files",
-    "queueEmpty": "No separation tasks have been created in this session",
+    "queueEmpty": "No separation tasks",
     "clearFinishedTasks": "Clear Finished",
     "cancelBatchTitle": "Cancel Task",
     "cancelBatchHint": "Cancel every unfinished separation item in “{name}”?",

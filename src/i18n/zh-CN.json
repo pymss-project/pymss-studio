@@ -205,7 +205,7 @@
     "batchQueue": "任务队列",
     "queueBatchInputs": "{count} 个文件 · {name} 等",
     "queueFileUnit": "个文件",
-    "queueEmpty": "本次启动尚未创建分离任务",
+    "queueEmpty": "暂无分离任务",
     "clearFinishedTasks": "清空已结束",
     "cancelBatchTitle": "取消任务",
     "cancelBatchHint": "确定取消“{name}”中所有未完成的分离项？",

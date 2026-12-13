@@ -1035,7 +1035,6 @@ const queueJobs = computed(() => [
   ...completedSessionJobs.value,
   ...cancelledSessionJobs.value,
 ])
-const hasQueueEntries = computed(() => queueJobs.value.length > 0 || noResultSeparationJobs.value.length > 0)
 const focusedJob = computed(() => separationJobs.value.find(job => job.id === focusedSeparationJobId.value) || null)
 const currentJob = computed(() => composingNewJob.value ? null : (focusedJob.value || newestRunningJob.value))
 const focusedBatchTasks = computed(() => currentJob.value?.tasks || [])
@@ -2221,7 +2220,7 @@ function requestCancelQueueJob(job: SeparationJob) {
   if (!isSeparationJob(job)) return
   dialog.warning({
     title: t('separate.cancelBatchTitle'),
-    content: t('separate.cancelBatchHint', { name: job.model }),
+    content: t('separate.cancelBatchHint', { name: queueJobInputSummary(job) }),
     positiveText: t('tasks.cancelAction'),
     negativeText: t('common.cancel'),
     positiveButtonProps: { type: 'error' },
@@ -2658,7 +2657,7 @@ async function retryFailedBatch() {
                   {{ statusLabel(currentTask.status) }}
                 </span>
                 <div class="stage-hero__top-actions">
-                  <SeparationQueuePopover v-if="hasQueueEntries" v-bind="queuePopover" text />
+                  <SeparationQueuePopover v-bind="queuePopover" text />
                   <n-button v-if="taskPanelState !== 'done' && currentTask.logs.length" text size="small" @click="openCurrentLogs">
                     <template #icon><n-icon :component="TerminalOutline" /></template>
                     {{ t('tasks.logs') }}
@@ -2704,7 +2703,13 @@ async function retryFailedBatch() {
                           <strong :title="output.path">{{ getFileName(output.path) }}</strong>
                           <small :title="output.path">{{ output.stem }}</small>
                         </div>
-                        <n-button circle secondary size="small" @click="toggleOutputPlayback(output)">
+                        <n-button
+                          circle
+                          secondary
+                          size="small"
+                          :aria-label="`${playingOutputPath === output.path ? t('common.pause') : t('workbench.playAudio')} · ${getFileName(output.path)}`"
+                          @click="toggleOutputPlayback(output)"
+                        >
                           <template #icon>
                             <n-icon :component="playingOutputPath === output.path ? PauseOutline : PlayOutline" />
                           </template>
@@ -2969,7 +2974,7 @@ async function retryFailedBatch() {
                   <n-button class="workflow-target-info" quaternary circle size="small" :aria-label="`${t('workflows.viewFullDescription')} · ${item.name}`" :title="t('workflows.viewFullDescription')" @click.stop="openWorkflowDescription(item)"><template #icon><n-icon :component="InformationCircleOutline" /></template></n-button>
                   </div>
                 </div>
-                <div v-else-if="workflowSearch.trim()" class="stage-empty">
+                <div v-else-if="workflows.length" class="stage-empty">
                   <div class="stage-empty__glyph"><n-icon :component="SearchOutline" /></div>
                   <strong>{{ t('workflows.noMatchTitle') }}</strong>
                   <p>{{ t('workflows.noMatchHint') }}</p>

@@ -89,6 +89,11 @@ watch(() => props.show, show => {
   showingNoResults.value = false
   if (show) void nextTick(() => panel.value?.focus({ preventScroll: true }))
 })
+
+// Removing entries also removes the focused button; keep keyboard focus inside the panel.
+watch(() => visibleJobs.value.length, () => {
+  if (props.show && document.activeElement === document.body) panel.value?.focus({ preventScroll: true })
+}, { flush: 'post' })
 </script>
 
 <template>
