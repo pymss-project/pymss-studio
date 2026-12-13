@@ -37,6 +37,7 @@ mod studio_cli;
 mod terminal;
 mod update_manager;
 mod update_sources;
+mod window_state;
 mod workflow_editors;
 
 use state::AppState;
@@ -103,10 +104,12 @@ fn main() {
             if !cfg!(target_os = "macos") {
                 let _ = window.set_decorations(false);
             }
+            window_state::restore(&window);
             let _ = window.show();
             let _ = window.set_focus();
         })
         .on_window_event(|window, event| {
+            if matches!(event, tauri::WindowEvent::Resized(_)) { window_state::record_resize(window); }
             if matches!(event, tauri::WindowEvent::Destroyed) { session_log::forget_window_diagnostics(window.label()); }
             if matches!(event, tauri::WindowEvent::Destroyed)
                 && (window.label().starts_with("workflow-node-editor")
@@ -127,6 +130,7 @@ fn main() {
         .plugin(tauri_plugin_store::Builder::new().build())
         .manage(commands::plugin_host::PluginHostState::default())
         .manage(AppState::new())
+        .manage(window_state::MainWindowState::default())
         .manage(workflow_editors::WorkflowEditors::default());
 
     #[cfg(all(desktop, not(feature = "vst-lab")))]
@@ -318,6 +322,7 @@ fn main() {
                     .release_window(&label);
             }
             tauri::RunEvent::Exit => {
+                window_state::save(app);
                 app.state::<commands::plugin_host::PluginHostState>().shutdown();
                 python::worker::shutdown_idle_inference();
                 session_log::finish_automatic_reports(app);

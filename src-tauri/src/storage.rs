@@ -188,6 +188,7 @@ fn store_file_name(name: &str) -> AppResult<&'static str> {
         "workflow-state" => Ok("workflows.json"),
         "separate-state" => Ok("separate.json"),
         "update-state" => Ok("update.json"),
+        "window-state" => Ok("window.json"),
         _ => Err(AppError::Worker(format!("unknown app store: {name}"))),
     }
 }
