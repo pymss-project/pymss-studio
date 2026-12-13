@@ -52,7 +52,7 @@ const { t } = useI18n()
 .workflow-result-diagnostics-rows dt, .workflow-result-diagnostics-hint { color: var(--on-surface-muted); }
 .workflow-result-diagnostics-rows dd { margin: 0; }
 .workflow-result-diagnostics-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 14px; margin-top: 12px; }
-.workflow-result-diagnostics-item { padding: 8px 0; border-bottom: 1px solid var(--border); overflow-wrap: anywhere; }
+.workflow-result-diagnostics-item { padding: 8px 0; border-bottom: 1px solid var(--outline); overflow-wrap: anywhere; }
 .workflow-result-diagnostics code { overflow-wrap: anywhere; }
 @media (max-width: 600px) { .workflow-result-diagnostics-rows > div { grid-template-columns: 1fr; gap: 4px; } }
 </style>

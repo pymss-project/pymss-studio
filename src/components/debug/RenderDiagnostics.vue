@@ -43,7 +43,7 @@ const { t } = useI18n()
 
 <style scoped>
 .render-diagnostics { margin-bottom: 16px; }
-.render-diagnostics-window { border-top: 1px solid var(--border); padding: 10px 0; }
+.render-diagnostics-window { border-top: 1px solid var(--outline); padding: 10px 0; }
 .render-diagnostics dl > div { display: grid; grid-template-columns: minmax(120px, 170px) minmax(0, 1fr); gap: 12px; padding: 5px 0; }
 .render-diagnostics dt { color: var(--on-surface-muted); }
 .render-diagnostics dd { margin: 0; }

@@ -42,7 +42,8 @@ onMounted(async () => {
         <p>{{ entry ? t('plugins.workspaceSubtitle', { plugin: entry.view.title || viewId }) : '' }}</p>
       </div>
     </div>
-    <n-alert v-if="!loading && !entry" type="warning">{{ t('plugins.workspaceMissing') }}</n-alert>
+    <n-spin v-if="loading && !entry" />
+    <n-alert v-else-if="!entry" type="warning">{{ t('plugins.workspaceMissing') }}</n-alert>
     <PluginViewHost
       v-if="entry"
       :key="`${pluginMarket.snapshot.value?.pluginsDir}/${pluginName}/${viewId}`"

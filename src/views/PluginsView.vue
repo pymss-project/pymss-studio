@@ -885,7 +885,7 @@ async function requestCancel(id?: string) {
 .plugins-view-toggle { display: inline-flex; flex-shrink: 0; gap: 2px; padding: 2px; border-radius: 8px; background: color-mix(in srgb, var(--surface-2) 60%, transparent); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--outline) 55%, transparent); }
 .plugins-view-toggle button { display: grid; place-items: center; width: 28px; height: 26px; padding: 0; border: 0; border-radius: 6px; background: transparent; color: var(--on-surface-muted); cursor: pointer; font-size: 15px; transition: background 150ms ease, color 150ms ease; }
 .plugins-view-toggle button:hover { color: var(--on-surface); }
-.plugins-view-toggle button.active { background: var(--surface-1); color: var(--primary); box-shadow: 0 1px 2px rgba(0, 0, 0, .12); }
+.plugins-view-toggle button.active { background: var(--segment-active); color: var(--primary); box-shadow: 0 1px 2px rgba(0, 0, 0, .12); }
 .plugins-view-toggle button:focus-visible { outline: 2px solid var(--primary); outline-offset: 2px; }
 .plugins-source-status { color: var(--on-surface-muted); font-size: 11px; }
 .plugin-category-list { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 6px; }

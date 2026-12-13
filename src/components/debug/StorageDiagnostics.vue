@@ -33,7 +33,7 @@ const { t } = useI18n()
 <style scoped>
 .storage-diagnostics { margin-bottom: 16px; }
 .storage-diagnostics-actions { display: flex; flex-wrap: wrap; gap: 8px; }
-.storage-diagnostics-row { border-top: 1px solid var(--border); padding: 10px 0; }
+.storage-diagnostics-row { border-top: 1px solid var(--outline); padding: 10px 0; }
 .storage-diagnostics-row > code { display: block; margin: 6px 0; }
 .storage-diagnostics code { overflow-wrap: anywhere; }
 .storage-diagnostics-row p { margin: 6px 0; color: var(--on-surface-muted); }

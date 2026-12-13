@@ -2969,6 +2969,11 @@ async function retryFailedBatch() {
                   <n-button class="workflow-target-info" quaternary circle size="small" :aria-label="`${t('workflows.viewFullDescription')} · ${item.name}`" :title="t('workflows.viewFullDescription')" @click.stop="openWorkflowDescription(item)"><template #icon><n-icon :component="InformationCircleOutline" /></template></n-button>
                   </div>
                 </div>
+                <div v-else-if="workflowSearch.trim()" class="stage-empty">
+                  <div class="stage-empty__glyph"><n-icon :component="SearchOutline" /></div>
+                  <strong>{{ t('workflows.noMatchTitle') }}</strong>
+                  <p>{{ t('workflows.noMatchHint') }}</p>
+                </div>
                 <div v-else class="stage-empty">
                   <div class="stage-empty__glyph"><n-icon :component="GitNetworkOutline" /></div>
                   <strong>{{ t('separate.workflowEmptyTitle') }}</strong>
@@ -3483,7 +3488,7 @@ async function retryFailedBatch() {
 
 .mode-switch :deep(.n-radio-button--checked) {
   color: var(--on-surface);
-  background: color-mix(in srgb, var(--surface) 70%, var(--surface-1));
+  background: var(--segment-active);
   box-shadow:
     0 1px 2px rgba(0,0,0,0.28),
     inset 0 0 0 1px color-mix(in srgb, var(--primary-border) 40%, transparent);
@@ -3977,7 +3982,7 @@ async function retryFailedBatch() {
 }
 .seg__btn--active {
   color: var(--on-surface);
-  background: color-mix(in srgb, var(--surface) 72%, var(--surface-1));
+  background: var(--segment-active);
   box-shadow:
     0 1px 2px rgba(0,0,0,0.24),
     inset 0 0 0 1px color-mix(in srgb, var(--primary-border) 38%, transparent);
@@ -4257,7 +4262,7 @@ async function retryFailedBatch() {
 }
 
 .view-toggle__button--active {
-  background: var(--surface-1);
+  background: var(--segment-active);
   color: var(--primary);
   box-shadow: 0 1px 2px rgba(15, 23, 42, 0.12);
 }
@@ -4291,7 +4296,7 @@ async function retryFailedBatch() {
 .model-mode-control__tab--active {
   color: var(--on-surface);
   border-color: color-mix(in srgb, var(--primary) 42%, var(--outline));
-  background: var(--surface-1);
+  background: var(--segment-active);
   box-shadow: 0 1px 4px color-mix(in srgb, var(--primary) 12%, transparent);
 }
 

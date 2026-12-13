@@ -2941,9 +2941,6 @@ onMounted(async () => {
             <strong>{{ modelDirMigrationState.message || t('settings.modelDirMigrationPreparing') }}</strong>
             <p>{{ t('settings.modelDirMigrationProgressText', { completed: modelDirMigrationState.completedFiles, total: modelDirMigrationState.totalFiles }) }}</p>
           </div>
-          <n-tag :bordered="false" size="small" :type="modelDirMigrationState.status === 'failed' ? 'error' : modelDirMigrationState.status === 'success' ? 'success' : modelDirMigrationState.status === 'aborted' ? 'default' : modelDirMigrationHasConflict ? 'warning' : 'info'">
-            {{ modelDirMigrationState.status }}
-          </n-tag>
         </div>
 
         <n-progress :aria-label="t('settings.modelDirMigrationTitle')" :aria-valuetext="`${modelDirMigrationProgress}% · ${t('settings.modelDirMigrationProgressText', { completed: modelDirMigrationState.completedFiles, total: modelDirMigrationState.totalFiles })}`"
@@ -3197,12 +3194,9 @@ onMounted(async () => {
 }
 
 .settings-nav-item__copy small {
-  overflow: hidden;
   color: color-mix(in srgb, currentColor 70%, var(--on-surface-muted));
   font-size: 11px;
   line-height: 1.35;
-  text-overflow: ellipsis;
-  white-space: nowrap;
 }
 
 .settings-content {

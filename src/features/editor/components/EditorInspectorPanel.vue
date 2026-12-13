@@ -657,7 +657,7 @@ function updateFades(patch: { fadeIn?: number; fadeOut?: number }) {
   cursor: pointer;
 }
 .editor-inspector__tab:hover:not(:disabled) { color: var(--on-surface); }
-.editor-inspector__tab[aria-selected='true'] { background: var(--surface-1); color: var(--on-surface); font-weight: 600; box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08); }
+.editor-inspector__tab[aria-selected='true'] { background: var(--segment-active); color: var(--on-surface); font-weight: 600; box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08); }
 .editor-inspector__tab:disabled { cursor: default; opacity: 0.45; }
 .editor-inspector__tab:focus-visible { outline: 2px solid var(--primary); outline-offset: -2px; }
 .inspector-channel { display: grid; gap: 10px; }

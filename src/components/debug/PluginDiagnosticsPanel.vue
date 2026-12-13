@@ -71,7 +71,7 @@ function state(loaded: boolean | null) {
 .plugin-diagnostics-paths dd { margin: 0; }
 .plugin-diagnostics-panel code { overflow-wrap: anywhere; }
 .plugin-diagnostics-list { display: grid; gap: 12px; margin-bottom: 12px; }
-.plugin-diagnostics-entry { padding: 10px 0; border-top: 1px solid var(--border); }
+.plugin-diagnostics-entry { padding: 10px 0; border-top: 1px solid var(--outline); }
 .plugin-diagnostics-entry > code { display: block; margin-top: 6px; color: var(--on-surface-muted); }
 .plugin-diagnostics-error { white-space: pre-wrap; color: var(--danger); }
 @media (max-width: 600px) { .plugin-diagnostics-paths > div { grid-template-columns: 1fr; gap: 4px; } }

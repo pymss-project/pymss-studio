@@ -29,7 +29,7 @@ const checks = computed<NetworkCheck[]>(() => props.snapshot?.checks || (['model
 
 <style scoped>
 .network-diagnostics { margin-bottom: 16px; }
-.network-diagnostics-row { padding: 10px 0; border-top: 1px solid var(--border); overflow-wrap: anywhere; }
+.network-diagnostics-row { padding: 10px 0; border-top: 1px solid var(--outline); overflow-wrap: anywhere; }
 .network-diagnostics-row p { margin: 6px 0; color: var(--on-surface-muted); }
 .network-diagnostics-row .network-diagnostics-error { color: var(--danger); white-space: pre-wrap; }
 </style>

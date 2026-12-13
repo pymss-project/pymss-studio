@@ -3102,7 +3102,7 @@ watch(() => route.query.parameters, async value => {
 }
 
 .view-toggle__button--active {
-  background: var(--surface-1);
+  background: var(--segment-active);
   color: var(--primary);
   box-shadow: 0 1px 2px rgba(0, 0, 0, 0.12);
 }
@@ -3429,9 +3429,10 @@ watch(() => route.query.parameters, async value => {
   border-color: color-mix(in srgb, var(--primary) 40%, var(--outline));
 }
 
-.model-card--selected {
-  border-color: color-mix(in srgb, var(--outline-strong) 72%, transparent) !important;
-  background: color-mix(in srgb, var(--surface-2) 58%, var(--surface-1));
+.model-card--selected,
+.model-card--selected:hover {
+  border-color: var(--primary-border) !important;
+  background: color-mix(in srgb, var(--primary-soft) 45%, var(--surface-1));
 }
 
 .model-card--unsupported {
@@ -3447,7 +3448,8 @@ watch(() => route.query.parameters, async value => {
   border-color: var(--outline-strong);
   box-shadow: none;
 }
-.dark-theme .model-card--selected {
+.dark-theme .model-card--selected,
+.dark-theme .model-card--selected:hover {
   border-color: var(--primary-border) !important;
   background: color-mix(in srgb, var(--primary-soft) 45%, var(--surface-1));
 }

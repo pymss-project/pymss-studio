@@ -588,7 +588,7 @@ function handleClose() {
   border-radius: 999px;
   font-size: 11px;
   cursor: pointer;
-  color: var(--on-primary, #fff);
+  color: var(--surface-1);
   background: var(--primary);
   box-shadow: 0 2px 8px rgba(0, 0, 0, 0.24);
   transition: background 160ms ease;

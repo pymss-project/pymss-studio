@@ -614,9 +614,6 @@ onMounted(() => {
             <strong>{{ modelDirMigrationState.message || t('settings.modelDirMigrationPreparing') }}</strong>
             <p>{{ t('settings.modelDirMigrationProgressText', { completed: modelDirMigrationState.completedFiles, total: modelDirMigrationState.totalFiles }) }}</p>
           </div>
-          <n-tag :bordered="false" size="small" :type="modelDirMigrationState.status === 'failed' ? 'error' : modelDirMigrationState.status === 'success' ? 'success' : modelDirMigrationState.status === 'aborted' ? 'default' : modelDirMigrationHasConflict ? 'warning' : 'info'">
-            {{ modelDirMigrationState.status }}
-          </n-tag>
         </div>
 
         <n-progress :aria-label="t('settings.modelDirMigrationTitle')" :aria-valuetext="`${modelDirMigrationProgress}% · ${t('settings.modelDirMigrationProgressText', { completed: modelDirMigrationState.completedFiles, total: modelDirMigrationState.totalFiles })}`"

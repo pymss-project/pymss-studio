@@ -431,12 +431,11 @@ const nextDisabled = computed(() => {
 .cmi-hint {
   margin: 0;
   font-size: 13px;
-  color: var(--text-secondary, #888);
+  color: var(--on-surface-muted);
 }
 
 .cmi-hint--muted {
   font-size: 12px;
-  opacity: 0.8;
 }
 
 .cmi-file-row {
@@ -468,7 +467,7 @@ const nextDisabled = computed(() => {
   font-size: 13px;
   padding: 8px 12px;
   border-radius: 8px;
-  background: var(--fill-2, rgba(128, 128, 128, 0.08));
+  background: var(--surface-2);
 }
 
 .cmi-suggestions {
@@ -484,7 +483,8 @@ const nextDisabled = computed(() => {
   align-items: flex-start;
   padding: 10px 12px;
   border-radius: 8px;
-  border: 1px solid var(--border-color, rgba(128, 128, 128, 0.25));
+  border: 1px solid var(--outline-strong);
+  color: var(--on-surface);
   background: transparent;
   cursor: pointer;
   text-align: left;
@@ -492,12 +492,12 @@ const nextDisabled = computed(() => {
 }
 
 .cmi-suggestion:hover {
-  background: var(--fill-2, rgba(128, 128, 128, 0.08));
+  background: var(--surface-2);
 }
 
 .cmi-suggestion--active {
-  border-color: var(--primary-color, #63e2b7);
-  background: var(--fill-2, rgba(128, 128, 128, 0.08));
+  border-color: var(--primary);
+  background: var(--primary-soft);
 }
 
 .cmi-suggestion__type {
@@ -507,7 +507,7 @@ const nextDisabled = computed(() => {
 
 .cmi-suggestion__basis {
   font-size: 12px;
-  color: var(--text-secondary, #888);
+  color: var(--on-surface-muted);
 }
 
 .cmi-field {
@@ -526,17 +526,17 @@ const nextDisabled = computed(() => {
 
 .cmi-required {
   font-size: 11px;
-  color: var(--error-color, #e88080);
+  color: var(--danger);
 }
 
 .cmi-optional {
   font-size: 11px;
-  color: var(--text-secondary, #888);
+  color: var(--on-surface-muted);
 }
 
 .cmi-error {
   font-size: 12px;
-  color: var(--error-color, #e88080);
+  color: var(--danger);
 }
 
 .cmi-radio-title {
@@ -548,7 +548,7 @@ const nextDisabled = computed(() => {
 .cmi-radio-desc {
   display: block;
   font-size: 12px;
-  color: var(--text-secondary, #888);
+  color: var(--on-surface-muted);
 }
 
 .cmi-toggle-row {

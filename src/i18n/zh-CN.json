@@ -2061,6 +2061,8 @@
   "workflows": {
     "title": "工作流库",
     "subtitle": "简易工作流与高级工作流",
+    "noMatchTitle": "未找到匹配的工作流",
+    "noMatchHint": "请调整搜索关键词或清空筛选条件。",
     "newWorkflow": "新建工作流",
     "createTypeTitle": "选择工作流类型",
     "createTypeDescription": "简易工作流与高级工作流采用独立格式",

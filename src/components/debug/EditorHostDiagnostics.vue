@@ -48,7 +48,7 @@ function state(value: unknown) { const key = `debugBusiness.hostState.${String(v
 <style scoped>
 .editor-host-diagnostics { margin-bottom: 16px; }
 .editor-host-diagnostics-hint, .editor-host-diagnostics-rows dt { color: var(--on-surface-muted); }
-.editor-host-diagnostics-window { border-top: 1px solid var(--border); padding: 12px 0; }
+.editor-host-diagnostics-window { border-top: 1px solid var(--outline); padding: 12px 0; }
 .editor-host-diagnostics-window > code { display: block; margin-top: 6px; }
 .editor-host-diagnostics code, .editor-host-diagnostics pre { overflow-wrap: anywhere; white-space: pre-wrap; }
 .editor-host-diagnostics-rows > div { display: grid; grid-template-columns: 150px minmax(0, 1fr); gap: 12px; padding: 5px 0; }

@@ -42,7 +42,6 @@ import {
   type SimpleWorkflowReasonCode,
 } from '@/utils/workflowSimple'
 import { WorkflowEditorInUseError } from '@/utils/workflowEditorState'
-import { themeIsDark } from '@/utils/theme'
 import { formatDateTime, formatRecentTime } from '@/utils/time'
 import { hasInvalidSimpleStructure, isGraphWorkflowDefinition, isSimpleWorkflowDefinition } from '@/workflows/formats'
 import { litegraphToComfy } from '@/litegraph/graphAdapter'
@@ -1033,8 +1032,7 @@ watch([() => selectedWorkflow.value?.id, () => selectedWorkflow.value?.name], ()
         </n-button>
         <n-button
           class="workflow-create-button"
-          :type="themeIsDark ? 'default' : 'primary'"
-          :secondary="themeIsDark"
+          type="primary"
           :disabled="isAnyEditorOpen"
           @click="openWorkflowCreateChooser"
         >
@@ -1107,11 +1105,16 @@ watch([() => selectedWorkflow.value?.id, () => selectedWorkflow.value?.name], ()
               </button>
             </section>
           </div>
+          <div v-else-if="workflows.length" class="wf-empty">
+            <n-icon :component="SearchOutline" />
+            <strong>{{ t('workflows.noMatchTitle') }}</strong>
+            <span>{{ t('workflows.noMatchHint') }}</span>
+          </div>
           <div v-else class="wf-empty">
             <n-icon :component="GitNetworkOutline" />
             <strong>{{ t('workflows.emptyTitle') }}</strong>
             <span>{{ t('workflows.emptyDesc') }}</span>
-            <n-button class="workflow-create-button" :type="themeIsDark ? 'default' : 'primary'" :secondary="themeIsDark" size="small" @click="openWorkflowCreateChooser">
+            <n-button class="workflow-create-button" type="primary" size="small" @click="openWorkflowCreateChooser">
               <span class="workflow-create-button__mark" aria-hidden="true" />
               {{ t('workflows.newWorkflow') }}
             </n-button>
@@ -1506,7 +1509,7 @@ watch([() => selectedWorkflow.value?.id, () => selectedWorkflow.value?.name], ()
 
 .wf-type-filter button.active {
   color: var(--on-surface);
-  background: color-mix(in srgb, var(--surface-1) 92%, transparent);
+  background: var(--segment-active);
   box-shadow: 0 2px 8px color-mix(in srgb, var(--primary) 10%, transparent);
 }
 
@@ -1938,12 +1941,12 @@ watch([() => selectedWorkflow.value?.id, () => selectedWorkflow.value?.name], ()
 }
 
 .wf-status--ok {
-  color: color-mix(in srgb, var(--success) 82%, white 6%);
+  color: color-mix(in srgb, var(--success) 75%, var(--on-surface));
   background: color-mix(in srgb, var(--success) 15%, transparent);
 }
 
 .wf-status--warn {
-  color: color-mix(in srgb, var(--warning) 84%, white 6%);
+  color: color-mix(in srgb, var(--warning) 70%, var(--on-surface));
   background: color-mix(in srgb, var(--warning) 15%, transparent);
 }
 
@@ -1998,7 +2001,7 @@ watch([() => selectedWorkflow.value?.id, () => selectedWorkflow.value?.name], ()
   flex: 0 0 auto;
   padding: 1px 7px;
   border-radius: 999px;
-  color: color-mix(in srgb, var(--warning) 86%, white 6%);
+  color: color-mix(in srgb, var(--warning) 70%, var(--on-surface));
   background: color-mix(in srgb, var(--warning) 18%, transparent);
   font-size: 10px;
   font-weight: 700;
@@ -2090,7 +2093,7 @@ watch([() => selectedWorkflow.value?.id, () => selectedWorkflow.value?.name], ()
   border-radius: 12px;
   border: 1px solid color-mix(in srgb, var(--warning) 48%, var(--outline));
   background: color-mix(in srgb, var(--warning) 12%, transparent);
-  color: color-mix(in srgb, var(--warning) 84%, white 8%);
+  color: color-mix(in srgb, var(--warning) 70%, var(--on-surface));
   font-size: 12px;
   line-height: 1.5;
 }

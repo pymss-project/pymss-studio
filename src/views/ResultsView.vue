@@ -1098,7 +1098,7 @@ function formatDurationMs(value: number | undefined) {
 
 .result-row__selection-marker--checked {
   border-color: var(--primary-strong);
-  color: var(--on-primary, #fff);
+  color: var(--surface-1);
   background: var(--primary-strong);
 }
 
@@ -1269,7 +1269,7 @@ function formatDurationMs(value: number | undefined) {
 }
 
 .node-value-line__header {
-  color: var(--text-muted, #969eae);
+  color: var(--on-surface-muted);
   font-size: 12px;
   margin: 4px 0 2px;
 }
@@ -1283,7 +1283,7 @@ function formatDurationMs(value: number | undefined) {
 }
 
 .node-value-line__label {
-  color: var(--text-muted, #969eae);
+  color: var(--on-surface-muted);
   min-width: 120px;
 }
 
@@ -1323,7 +1323,7 @@ function formatDurationMs(value: number | undefined) {
   font-size: 13px;
 }
 
-@media (max-width: 980px) {
+@media (max-width: 860px) {
   .results-toolbar {
     grid-template-columns: 1fr;
   }

@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { darkTheme } from 'naive-ui'
+import { darkTheme, enUS, zhCN } from 'naive-ui'
 import { useI18n } from 'vue-i18n'
 import TitleBar from '@/components/TitleBar.vue'
 import SideNav from '@/components/SideNav.vue'
@@ -16,7 +16,7 @@ const settings = useSettingsStore()
 const guide = useBeginnerGuideStore()
 const route = useRoute()
 const router = useRouter()
-const { t } = useI18n()
+const { t, locale } = useI18n()
 const theme = computed(() => { void themeIsDark.value; return getThemeOverrides(settings.themeMode, settings.themeAccent) })
 const popup = computed(() => ['/editor', '/workflow-simple-editor', '/workflow-node-editor'].includes(route.path))
 function closePopup() {
@@ -45,7 +45,7 @@ onBeforeUnmount(() => { stopRouteTracking(); props.runtime.dispose() })
 </script>
 
 <template>
-  <n-config-provider :theme="themeIsDark ? darkTheme : null" :theme-overrides="theme">
+  <n-config-provider :theme="themeIsDark ? darkTheme : null" :theme-overrides="theme" :locale="locale.startsWith('zh') ? zhCN : enUS">
     <n-notification-provider><n-message-provider><n-dialog-provider>
       <div class="app-shell no-animations" :class="{ 'app-shell--native-titlebar': runtime.runtimeInfo.platform === 'darwin' }">
         <div class="app-backdrop" />

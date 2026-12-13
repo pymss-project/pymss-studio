@@ -2061,6 +2061,8 @@
   "workflows": {
     "title": "Workflow Library",
     "subtitle": "Simple and advanced workflows",
+    "noMatchTitle": "No matching workflows",
+    "noMatchHint": "Change the search keywords or clear the filters.",
     "newWorkflow": "New Workflow",
     "createTypeTitle": "Choose Workflow Type",
     "createTypeDescription": "Simple and advanced workflows use separate formats",
