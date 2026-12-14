@@ -735,11 +735,8 @@ function finishClipPointer(event: PointerEvent) {
   const active = clipEditState
   if (!active || event.pointerId !== active.pointerId) return
   const canCommit = event.type === 'pointerup' && !props.editingDisabled
-  const clickedClip = canCommit && active.mode === 'move' && !active.begun
-  const clickTime = clickedClip ? clipPointerTime(active.clip, event.clientX, active.captureTarget) : null
   const drop = canCommit && clipMoveActive.value ? clipDropAt(event, active) : null
   clearClipPointer(!canCommit)
-  if (clickTime !== null) emit('seek', clickTime)
   if (drop) emit('dropClip', drop)
 }
 
@@ -1138,7 +1135,7 @@ defineExpose({
             />
           </div>
 
-          <div class="track-row__lane" :data-clip-lane="track.id" @click="seekFromEvent">
+          <div class="track-row__lane" :data-clip-lane="track.id">
             <div class="track-wave" :style="{ width: `${laneWidth}px`, '--track-color': track.color || '#7aa2ff' }">
               <div
                 v-for="clip in clipsForTrack(track)"

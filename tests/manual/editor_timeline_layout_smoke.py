@@ -41,6 +41,25 @@ with sync_playwright() as playwright:
         }""")
         assert len(result['sizes']) == 1 and not result['errors'] and result['fits'], result
 
+        # Only the time ruler moves the playhead; clicking a clip or an empty lane selects the track.
+        playhead = scroll.locator('.global-playhead')
+        ruler = scroll.locator('.ruler__track').bounding_box()
+        page.mouse.click(ruler['x'] + 120, ruler['y'] + ruler['height'] / 2)
+        page.wait_for_timeout(100)
+        position = playhead.bounding_box()['x']
+        assert abs(position - (ruler['x'] + 120)) <= 2, 'Clicking the ruler did not move the playhead'
+        for row in (scroll.locator('.track-row').first, scroll.locator('.track-row').last):
+            box = row.locator('.track-wave__clip').first.bounding_box()
+            page.mouse.click(box['x'] + box['width'] * 0.6, box['y'] + box['height'] / 2)
+            page.wait_for_timeout(100)
+            assert 'track-row--selected' in row.get_attribute('class'), 'Clicking a clip did not select its track'
+            assert row.locator('.track-wave__selection').count() == 1, 'Clicking a clip did not select it'
+            assert playhead.bounding_box()['x'] == position, 'Clicking a clip moved the playhead'
+        lane = scroll.locator('.track-row').first.locator('.track-row__lane').bounding_box()
+        page.mouse.click(lane['x'] + 200, lane['y'] + 1)
+        page.wait_for_timeout(100)
+        assert playhead.bounding_box()['x'] == position, 'Clicking an empty lane moved the playhead'
+
         handle = scroll.locator('.track-row__resize').last
         height = int(handle.get_attribute('aria-valuenow'))
         clip = scroll.locator('.track-row').last.locator('.track-wave__clip')
