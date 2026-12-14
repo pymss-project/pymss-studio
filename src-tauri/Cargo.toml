@@ -79,3 +79,8 @@ debug = 1
 
 [profile.dev.package."*"]
 debug = 0
+
+# Unoptimized audio processing cannot keep up with playback.
+[profile.dev.package.pymss-audio-host]
+debug = 0
+opt-level = 2

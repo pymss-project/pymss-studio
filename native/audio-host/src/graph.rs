@@ -1,4 +1,5 @@
 use crate::plugins::HostedPlugin;
+use crate::time_stretch::TimeStretch;
 use crate::timeline::{PluginSlot, PreparedMixUpdate, SessionSpec, Timeline, monitor_mask};
 use base64::Engine;
 use soundcraft_dsp::{PluginEditor, PluginStateReader, Transport};
@@ -195,6 +196,12 @@ impl Slot {
     }
 }
 
+struct Stretch {
+    dsp: TimeStretch,
+    /// Next timeline frame to read.
+    source: u64,
+}
+
 pub(crate) struct Graph {
     pub spec: SessionSpec,
     pub sample_rate: u32,
@@ -205,6 +212,11 @@ pub(crate) struct Graph {
     pub tail_limited: bool,
     pub unavailable_plugins: Vec<UnavailablePlugin>,
     timeline: Timeline,
+    /// Where playback started on the timeline, and its speed from there.
+    origin: u64,
+    rate: f64,
+    /// Slows or speeds up the tracks before plugins, which therefore always run in real time.
+    stretch: Option<Stretch>,
     tracks: Vec<Vec<Vec<f32>>>,
     chains: Vec<Vec<Slot>>,
     suppressed: Vec<bool>,
@@ -456,6 +468,9 @@ impl Graph {
                 tail_limited: tail > tail_cap,
                 unavailable_plugins,
                 timeline,
+                origin: 0,
+                rate: 1.0,
+                stretch: None,
                 tracks,
                 chains,
                 suppressed,
@@ -543,8 +558,49 @@ impl Graph {
         self.tail_limited = tail > cap;
     }
 
+    /// Prepare to play from a timeline frame at the given speed.
+    pub fn start(&mut self, origin: u64, rate: f64) {
+        self.origin = origin;
+        self.rate = rate;
+        self.stretch = (rate != 1.0).then(|| Stretch {
+            dsp: TimeStretch::new(self.sample_rate, rate, self.tracks.len()),
+            source: origin,
+        });
+        self.reset();
+    }
+
+    /// Playback positions advance by one per rendered frame from the origin.
+    /// This converts them to the timeline.
+    pub fn timeline_position(&self, position: u64) -> u64 {
+        self.origin + (position.saturating_sub(self.origin) as f64 * self.rate).round() as u64
+    }
+
+    /// Playback position at which the timeline ends, before plugin tails.
+    pub fn playback_end(&self) -> u64 {
+        self.origin + (self.duration.saturating_sub(self.origin) as f64 / self.rate).ceil() as u64
+    }
+
+    /// Read unprocessed tracks at the playback speed. Returns false until decoded.
+    fn render_dry(&mut self, position: u64, frames: usize) -> Result<bool, String> {
+        let Some(stretch) = &mut self.stretch else {
+            return self.timeline.render_dry(position, frames, &mut self.tracks);
+        };
+        while !stretch.dsp.pull(&mut self.tracks, frames) {
+            if !self.timeline.render_dry(stretch.source, BLOCK, &mut self.tracks)? {
+                return Ok(false);
+            }
+            stretch.dsp.push(&self.tracks, BLOCK);
+            stretch.source += BLOCK as u64;
+        }
+        Ok(true)
+    }
+
     pub fn reset(&mut self) {
         self.timeline.clear_pending();
+        if let Some(stretch) = &mut self.stretch {
+            stretch.dsp.reset();
+            stretch.source = self.origin;
+        }
         self.limiter.reset();
         for slot in self
             .chains
@@ -744,21 +800,18 @@ impl Graph {
         frames: usize,
         playing: bool,
     ) -> Result<bool, GraphError> {
-        if !self
-            .timeline
-            .render_dry(position, frames, &mut self.tracks)?
-        {
+        if !self.render_dry(position, frames)? {
             return Ok(false);
         }
         self.mix[0][..frames].fill(0.0);
         self.mix[1][..frames].fill(0.0);
         let seconds = position as f64 / f64::from(self.sample_rate);
-        let quarters = seconds * 2.0;
+        let quarters = self.timeline_position(position) as f64 / f64::from(self.sample_rate) * 2.0;
         let transport = Transport {
             playing,
             samples: position as i64,
             seconds,
-            tempo: 120.0,
+            tempo: 120.0 * self.rate,
             numerator: 4,
             denominator: 4,
             quarters,

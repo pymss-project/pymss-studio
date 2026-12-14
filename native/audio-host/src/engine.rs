@@ -3,7 +3,6 @@ use crate::graph::{
     prepare_plugin_update, same_plugin_instance,
 };
 use crate::output::{self, Clock, Frame, Output};
-use crate::preview_tempo::PreviewTempo;
 use crate::timeline::{PreparedMixUpdate, SessionSpec, monitor_mask, prepare_mix_update, same_sources};
 use base64::Engine;
 use crossbeam_channel::{Receiver, Sender, bounded};
@@ -1165,19 +1164,19 @@ fn process(
     let mut active = false;
     let mut suspended: Option<Arc<AtomicBool>> = None;
     let mut looping = false;
+    let mut playback_rate = 1.0;
     let mut generation = 0;
     let mut graph_revision = 0_u64;
     let mut input = 0;
     let mut position = 0;
-    let mut tempo: Option<PreviewTempo> = None;
     let mut warmup = graph.latency;
     let mut waiting = Instant::now();
     while !cancel.load(Ordering::Acquire) {
         for command in commands.try_iter() {
             match command {
                 Control::Play(frame, repeat, epoch, rate) => {
-                    tempo = (rate != 1.0).then(|| PreviewTempo::new(graph.sample_rate, rate, frame));
-                    graph.reset();
+                    playback_rate = rate;
+                    graph.start(frame, rate);
                     input = frame;
                     position = frame;
                     generation = epoch;
@@ -1188,10 +1187,7 @@ fn process(
                 }
                 Control::Pause => active = false,
                 Control::Seek(frame, epoch) => {
-                    if let Some(tempo) = &mut tempo {
-                        tempo.reset(frame);
-                    }
-                    graph.reset();
+                    graph.start(frame, playback_rate);
                     input = frame;
                     position = frame;
                     generation = epoch;
@@ -1284,39 +1280,17 @@ fn process(
             continue;
         }
         let end = graph
-            .duration
+            .playback_end()
             .saturating_add(if looping { 0 } else { graph.tail });
-        let segment_done = if let Some(tempo) = &mut tempo {
-            let done = tempo.drain(&mut output, end, graph.duration, generation, looping);
-            if output.slots() <= 4096 - 1024 || done {
-                clock.prefilled(generation);
-            }
-            if !done && output.slots() < BLOCK {
-                continue;
-            }
-            if !done && position >= end {
-                tempo.pad_end();
-                continue;
-            }
-            done
-        } else {
-            position >= end
-        };
-        if segment_done {
+        if position >= end {
             if looping && graph.duration > 0 {
-                graph.reset();
+                graph.start(0, playback_rate);
                 input = 0;
                 position = 0;
-                if let Some(tempo) = &mut tempo {
-                    tempo.reset(0);
-                }
                 warmup = graph.latency;
             } else {
                 active = false;
-                // The device callback commits the last audible stretched frame.
-                if !tempo.as_ref().is_some_and(|t| t.last_frame_queued) {
-                    clock.finish(generation);
-                }
+                clock.finish(generation);
                 continue;
             }
         }
@@ -1353,23 +1327,18 @@ fn process(
         waiting = Instant::now();
         let skip = warmup.min(frames);
         warmup -= skip;
-        if let Some(tempo) = &mut tempo {
-            tempo.push(&graph.mix[0][skip..frames], &graph.mix[1][skip..frames]);
-            position += (frames - skip) as u64;
-        } else {
-            for i in skip..frames {
-                position += 1;
-                let last = !looping && position >= end;
-                let _ = output.push(Frame {
-                    samples: [graph.mix[0][i], graph.mix[1][i]],
-                    position: position.min(graph.duration),
-                    generation,
-                    last,
-                });
-            }
-            if warmup == 0 && (output.slots() <= 4096 - 1024 || (!looping && position >= end)) {
-                clock.prefilled(generation);
-            }
+        for i in skip..frames {
+            position += 1;
+            let last = !looping && position >= end;
+            let _ = output.push(Frame {
+                samples: [graph.mix[0][i], graph.mix[1][i]],
+                position: graph.timeline_position(position).min(graph.duration),
+                generation,
+                last,
+            });
+        }
+        if warmup == 0 && (output.slots() <= 4096 - 1024 || (!looping && position >= end)) {
+            clock.prefilled(generation);
         }
         for (meter, level) in meters.iter().zip(&graph.levels) {
             meter.record(*level);
@@ -1382,7 +1351,7 @@ fn process(
         }));
         input += frames as u64;
         // The callback owns completion; queued final frames must remain audible.
-        if tempo.is_none() && !looping && position >= end {
+        if !looping && position >= end {
             active = false;
         }
     }

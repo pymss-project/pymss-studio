@@ -379,7 +379,7 @@ function clearTransportPressed() {
               <button
                 class="transport-chip transport-rate" type="button"
                 :disabled="disabled || recordingActive || recordingPending"
-                :title="t('editor.playbackSpeed')"
+                :title="t('editor.playbackSpeedHint')"
                 :aria-label="`${t('editor.playbackSpeed')} ${playbackRate}×`"
               >{{ playbackRate }}×</button>
             </template>
