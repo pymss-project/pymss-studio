@@ -35,9 +35,9 @@ class ReleaseAssetsTests(unittest.TestCase):
         path.write_bytes(body)
         return path
 
-    def test_public_matrix_has_fifteen_assets_and_preserves_private_mirror_inputs(self):
+    def test_public_matrix_has_seventeen_assets_and_preserves_private_mirror_inputs(self):
         packages = [f"Pymss-Studio-1.2.3-windows-x64-{variant}{suffix}"
-                    for variant in ("cpu", "cuda", "rocm", "online") for suffix in ("-setup.exe", ".7z")]
+                    for variant in ("cpu", "cuda", "rocm", "xpu", "online") for suffix in ("-setup.exe", ".7z")]
         packages += ["Pymss-Studio-1.2.3-macos-arm64-mlx.dmg", "Pymss-Studio-1.2.3-linux-x64.AppImage",
                      "Pymss-Studio-1.2.3-windows-x64-update.zip", "Pymss-Studio-1.2.3-macos-arm64-update.app.tar.gz", "README-Linux.txt",
                      ASSETS.MACOS_REPAIR_MANIFEST]
@@ -48,7 +48,7 @@ class ReleaseAssetsTests(unittest.TestCase):
             self.file(name)
         result = ASSETS.public_assets(self.source, self.output, "1.2.3")
         self.assertEqual({path.name for path in result}, {*packages, "SHA256SUMS"})
-        self.assertEqual(len(result), 15)
+        self.assertEqual(len(result), 17)
         self.assertTrue(all((self.source / name).is_file() for name in private))
         checksum = (self.output / "SHA256SUMS").read_text(encoding="utf-8")
         self.assertEqual(len(checksum.splitlines()), len(packages))

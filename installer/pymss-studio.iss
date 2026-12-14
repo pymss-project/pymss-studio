@@ -121,6 +121,8 @@ begin
     Result := 'cuda'
   else if Pos('rocm', LowerCase('{#PackageSuffix}')) > 0 then
     Result := 'rocm'
+  else if Pos('xpu', LowerCase('{#PackageSuffix}')) > 0 then
+    Result := 'xpu'
   else
     Result := '';
 end;
@@ -213,6 +215,7 @@ begin
   RepairVenvConfig('cpu');
   RepairVenvConfig('cuda');
   RepairVenvConfig('rocm');
+  RepairVenvConfig('xpu');
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);

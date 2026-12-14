@@ -3,7 +3,7 @@ param(
     [string]$RuntimeDir,
     [switch]$KeepScripts,
     [switch]$KeepVenv,
-    [ValidateSet("cpu", "cuda", "rocm", "mlx")]
+    [ValidateSet("cpu", "cuda", "rocm", "xpu", "mlx")]
     [string]$Backend = "cpu"
 )
 

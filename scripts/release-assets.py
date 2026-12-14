@@ -138,7 +138,7 @@ def validate_sizes(files: list[Path]) -> None:
 
 def portable(stage: Path, seven_zip: str) -> list[Path]:
     stage = stage.resolve(strict=True)
-    if not re.fullmatch(r"Pymss-Studio-[0-9A-Za-z.+-]+-windows-x64-(cpu|cuda|rocm|online)", stage.name):
+    if not re.fullmatch(r"Pymss-Studio-[0-9A-Za-z.+-]+-windows-x64-(cpu|cuda|rocm|xpu|online)", stage.name):
         raise ValueError("Unexpected Windows package directory name")
     archive = stage.with_name(stage.name + ".7z")
     if archive.exists() or list(stage.parent.glob(archive.name + ".*")):
@@ -164,7 +164,7 @@ def public_assets(source: Path, output: Path, version: str, *,
                   previous_public: dict[str, str] | None = None,
                   previous_mirrors: list[dict[str, str]] | None = None) -> list[Path]:
     prefix = "Pymss-Studio-" + re.escape(version)
-    package = re.compile(prefix + r"-(?:windows-x64-(?:cpu|cuda|online|rocm)(?:-setup\.exe|\.7z)|macos-arm64-mlx\.dmg|linux-x64\.AppImage|windows-x64-update\.zip|macos-arm64-update\.app\.tar\.gz)$")
+    package = re.compile(prefix + r"-(?:windows-x64-(?:cpu|cuda|online|rocm|xpu)(?:-setup\.exe|\.7z)|macos-arm64-mlx\.dmg|linux-x64\.AppImage|windows-x64-update\.zip|macos-arm64-update\.app\.tar\.gz)$")
     candidates = list(source.iterdir())
     if any(path.suffix == ".whl" for path in candidates):
         raise ValueError("Runtime wheels must not enter software release assets")

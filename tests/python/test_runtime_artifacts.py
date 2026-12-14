@@ -477,7 +477,7 @@ def build_wheel(wheel_directory, config_settings=None, metadata_directory=None):
 
         workflow = (ROOT / ".github/workflows/release-windows.yml").read_text(encoding="utf-8")
         jobs = yaml.safe_load(workflow)["jobs"]
-        for variant in ("cpu", "cuda", "online", "rocm"):
+        for variant in ("cpu", "cuda", "online", "rocm", "xpu"):
             job = jobs.get(f"windows-{variant}-prepare")
             self.assertIsNotNone(job, variant)
             needs = job["needs"]

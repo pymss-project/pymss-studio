@@ -16,7 +16,7 @@ import yaml
 
 
 ROOT = Path(__file__).resolve().parents[2]
-VARIANTS = ("cuda", "cpu", "online", "rocm")
+VARIANTS = ("cuda", "cpu", "online", "rocm", "xpu")
 SEVEN_ZIP = Path(r"C:\Program Files\7-Zip\7z.exe")
 
 
@@ -75,7 +75,7 @@ class WindowsReleaseTests(unittest.TestCase):
                              if any(marker in step.get("run", "") for marker in
                                     ("prepare-python-runtime", "runtime-artifacts.py', 'snapshot'")))
                 self.assertLess(download, build)
-        for variant in ("cpu", "cuda", "rocm"):
+        for variant in ("cpu", "cuda", "rocm", "xpu"):
             verify = next(step for step in self.windows[f"windows-{variant}-prepare"]["steps"]
                           if step.get("name", "").startswith("Verify prepared"))
             self.assertIn(f"runtime-envs/{variant}/Scripts/python.exe", verify["run"])

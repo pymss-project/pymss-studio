@@ -60,7 +60,7 @@ Separation and editing run locally. Preparing runtimes, models, or optional comp
 | Results and projects | Review output stems and processing parameters, audition audio, open output folders, and continue in the editor. |
 | Stem editor | Multitrack waveforms, clip editing, transport, volume/pan, mute/solo, fades, track effects, recording, project persistence, asset relinking, and mix export. |
 | Audio tools | Format conversion, audio inspection, SDR / SI-SDR, ASR, vocal-to-MIDI conversion, silence slicing, and audio merging. |
-| Runtimes and settings | Manage platform-appropriate CPU, CUDA, ROCm, and MLX environments; configure download sources, proxies, concurrency, paths, language, zoom, and themes. |
+| Runtimes and settings | Manage platform-appropriate CPU, CUDA, ROCm, XPU, and MLX environments, or an existing Python environment with PyTorch on Linux; configure download sources, proxies, concurrency, paths, language, zoom, and themes. |
 
 Available stems, parameters, and devices vary by model and runtime. Acceleration depends on the model, hardware, drivers, and task configuration.
 
@@ -78,12 +78,26 @@ Choose a version on [GitHub Releases](https://github.com/pymss-project/pymss-stu
 | Windows x64, NVIDIA GPU | `windows-x64-cuda` | CUDA requires a compatible GPU and driver. |
 | Windows x64, CPU inference | `windows-x64-cpu` | A starting point when GPU compatibility is uncertain. |
 | Windows x64, supported AMD GPU | `windows-x64-rocm` | Check the selected release's GPU and driver requirements; ROCm has a narrower support range. |
-| Windows x64, smaller initial download | `windows-x64-online` | Includes the bootstrap runtime; install the required inference environment after first launch. |
+| Windows x64, Intel Arc GPU | `windows-x64-xpu` | Uses PyTorch XPU and requires a current Arc graphics driver. The offline package is provided in releases after 0.1.5; for 0.1.5 and earlier, install the XPU runtime from the Online package. |
+| Windows x64, smaller initial download | `windows-x64-online` | Includes the bootstrap runtime; install the CUDA, ROCm, XPU, or CPU environment after first launch. |
 | macOS 14+, Apple Silicon | `macos-arm64-mlx` | Uses MLX. Download the DMG and drag the application into `/Applications`. |
-| Linux x64 | `linux-x64-appimage` | The release workflow builds an AppImage; check the selected release's Assets for availability. |
+| Linux x64 | `linux-x64` | Download the AppImage, then install the CUDA, ROCm, XPU, or CPU environment after first launch. |
 | Intel Mac | No dedicated release package | The existing MLX package targets Apple Silicon; source builds still require checking inference dependency compatibility. |
 
 Release packages include Python, so end users do not need to install system Python separately. The macOS DMG includes the fixed Python, PyTorch, MLX, and bundled core packages; first launch does not download another Python environment. Open **Settings → Runtime** to inspect the active runtime and update its core. Installing, switching, reinstalling, or deleting an entire environment in the application is available on Windows and Linux.
+
+### Supported devices
+
+| Device | Runtime | Platform | Installation |
+| --- | --- | --- | --- |
+| NVIDIA GPU | CUDA | Windows, Linux | Install in the app, or use the Windows CUDA package |
+| Supported AMD GPU | ROCm | Windows, Linux | Install in the app, or use the Windows ROCm package |
+| Intel Arc GPU | XPU | Windows, Linux | Install in the app, or use the Windows XPU package |
+| Apple Silicon | MLX | macOS | Included with the app |
+| Ascend, Moore Threads, Cambricon, Biren, Enflame, Hygon, Iluvatar, MetaX | Vendor build of PyTorch | Linux | Add a Python environment with PyTorch installed in the runtime settings |
+| No dedicated GPU | CPU | Windows, Linux | Install in the app, or use the Windows CPU package |
+
+The app recommends the matching runtime when it detects an NVIDIA, AMD, or Intel Arc GPU. Check that your AMD GPU model is supported before installing ROCm. For vendor PyTorch version requirements, see the pymss guides to [Chinese accelerators](https://github.com/pymss-project/pymss/blob/main/docs/cn-gpu.md) and [accelerators](https://github.com/pymss-project/pymss/blob/main/docs/accelerators.md).
 
 ### File types
 

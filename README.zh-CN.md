@@ -60,7 +60,7 @@ Pymss Studio 将 [pymss](https://github.com/pymss-project/pymss) 音乐源分离
 | 结果与工程 | 查看输出音轨和处理参数，试听结果、打开输出目录，并进入编辑器继续处理。 |
 | 音轨编辑器 | 多轨波形、片段编辑、播放控制、音量与声像、静音与独奏、淡入淡出、音轨效果、录音、工程保存、素材重连和混音导出。 |
 | 音频工具 | 格式转换、音频信息、SDR / SI-SDR、ASR、歌声转 MIDI、静音切片和音频合并。 |
-| 运行环境与设置 | 管理 CPU、CUDA、ROCm 和 MLX 等平台适用环境；配置下载源、代理、并发数、存储目录、语言、缩放及主题。 |
+| 运行环境与设置 | 管理 CPU、CUDA、ROCm、XPU 和 MLX 等平台适用环境，Linux 还可使用已安装 PyTorch 的 Python 环境；配置下载源、代理、并发数、存储目录、语言、缩放及主题。 |
 
 不同模型的可用音轨、参数和运行设备可能不同，请以模型详情和当前运行环境为准。显卡加速效果取决于模型、硬件、驱动和任务配置。
 
@@ -78,12 +78,26 @@ Pymss Studio 将 [pymss](https://github.com/pymss-project/pymss) 音乐源分离
 | Windows x64，NVIDIA 显卡 | `windows-x64-cuda` | 使用 CUDA；需要兼容的显卡和驱动。 |
 | Windows x64，CPU 推理 | `windows-x64-cpu` | 不确定显卡兼容性时，可先选择此版本。 |
 | Windows x64，受支持的 AMD 显卡 | `windows-x64-rocm` | ROCm 支持范围更具体，请核对所选版本的显卡及驱动要求。 |
-| Windows x64，希望减小首次下载体积 | `windows-x64-online` | 包含基础运行时，首次启动后安装需要的推理环境。 |
+| Windows x64，Intel Arc 显卡 | `windows-x64-xpu` | 使用 PyTorch XPU，需要当前的 Arc 显卡驱动。离线包自 0.1.5 之后的版本提供；0.1.5 及更早版本请使用在线版安装 XPU 环境。 |
+| Windows x64，希望减小首次下载体积 | `windows-x64-online` | 包含基础运行时，首次启动后可安装 CUDA、ROCm、XPU 或 CPU 环境。 |
 | macOS 14+，Apple Silicon | `macos-arm64-mlx` | 使用 MLX，下载 `.dmg` 后将应用拖入 `/Applications`。 |
-| Linux x64 | `linux-x64-appimage` | 发布流程提供 AppImage 构建；请以对应发行页的 Assets 为准。 |
+| Linux x64 | `linux-x64` | 下载 AppImage，首次启动后可安装 CUDA、ROCm、XPU 或 CPU 环境。 |
 | Intel Mac | 暂无专用发布包 | 现有 MLX 包面向 Apple Silicon；自行构建时仍需核验推理依赖的兼容性。 |
 
 发布包包含 Python，普通用户无需单独安装系统 Python。macOS DMG 已包含固定的 Python、PyTorch、MLX 和出厂核心，首次启动无需重新下载整套 Python 环境。可在 **设置 → 运行环境** 中查看当前环境并更新内核；应用内安装、切换、重装或删除整套环境适用于 Windows 和 Linux。
+
+### 支持的设备
+
+| 设备 | 运行环境 | 平台 | 安装方式 |
+| --- | --- | --- | --- |
+| NVIDIA 显卡 | CUDA | Windows、Linux | 应用内安装，或使用 Windows CUDA 离线包 |
+| 受支持的 AMD 显卡 | ROCm | Windows、Linux | 应用内安装，或使用 Windows ROCm 离线包 |
+| Intel Arc 显卡 | XPU | Windows、Linux | 应用内安装，或使用 Windows XPU 离线包 |
+| Apple Silicon | MLX | macOS | 随应用提供 |
+| 华为昇腾、摩尔线程、寒武纪、壁仞、燧原、海光、天数智芯、沐曦 | 厂商版 PyTorch | Linux | 在设置的运行环境页添加已安装 PyTorch 的 Python 环境 |
+| 无独立显卡 | CPU | Windows、Linux | 应用内安装，或使用 Windows CPU 离线包 |
+
+应用检测到 NVIDIA、AMD 或 Intel Arc 显卡时会推荐对应环境；安装 ROCm 前请核对 AMD 显卡型号是否受支持。厂商版 PyTorch 的版本要求见 [pymss 国产加速卡说明](https://github.com/pymss-project/pymss/blob/main/docs/cn-gpu.md)和[加速设备说明](https://github.com/pymss-project/pymss/blob/main/docs/accelerators.md)。
 
 ### 选择文件类型
 

@@ -386,6 +386,196 @@ jobs:
           output-artifact: Pymss-Studio-${{ needs.windows-cuda-prepare.outputs.version }}-windows-x64-cuda-setup
           output-file: Pymss-Studio-${{ needs.windows-cuda-prepare.outputs.version }}-windows-x64-cuda-setup.exe
 
+  windows-xpu-prepare:
+    name: Windows x64 XPU prepare
+    runs-on: windows-latest
+    timeout-minutes: 180
+    needs: [windows-rocm-runtime-assets, windows-bundled-tools]
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      stage_name: ${{ steps.meta.outputs.stage_name }}
+      stage_artifact: ${{ steps.meta.outputs.stage_artifact }}
+    env:
+      PYMSS_VERSION_INPUT: ${{ inputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: ./.github/actions/setup-release-env
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: rocm-runtime-resources
+          path: python
+
+      - name: Resolve package metadata
+        id: meta
+        shell: pwsh
+        run: |
+          $version = $env:PYMSS_VERSION_INPUT.TrimStart('v')
+          if ($version -notmatch '^\d+\.\d+\.\d+(?:-[0-9A-Za-z][0-9A-Za-z.-]*)?(?:\+[0-9A-Za-z][0-9A-Za-z.-]*)?$') { throw "Invalid semantic version: $env:PYMSS_VERSION_INPUT" }
+          $stageName = "Pymss-Studio-$version-windows-x64-xpu"
+          $artifactName = "$stageName-stage"
+          echo "version=$version" >> $env:GITHUB_OUTPUT
+          echo "stage_name=$stageName" >> $env:GITHUB_OUTPUT
+          echo "stage_artifact=$artifactName" >> $env:GITHUB_OUTPUT
+
+      - name: Prepare bootstrap runtime + XPU environment seed
+        shell: pwsh
+        run: ./scripts/prepare-python-runtime.ps1 -Variant default -InitialBackend xpu
+      - name: Verify prepared XPU core snapshot
+        shell: pwsh
+        run: |
+          $env:PYTHONDONTWRITEBYTECODE = '1'
+          & 'python-runtime/runtime-envs/xpu/Scripts/python.exe' -I scripts/resolve-release-core.py python/runtime-manifest.json --verify
+          if ($LASTEXITCODE -ne 0) { throw 'Prepared runtime differs from the release core snapshot' }
+          & 'python-runtime/runtime-envs/xpu/Scripts/python.exe' -I -m pip check
+          if ($LASTEXITCODE -ne 0) { throw 'Prepared runtime has incompatible dependencies' }
+
+      - name: Sync build version metadata
+        shell: pwsh
+        env:
+          PYMSS_VERSION: ${{ steps.meta.outputs.version }}
+        run: ./scripts/sync-build-version.ps1
+
+      - name: Build Tauri production app
+        env:
+          PYMSS_BUILD_GIT_COMMIT: ${{ github.sha }}
+          PYMSS_BUILD_GIT_TAG: v${{ steps.meta.outputs.version }}
+          PYMSS_BUILD_GIT_REF: ${{ github.ref_name }}
+          PYMSS_BUILD_RUN_ID: ${{ github.run_id }}
+          PYMSS_BUILD_RUN_ATTEMPT: ${{ github.run_attempt }}
+          PYMSS_BUILD_REPOSITORY: ${{ github.repository }}
+          PYMSS_BUILD_REPOSITORY_OWNER: ${{ github.repository_owner }}
+          PYMSS_BUILD_TARGET: windows-x64
+          PYMSS_BUILD_VARIANT: windows-x64-xpu
+          PYMSS_BUILD_UPDATE_SUPPORTED: 'true'
+          PYMSS_BUILD_OFFICIAL: ${{ github.repository == 'pymss-project/pymss-studio' && github.repository_owner == 'pymss-project' && 'true' || 'false' }}
+        run: |
+          pnpm plugins:build --no-bundle
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo build --release --locked --manifest-path src-tauri/Cargo.toml --features studio-cli --bin pymss
+
+      - name: Download shared Windows bundled tools
+        uses: actions/download-artifact@v4
+        with:
+          name: windows-bundled-tools
+          path: release/bin
+
+      - name: Stage portable directory
+        shell: pwsh
+        run: |
+          $version = '${{ steps.meta.outputs.version }}'
+          $stage = "release/${{ steps.meta.outputs.stage_name }}"
+          if (Test-Path $stage) { Remove-Item $stage -Recurse -Force }
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          python scripts/stage-windows-cli.py "src-tauri/target/release/pymss.exe" "$stage"
+          if ($LASTEXITCODE -ne 0) { throw "Unable to stage the Windows CLI" }
+          Copy-Item "src-tauri/target/release/pymss-studio.exe" "$stage/Pymss Studio.exe"
+          Copy-Item "python" "$stage/python" -Recurse
+          Copy-Item "python-runtime" "$stage/python-runtime" -Recurse
+          Copy-Item "release/bin" "$stage/bin" -Recurse
+          ./scripts/stage-plugin-sdk.ps1 -StagePath $stage
+          ./scripts/prepare-python-runtime.ps1 -RewriteRuntimeEnvConfigs -RuntimeEnvsDir "$stage/python-runtime/runtime-envs" -RuntimeDir "$stage/python-runtime"
+          @"
+          Pymss Studio $version Windows x64 XPU
+          Author: TheSmallHanCat
+
+          This package includes a base Python runtime and an XPU environment.
+          An Intel Arc graphics driver is required for GPU acceleration.
+          Users can switch backends or install additional environments in Settings.
+          "@ | Set-Content "$stage/README.txt" -Encoding UTF8
+          $env:PYMSS_STUDIO_RUNTIME_ENVS_DIR = (Resolve-Path "$stage/python-runtime/runtime-envs").Path
+          $env:PYMSS_STUDIO_ACTIVE_RUNTIME_FILE = (Join-Path $env:PYMSS_STUDIO_RUNTIME_ENVS_DIR "active-runtime.json")
+          $activeStatePath = Join-Path $stage "python-runtime/runtime-envs/active-runtime.json"
+          if (!(Test-Path $activeStatePath)) { throw "Staged XPU active runtime state is missing" }
+          $activeState = Get-Content -Raw $activeStatePath | ConvertFrom-Json
+          if ($activeState.backend -ne "xpu") { throw "Staged XPU active runtime backend is '$($activeState.backend)'" }
+          $activePython = Join-Path (Join-Path $stage "python-runtime/runtime-envs") $activeState.pythonPath
+          if (!(Test-Path $activePython)) { throw "Staged XPU active runtime Python is missing: $activePython" }
+          if (!(Test-Path "$stage\python-runtime\runtime-envs\xpu\Scripts\python.exe")) { throw "Staged XPU Python executable is missing" }
+          & "$stage\python-runtime\runtime-envs\xpu\Scripts\python.exe" -m pip --version
+          if ($LASTEXITCODE -ne 0) { throw "Staged XPU pip is missing" }
+          $probeVenv = Join-Path $stage "python-runtime\runtime-envs\_pip-smoke"
+          & "$stage\python-runtime\python.exe" -m venv $probeVenv
+          if ($LASTEXITCODE -ne 0) { throw "Staged XPU venv creation failed" }
+          & "$probeVenv\Scripts\python.exe" -m pip --version
+          if ($LASTEXITCODE -ne 0) { throw "Staged XPU venv pip is missing" }
+          Remove-Item $probeVenv -Recurse -Force
+          & "$stage\python-runtime\runtime-envs\xpu\Scripts\python.exe" "$stage\python\worker.py" env_info
+          if ($LASTEXITCODE -ne 0) { throw "Staged XPU env_info failed with exit code $LASTEXITCODE" }
+          & "$stage\python-runtime\runtime-envs\xpu\Scripts\python.exe" -c "import pymss.graph; print('pymss.graph ok')"
+          if ($LASTEXITCODE -ne 0) { throw "Staged XPU pymss.graph import failed" }
+          & "$stage\python-runtime\runtime-envs\xpu\Scripts\python.exe" "$stage\python\worker.py" list_models --payload "{}"
+          if ($LASTEXITCODE -ne 0) { throw "Staged XPU list_models failed with exit code $LASTEXITCODE" }
+          & "$stage\python-runtime\runtime-envs\xpu\Scripts\python.exe" "$stage\python\runtime_audio_probe.py" --check-core
+          if ($LASTEXITCODE -ne 0) { throw "Staged XPU audio decoding failed with exit code $LASTEXITCODE" }
+          python scripts/verify-windows-cli.py "$stage"
+          if ($LASTEXITCODE -ne 0) { throw "Staged pymss CLI verification failed" }
+          ./scripts/prepare-python-runtime.ps1 -RewriteRuntimeEnvConfigs -TemplateRuntimeEnvConfigs -RuntimeEnvsDir "$stage/python-runtime/runtime-envs" -RuntimeDir "$stage/python-runtime"
+          $workspacePattern = [regex]::Escape((Resolve-Path ".").Path)
+          $leakedConfig = Get-ChildItem "$stage/python-runtime/runtime-envs" -Recurse -File |
+            Where-Object { $_.Extension -in @('.cfg', '.json', '.txt', '.ini') } |
+            Select-String -Pattern $workspacePattern -List
+          if ($leakedConfig) { throw "CI workspace path leaked into staged XPU runtime env config" }
+
+      - name: Verify staged native plugin helper
+        shell: pwsh
+        run: |
+          python scripts/verify-native-plugins.py "release/${{ steps.meta.outputs.stage_name }}/Pymss Studio.exe" --platform windows
+          if ($LASTEXITCODE -ne 0) { throw "Staged native plugin helper verification failed" }
+      - name: Upload XPU stage artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.meta.outputs.stage_artifact }}
+          path: release/${{ steps.meta.outputs.stage_name }}
+          compression-level: 0
+
+  windows-xpu-7z:
+    name: Windows x64 XPU portable 7z
+    runs-on: windows-latest
+    timeout-minutes: 120
+    needs: windows-xpu-prepare
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Download XPU stage artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ needs.windows-xpu-prepare.outputs.stage_artifact }}
+          path: release/${{ needs.windows-xpu-prepare.outputs.stage_name }}
+
+      - name: Build Windows portable 7z archive
+        shell: pwsh
+        run: python scripts/release-assets.py portable "release/${{ needs.windows-xpu-prepare.outputs.stage_name }}"
+
+      - name: Upload Windows portable archive artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Pymss-Studio-${{ needs.windows-xpu-prepare.outputs.version }}-windows-x64-xpu-portable
+          path: release/${{ needs.windows-xpu-prepare.outputs.stage_name }}.7z
+          if-no-files-found: error
+
+  windows-xpu-exe:
+    name: Windows x64 XPU setup exe
+    runs-on: windows-latest
+    timeout-minutes: 120
+    needs: windows-xpu-prepare
+    env:
+      PYMSS_VERSION: ${{ needs.windows-xpu-prepare.outputs.version }}
+      PYMSS_PACKAGE_SUFFIX: windows-x64-xpu
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/build-windows-installer
+        with:
+          version: ${{ needs.windows-xpu-prepare.outputs.version }}
+          package-suffix: windows-x64-xpu
+          stage-name: ${{ needs.windows-xpu-prepare.outputs.stage_name }}
+          stage-artifact: ${{ needs.windows-xpu-prepare.outputs.stage_artifact }}
+          output-artifact: Pymss-Studio-${{ needs.windows-xpu-prepare.outputs.version }}-windows-x64-xpu-setup
+          output-file: Pymss-Studio-${{ needs.windows-xpu-prepare.outputs.version }}-windows-x64-xpu-setup.exe
+
   windows-cpu-prepare:
     name: Windows x64 CPU prepare
     runs-on: windows-latest
@@ -641,7 +831,7 @@ jobs:
           ./scripts/stage-plugin-sdk.ps1 -StagePath $stage
           @"
           Pymss Studio ${{ steps.meta.outputs.version }} Windows x64 Online
-          This package installs the selected CPU, CUDA, or ROCm environment on first start.
+          This package installs the selected CPU, CUDA, ROCm, or XPU environment on first start.
           "@ | Set-Content "$stage/README.txt" -Encoding UTF8
           $env:PYTHONDONTWRITEBYTECODE = "1"
           $probeVenv = Join-Path $stage "python-runtime\runtime-envs\_pip-smoke"

@@ -15,12 +15,13 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 DEFAULT_REPOSITORY = "pymss-project/pymss-studio"
 GITHUB_ASSET_LIMIT = 2 * 1024**3
 PACKAGE_TYPES = (
-    ("windows-x64-online", "Windows x64", "推荐：首次启动安装环境 / Recommended: install runtime on first launch", (("-setup.exe", "安装版 / Installer"), (".7z", "便携版 / Portable"))),
+    ("windows-x64-online", "Windows x64", "推荐：首次启动时安装 CUDA、ROCm、XPU 或 CPU 环境 / Recommended: install the CUDA, ROCm, XPU or CPU runtime on first launch", (("-setup.exe", "安装版 / Installer"), (".7z", "便携版 / Portable"))),
     ("windows-x64-cuda", "Windows x64", "NVIDIA CUDA", (("-setup.exe", "安装版 / Installer"), (".7z", "便携版 / Portable"))),
     ("windows-x64-cpu", "Windows x64", "CPU", (("-setup.exe", "安装版 / Installer"), (".7z", "便携版 / Portable"))),
     ("windows-x64-rocm", "Windows x64", "受支持的 AMD GPU / Supported AMD GPUs", (("-setup.exe", "安装版 / Installer"), (".7z", "便携版 / Portable"))),
+    ("windows-x64-xpu", "Windows x64", "Intel Arc GPU · XPU", (("-setup.exe", "安装版 / Installer"), (".7z", "便携版 / Portable"))),
     ("macos-arm64-mlx", "macOS", "Apple Silicon · MLX", ((".dmg", "DMG"),)),
-    ("linux-x64", "Linux x64", "AppImage", ((".AppImage", "AppImage"),)),
+    ("linux-x64", "Linux x64", "首次启动时安装 CUDA、ROCm、XPU 或 CPU 环境 / Install the CUDA, ROCm, XPU or CPU runtime on first launch", ((".AppImage", "AppImage"),)),
 )
 UPDATE_PLATFORMS = (
     ("windows-x64", "Windows"),
@@ -200,6 +201,8 @@ def render_release_notes(
             "| --- | --- | --- |", *rows, "",
             "Windows 新用户推荐在线版，首次启动后安装所需运行环境；离线版包含对应运行环境。",
             "New Windows users can choose Online and install a runtime on first launch. Offline packages include their runtime.", "",
+            "Intel Arc 显卡使用 XPU 环境。Linux 还可在设置中使用已安装 PyTorch 的 Python 环境，适用于昇腾、摩尔线程、寒武纪、壁仞、燧原、海光、天数智芯和沐曦等设备。",
+            "Intel Arc GPUs use the XPU runtime. On Linux, Settings can also use an existing Python environment with PyTorch installed, for devices such as Ascend, Moore Threads, Cambricon, Biren, Enflame, Hygon, Iluvatar and MetaX.", "",
             "达到 2 GiB 的完整包仅在 Hugging Face 和魔搭提供，GitHub 附件不包含这些包，无需下载分卷。",
             "Complete packages of 2 GiB or larger are available on Hugging Face and ModelScope instead of GitHub assets. No split downloads are required.", "",
             f"完整下载 / All downloads: [Hugging Face](https://huggingface.co/pymss-project/pymss-studio-releases/tree/main/{quote(version, safe='')}) · [魔搭 / ModelScope](https://www.modelscope.cn/models/pymss-project/pymss-studio-releases/tree/master/{quote(version, safe='')})", "",
