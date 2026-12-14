@@ -444,7 +444,7 @@ impl Graph {
             .collect();
         let levels = vec![[0.0; 2]; spec.tracks.len()];
         let suppressed = vec![false; spec.tracks.len()];
-        let timeline = Timeline::new(spec.clone(), ffmpeg, sample_rate)?;
+        let timeline = Timeline::load_mode(spec.clone(), ffmpeg, sample_rate, offline)?;
         Ok((
             Self {
                 spec,

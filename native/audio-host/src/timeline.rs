@@ -19,6 +19,10 @@ use std::time::{Duration, Instant};
 
 const CHUNK_SECONDS: u64 = 4;
 const PREFETCH_SECONDS: u64 = 8;
+// Starting FFmpeg takes far longer than decoding a short chunk. An export reads each
+// source from start to end and never seeks, so it uses fewer, longer chunks.
+const OFFLINE_CHUNK_SECONDS: u64 = 16;
+const OFFLINE_PREFETCH_SECONDS: u64 = 16;
 const CACHE_CHUNKS: usize = 48;
 const DECODE_WORKERS: usize = 4;
 const MAX_BLOCK_FRAMES: usize = 1024;
@@ -412,6 +416,7 @@ pub struct Timeline {
     spec: SessionSpec,
     sample_rate: u32,
     chunk_frames: u64,
+    prefetch_frames: u64,
     sources: Vec<Arc<DecodeSource>>,
     tracks: Vec<RuntimeTrack>,
     suppressed: Vec<bool>,
@@ -568,7 +573,17 @@ pub fn prepare_mix_update(
 }
 
 impl Timeline {
+    #[cfg(test)]
     pub fn new(spec: SessionSpec, ffmpeg: PathBuf, sample_rate: u32) -> Result<Self, String> {
+        Self::load_mode(spec, ffmpeg, sample_rate, false)
+    }
+
+    pub fn load_mode(
+        spec: SessionSpec,
+        ffmpeg: PathBuf,
+        sample_rate: u32,
+        offline: bool,
+    ) -> Result<Self, String> {
         spec.validate()?;
         if !(8000..=192_000).contains(&sample_rate) {
             return Err("Native audio sample rate must be between 8000 and 192000 Hz".into());
@@ -576,6 +591,12 @@ impl Timeline {
         if ffmpeg.as_os_str().is_empty() {
             return Err("FFmpeg executable path is empty".into());
         }
+        let (chunk_seconds, prefetch_seconds) = if offline {
+            (OFFLINE_CHUNK_SECONDS, OFFLINE_PREFETCH_SECONDS)
+        } else {
+            (CHUNK_SECONDS, PREFETCH_SECONDS)
+        };
+        let chunk_frames = chunk_seconds * u64::from(sample_rate);
         let sources = compile_sources(&spec, sample_rate);
         let tracks = compile_tracks(&spec, &sources, sample_rate);
         let (jobs_tx, jobs_rx) = bounded::<DecodeJob>(CACHE_CHUNKS);
@@ -592,7 +613,9 @@ impl Timeline {
             thread::Builder::new()
                 .name(format!("audio-decode-{worker}"))
                 .spawn(move || {
-                    decoder_worker(jobs, results, ffmpeg, sample_rate, generation, shutdown);
+                    decoder_worker(
+                        jobs, results, ffmpeg, sample_rate, chunk_frames, generation, shutdown,
+                    );
                 })
                 .map_err(|error| {
                     // A partially created pool must not outlive a failed timeline.
@@ -604,7 +627,8 @@ impl Timeline {
         Ok(Self {
             spec,
             sample_rate,
-            chunk_frames: CHUNK_SECONDS * u64::from(sample_rate),
+            chunk_frames,
+            prefetch_frames: prefetch_seconds * u64::from(sample_rate),
             sources,
             tracks,
             suppressed,
@@ -731,7 +755,7 @@ impl Timeline {
                 )?;
             }
         }
-        let lookahead_end = end.saturating_add(PREFETCH_SECONDS * u64::from(self.sample_rate));
+        let lookahead_end = end.saturating_add(self.prefetch_frames);
         let prefetch_limit = CACHE_CHUNKS - self.required.len();
         // Prefetch failure does not prevent the current block from playing.
         // The combined desired working set never exceeds cache capacity.
@@ -979,6 +1003,7 @@ fn decoder_worker(
     results: Sender<DecodeResult>,
     ffmpeg: Arc<PathBuf>,
     sample_rate: u32,
+    chunk_frames: u64,
     generation: Arc<AtomicU64>,
     shutdown: Arc<AtomicBool>,
 ) {
@@ -991,7 +1016,7 @@ fn decoder_worker(
         if job.generation != generation.load(Ordering::Acquire) {
             continue;
         }
-        let samples = decode_chunk(&ffmpeg, sample_rate, &job, &generation, &shutdown);
+        let samples = decode_chunk(&ffmpeg, sample_rate, chunk_frames, &job, &generation, &shutdown);
         if shutdown.load(Ordering::Acquire) || job.generation != generation.load(Ordering::Acquire)
         {
             continue;
@@ -1019,11 +1044,11 @@ fn decoder_worker(
 fn decode_chunk(
     ffmpeg: &Path,
     sample_rate: u32,
+    chunk_frames: u64,
     job: &DecodeJob,
     generation: &AtomicU64,
     shutdown: &AtomicBool,
 ) -> Result<Vec<f32>, String> {
-    let chunk_frames = CHUNK_SECONDS * u64::from(sample_rate);
     let first = job
         .key
         .index
@@ -1035,7 +1060,7 @@ fn decode_chunk(
     }
     // Warm the resampler with preceding audio before trimming at an exact
     // output sample. Independent chunk decodes otherwise reset its filter
-    // history at each four-second boundary and can introduce audible seams.
+    // history at each chunk boundary and can introduce audible seams.
     let preroll = first.min(u64::from(sample_rate) / 10);
     let mut command = Command::new(ffmpeg);
     command
