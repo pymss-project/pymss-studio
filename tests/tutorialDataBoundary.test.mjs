@@ -173,7 +173,7 @@ test('mix export completes through the tutorial runtime', async t => {
     const handler = runtime.callback(event => events.push(event.payload))
     await runtime.invoke('plugin:event|listen', { event: 'pymss://worker-event', handler })
     assert.equal((await runtime.invoke('start_editor_mix_export', {
-      payload: { taskId: 'editor_export_sample', format: 'wav' },
+      payload: { taskId: 'editor_export_sample', formats: ['wav'] },
     })).started, true)
     await new Promise(resolve => setTimeout(resolve, 350))
     assert.ok(events.some(event => event.type === 'editor_mix_exported' && event.taskId === 'editor_export_sample'))

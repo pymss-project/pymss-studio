@@ -1,7 +1,7 @@
 import { emitTo, listen, type UnlistenFn } from '@tauri-apps/api/event'
 import { getCurrentWindow } from '@tauri-apps/api/window'
 
-export type EditorExportPreference = { format: 'wav' | 'flac'; bitDepth: string }
+export type EditorExportPreference = Partial<Record<'wavBitDepth' | 'flacBitDepth' | 'mp3BitRate' | 'm4aBitRate', string>>
 type Request = EditorExportPreference & { requestId: string; windowLabel: string }
 type Response = { requestId: string; error?: string }
 const REQUEST_EVENT = 'pymss://editor-export-preference-request'
@@ -11,14 +11,15 @@ export function listenForEditorExportPreferences(save: (preference: EditorExport
   return listen<Request>(REQUEST_EVENT, async ({ payload }) => {
     if (!payload || typeof payload.requestId !== 'string' || typeof payload.windowLabel !== 'string'
       || !payload.windowLabel.startsWith('editor-')) return
-    const response: Response = { requestId: payload.requestId }
+    const { requestId, windowLabel, ...preference } = payload
+    const response: Response = { requestId }
     try {
-      await save({ format: payload.format, bitDepth: payload.bitDepth })
+      await save(preference)
     } catch (error) {
       response.error = error instanceof Error ? error.message : String(error)
     }
     // The exporting window may have closed while persistence was pending.
-    await emitTo(payload.windowLabel, RESPONSE_EVENT, response).catch(() => undefined)
+    await emitTo(windowLabel, RESPONSE_EVENT, response).catch(() => undefined)
   })
 }
 

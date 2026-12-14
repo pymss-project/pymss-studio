@@ -126,17 +126,19 @@ export type EditorAssetTreeNode = {
   assets: EditorAsset[]
 }
 
-export type EditorExportFormat = 'wav' | 'flac'
+export type EditorExportFormat = 'wav' | 'flac' | 'mp3' | 'm4a'
 export type EditorExportSampleRate = 'auto' | 32000 | 44100 | 48000
 export type EditorExportAudioParams = {
   wavBitDepth?: string
   flacBitDepth?: string
+  mp3BitRate?: string
+  m4aBitRate?: string
   sampleRate?: EditorExportSampleRate
   peakProtection?: boolean
 }
 
 export type EditorExportOptions = {
-  format?: EditorExportFormat
+  formats?: EditorExportFormat[]
   exportDir?: string
   fileName?: string
   audioParams?: EditorExportAudioParams

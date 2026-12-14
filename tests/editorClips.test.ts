@@ -15,6 +15,7 @@ import {
   syncSingleClipFadeCompatibility,
   timelineClipEdges,
   timelineDuration,
+  tracksInMix,
 } from '../src/features/editor/utils/editorClips.ts'
 import type { EditorClip, EditorSource, EditorTrack } from '../src/features/editor/types.ts'
 
@@ -311,5 +312,24 @@ describe('fitting clips to a shortened source', () => {
     const [only] = tracks[0]!.clips
     assert.deepEqual([only!.duration, only!.fadeIn, only!.fadeOut], [1.5, 1.5, 1.5])
     assert.deepEqual([tracks[0]!.fadeIn, tracks[0]!.fadeOut], [1.5, 1.5])
+  })
+})
+
+describe('tracks in the exported mix', () => {
+  const sources = new Map([['s', { id: 's', duration: 4 } as EditorSource]])
+  const make = (id: string, patch: Partial<EditorTrack> = {}) => ({
+    id, sourceId: 's', volume: 1, muted: false, solo: false, fadeIn: 0, fadeOut: 0, ...patch,
+  }) as EditorTrack
+  const mixed = (...tracks: EditorTrack[]) => tracksInMix(tracks, sources).map(track => track.id)
+  const clip = (patch: Partial<EditorClip>) => [{ id: 'c', assetId: 's', start: 0, offset: 0, duration: 4, volume: 1, muted: false, ...patch }] as EditorClip[]
+
+  it('leaves out muted, silent and empty tracks', () => {
+    assert.deepEqual(mixed(make('a', { muted: true }), make('b'), make('c')), ['b', 'c'])
+    assert.deepEqual(mixed(make('a', { volume: 0 }), make('b', { sourceId: '' }), make('c', { clips: clip({ muted: true }) }),
+      make('d', { clips: clip({ volume: 0 }) }), make('e')), ['e'])
+  })
+
+  it('keeps only soloed tracks, unless they are also muted', () => {
+    assert.deepEqual(mixed(make('a', { solo: true }), make('b'), make('c', { solo: true, muted: true })), ['a'])
   })
 })

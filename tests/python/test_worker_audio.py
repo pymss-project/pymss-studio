@@ -20,6 +20,7 @@ if __package__:
 else:
     import _bootstrap as _worker_test_bootstrap
 
+import worker_audio
 from worker_audio import _DiskMixBuffer, _read_audio, _resample_audio, cmd_export_editor_mix
 
 
@@ -114,7 +115,7 @@ class EditorEffectTests(unittest.TestCase):
                 }],
             },
             "exportDir": str(root / "output"),
-            "format": "wav",
+            "formats": ["wav"],
         }
 
     def test_disk_mix_buffer_grows_without_losing_mono_or_stereo_content(self) -> None:
@@ -252,7 +253,7 @@ class EditorEffectTests(unittest.TestCase):
             self.assertEqual(events[-1]["sampleRate"], 48000)
 
             payload["fileName"] = "rates_44100.flac"
-            payload["format"] = "flac"
+            payload["formats"] = ["flac"]
             payload["audioParams"] = {"sampleRate": 44100, "flacBitDepth": "PCM_24"}
             with mock.patch("worker_audio.emit"):
                 self.assertEqual(cmd_export_editor_mix(payload), 0)
@@ -520,7 +521,7 @@ class EditorEffectTests(unittest.TestCase):
             })
             for format_name in ("wav", "flac"):
                 with self.subTest(format=format_name):
-                    payload["format"] = format_name
+                    payload["formats"] = [format_name]
                     with mock.patch("worker_audio.emit") as emit:
                         self.assertEqual(cmd_export_editor_mix(payload), 0)
                     result = emit.call_args.args[1]
@@ -540,7 +541,7 @@ class EditorEffectTests(unittest.TestCase):
             project["tracks"][0]["clips"][0].update(start=0.25, duration=0.25, muted=True)
             for format_name in ("wav", "flac"):
                 with self.subTest(format=format_name):
-                    payload["format"] = format_name
+                    payload["formats"] = [format_name]
                     with mock.patch("worker_audio.emit") as emit, mock.patch("worker_audio._read_editor_audio") as read:
                         self.assertEqual(cmd_export_editor_mix(payload), 0)
                     read.assert_not_called()
@@ -550,6 +551,57 @@ class EditorEffectTests(unittest.TestCase):
                     self.assertEqual(rendered.shape, (16000, 2))
                     self.assertEqual(result["duration"], 0.5)
                     np.testing.assert_array_equal(rendered, 0)
+
+    def test_export_writes_every_selected_format_from_one_mix(self) -> None:
+        import av
+
+        with tempfile.TemporaryDirectory() as temp_value:
+            root = Path(temp_value)
+            source = root / "source.wav"
+            rate = 44100
+            tone = 0.25 * np.sin(2 * np.pi * 440 * np.arange(rate * 7, dtype=np.float32) / rate)
+            sf.write(source, np.stack([tone, tone * 0.5], axis=1), rate, subtype="FLOAT")
+            payload = self._export_payload(root, source, name="multi")
+            payload["project"]["assets"][0].update(sampleRate=rate, duration=7, channels=2)
+            payload["project"]["tracks"][0]["clips"][0]["duration"] = 7
+            payload["formats"] = ["wav", "flac", "mp3", "m4a"]
+            payload["audioParams"] = {"wavBitDepth": "PCM_16", "flacBitDepth": "PCM_24", "mp3BitRate": "320k", "m4aBitRate": "256k"}
+            events: list[tuple[str, dict]] = []
+            with mock.patch("worker_audio.emit", side_effect=lambda kind, value, **_: events.append((kind, value))), \
+                 mock.patch("worker_audio._read_editor_audio", wraps=worker_audio._read_editor_audio) as read:
+                self.assertEqual(cmd_export_editor_mix(payload), 0)
+
+            self.assertEqual(read.call_count, 1)
+            output = root / "output"
+            expected = [output / f"multi_mix.{value}" for value in payload["formats"]]
+            self.assertEqual([Path(path) for path in events[-1][1]["paths"]], expected)
+            self.assertEqual(sorted(output.iterdir()), sorted(expected))
+            progress = [value["completed"] for kind, value in events if kind == "editor_export_progress"]
+            self.assertEqual(progress, sorted(progress))
+            self.assertEqual(sf.info(expected[0]).subtype, "PCM_16")
+            self.assertEqual(sf.info(expected[1]).subtype, "PCM_24")
+            for path, codec in ((expected[2], "mp3"), (expected[3], "aac")):
+                with self.subTest(path=path.name), av.open(str(path)) as container:
+                    stream = container.streams.audio[0]
+                    self.assertTrue(stream.codec_context.name.startswith(codec))
+                    self.assertEqual((stream.rate, stream.channels), (rate, 2))
+                    decoded = np.concatenate([frame.to_ndarray() for frame in container.decode(stream)], axis=1)
+                    self.assertAlmostEqual(decoded.shape[1] / rate, 7, delta=0.1)
+                    middle = decoded[:, rate:6 * rate]
+                    np.testing.assert_allclose(np.sqrt(np.mean(middle ** 2, axis=1)), [0.1768, 0.0884], rtol=0.03)
+
+    def test_a_failed_format_publishes_none_of_the_selected_files(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_value:
+            root = Path(temp_value)
+            source = root / "source.wav"
+            sf.write(source, np.ones(9600, dtype=np.float32) * 0.1, 48000)
+            payload = self._export_payload(root, source, name="failed")
+            payload["project"]["assets"][0]["sampleRate"] = 48000
+            payload["formats"] = ["wav", "mp3"]
+            with mock.patch("worker_audio.emit"), mock.patch("worker_audio.emit_error", return_value=1), \
+                 mock.patch("av.open", side_effect=RuntimeError("encode failed")):
+                self.assertEqual(cmd_export_editor_mix(payload), 1)
+            self.assertEqual(list((root / "output").iterdir()), [])
 
     def test_master_pan_reports_the_final_stereo_channel_count(self) -> None:
         with tempfile.TemporaryDirectory() as temp_value:

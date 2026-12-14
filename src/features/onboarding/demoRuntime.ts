@@ -241,7 +241,7 @@ export function createDemoRuntime(config: DemoConfig) {
       return pcm.buffer
     }
     if (command === 'start_editor_mix_export') {
-      later(() => worker('editor_mix_exported', payload.taskId, { path: output + '/mix.wav', duration: 12, sampleRate: rate, channels: 2, format: payload.format }), 300)
+      later(() => worker('editor_mix_exported', payload.taskId, { path: `${output}/mix.${payload.formats[0]}`, paths: payload.formats.map((format: string) => `${output}/mix.${format}`), duration: 12, sampleRate: rate, channels: 2, format: payload.formats.join(',') }), 300)
       return { taskId: payload.taskId, started: true }
     }
     if (command === 'reveal_path' || command === 'save_text_file_dialog') return

@@ -8,14 +8,17 @@ const props = defineProps<{
   sessionName: string
   duration: number
   trackCount: number
+  mixedTrackCount: number
   exporting: boolean
   exportCancelling: boolean
   exportProgress: number
   exportProgressIndeterminate?: boolean
   exportProgressText: string
-  format: EditorExportFormat
+  formats: EditorExportFormat[]
   wavBitDepth: string
   flacBitDepth: string
+  mp3BitRate: string
+  m4aBitRate: string
   sampleRate: EditorExportSampleRate
   peakProtection: boolean
   fileName: string
@@ -25,9 +28,11 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   'update:show': [value: boolean]
-  'update:format': [value: EditorExportFormat]
+  'update:formats': [value: EditorExportFormat[]]
   'update:wav-bit-depth': [value: string]
   'update:flac-bit-depth': [value: string]
+  'update:mp3-bit-rate': [value: string]
+  'update:m4a-bit-rate': [value: string]
   'update:sample-rate': [value: EditorExportSampleRate]
   'update:peak-protection': [value: boolean]
   'update:file-name': [value: string]
@@ -39,10 +44,17 @@ const emit = defineEmits<{
 
 const { t } = useI18n()
 
-const exportFormatOptions = computed(() => [
-  { label: 'WAV', value: 'wav' as EditorExportFormat },
-  { label: 'FLAC', value: 'flac' as EditorExportFormat },
-])
+const exportFormatOptions: { label: string; value: EditorExportFormat }[] = [
+  { label: 'WAV', value: 'wav' },
+  { label: 'FLAC', value: 'flac' },
+  { label: 'MP3', value: 'mp3' },
+  { label: 'M4A', value: 'm4a' },
+]
+
+// Files are written in the displayed order, regardless of the order of selection.
+function updateFormats(value: (string | number)[]) {
+  emit('update:formats', exportFormatOptions.map(option => option.value).filter(format => value.includes(format)))
+}
 
 const wavBitDepthOptions = computed(() => [
   { label: 'PCM_16', value: 'PCM_16' },
@@ -54,6 +66,15 @@ const flacBitDepthOptions = computed(() => [
   { label: 'PCM_16', value: 'PCM_16' },
   { label: 'PCM_24', value: 'PCM_24' },
 ])
+
+const m4aBitRateOptions = computed(() => [
+  { label: t('audio.bitrate128'), value: '128k' },
+  { label: t('audio.bitrate192'), value: '192k' },
+  { label: t('audio.bitrate256'), value: '256k' },
+  { label: t('audio.bitrate320'), value: '320k' },
+  { label: t('audio.bitrate512'), value: '512k' },
+])
+const mp3BitRateOptions = computed(() => m4aBitRateOptions.value.filter(option => option.value !== '512k'))
 
 const sampleRateOptions = computed(() => [
   { label: t('editor.exportSampleRateAuto'), value: 'auto' as EditorExportSampleRate },
@@ -68,7 +89,10 @@ const sampleRateSummary = computed(() => props.sampleRate === 'auto'
 
 const exportSummaryRows = computed(() => [
   { label: t('editor.totalDuration'), value: props.duration ? `${Math.round(props.duration * 10) / 10}s` : '0s' },
-  { label: t('editor.tracks'), value: String(props.trackCount) },
+  {
+    label: t('editor.exportMixedTracks'),
+    value: props.mixedTrackCount === props.trackCount ? String(props.trackCount) : `${props.mixedTrackCount} / ${props.trackCount}`,
+  },
   { label: t('editor.exportSampleRateStrategy'), value: sampleRateSummary.value },
 ])
 
@@ -108,41 +132,66 @@ const exportSummaryRows = computed(() => [
         <section class="export-dialog__section export-dialog__section--stacked">
           <div class="export-dialog__section-title">{{ t('editor.exportParamsSection') }}</div>
           <div class="export-dialog__form">
-            <label class="export-dialog__field">
-              <span>{{ t('editor.exportFormat') }}</span>
-              <AppSelect
-                :value="format"
-                :label="t('editor.exportFormat')"
-                :options="exportFormatOptions"
-                size="small"
+            <div class="export-dialog__field">
+              <span id="editor-export-formats">{{ t('editor.exportFormat') }}</span>
+              <n-checkbox-group
+                class="export-formats"
+                role="group"
+                aria-labelledby="editor-export-formats"
+                :value="formats"
                 :disabled="exporting"
-                @update:value="(value: EditorExportFormat) => emit('update:format', value)"
-              />
-            </label>
+                @update:value="updateFormats"
+              >
+                <n-checkbox v-for="option in exportFormatOptions" :key="option.value" :value="option.value" :label="option.label" />
+              </n-checkbox-group>
+            </div>
 
-            <label class="export-dialog__field" v-if="format === 'wav'">
-              <span>{{ t('audio.wavBitDepth') }}</span>
-              <AppSelect
-                :value="wavBitDepth"
-                :label="t('audio.wavBitDepth')"
-                :options="wavBitDepthOptions"
-                size="small"
-                :disabled="exporting"
-                @update:value="(value: string) => emit('update:wav-bit-depth', value)"
-              />
-            </label>
-
-            <label class="export-dialog__field" v-if="format === 'flac'">
-              <span>{{ t('audio.flacBitDepth') }}</span>
-              <AppSelect
-                :value="flacBitDepth"
-                :label="t('audio.flacBitDepth')"
-                :options="flacBitDepthOptions"
-                size="small"
-                :disabled="exporting"
-                @update:value="(value: string) => emit('update:flac-bit-depth', value)"
-              />
-            </label>
+            <div v-if="formats.length" class="export-dialog__quality">
+              <label v-if="formats.includes('wav')" class="export-dialog__field">
+                <span>{{ t('audio.wavBitDepth') }}</span>
+                <AppSelect
+                  :value="wavBitDepth"
+                  :label="t('audio.wavBitDepth')"
+                  :options="wavBitDepthOptions"
+                  size="small"
+                  :disabled="exporting"
+                  @update:value="(value: string) => emit('update:wav-bit-depth', value)"
+                />
+              </label>
+              <label v-if="formats.includes('flac')" class="export-dialog__field">
+                <span>{{ t('audio.flacBitDepth') }}</span>
+                <AppSelect
+                  :value="flacBitDepth"
+                  :label="t('audio.flacBitDepth')"
+                  :options="flacBitDepthOptions"
+                  size="small"
+                  :disabled="exporting"
+                  @update:value="(value: string) => emit('update:flac-bit-depth', value)"
+                />
+              </label>
+              <label v-if="formats.includes('mp3')" class="export-dialog__field">
+                <span>{{ t('audio.mp3BitRate') }}</span>
+                <AppSelect
+                  :value="mp3BitRate"
+                  :label="t('audio.mp3BitRate')"
+                  :options="mp3BitRateOptions"
+                  size="small"
+                  :disabled="exporting"
+                  @update:value="(value: string) => emit('update:mp3-bit-rate', value)"
+                />
+              </label>
+              <label v-if="formats.includes('m4a')" class="export-dialog__field">
+                <span>{{ t('audio.m4aBitRate') }}</span>
+                <AppSelect
+                  :value="m4aBitRate"
+                  :label="t('audio.m4aBitRate')"
+                  :options="m4aBitRateOptions"
+                  size="small"
+                  :disabled="exporting"
+                  @update:value="(value: string) => emit('update:m4a-bit-rate', value)"
+                />
+              </label>
+            </div>
 
             <label class="export-dialog__field">
               <span>{{ t('editor.exportSampleRate') }}</span>
@@ -226,7 +275,7 @@ const exportSummaryRows = computed(() => [
           {{ t('common.cancel') }}
         </n-button>
         <n-button v-else secondary @click="emit('update:show', false)">{{ t('common.cancel') }}</n-button>
-        <n-button type="primary" :loading="exporting" @click="emit('confirm')">{{ t('editor.export') }}</n-button>
+        <n-button type="primary" :loading="exporting" :disabled="!formats.length" @click="emit('confirm')">{{ t('editor.export') }}</n-button>
       </div>
     </template>
   </n-modal>
@@ -292,6 +341,18 @@ const exportSummaryRows = computed(() => [
   gap: 10px;
 }
 
+.export-formats {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 18px;
+}
+
+.export-dialog__quality {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  gap: 10px;
+}
+
 .export-dialog__field {
   display: grid;
   gap: 6px;
@@ -302,7 +363,7 @@ const exportSummaryRows = computed(() => [
   align-items: center;
 }
 
-.export-dialog__field span {
+.export-dialog__field > span {
   color: var(--on-surface-muted);
   font-size: 11px;
   line-height: 1.2;

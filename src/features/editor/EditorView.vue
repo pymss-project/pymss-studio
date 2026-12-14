@@ -28,7 +28,7 @@ import { useEditorPlayback } from './composables/useEditorPlayback'
 import { useEditorProjectBridge } from './composables/useEditorProjectBridge'
 import { useEditorRecording } from './composables/useEditorRecording'
 import { useDiagnosticWindowState } from '@/features/diagnostics/windowState'
-import { adjacentClipEdge, timelineClipEdges } from './utils/editorClips'
+import { adjacentClipEdge, timelineClipEdges, tracksInMix } from './utils/editorClips'
 import type { EditorClipDrop, EditorMasterLimiter, EditorPanel, EditorTimelineTool } from './types'
 import type { EditorClipCommand } from './utils/editorClipShortcuts'
 import { useEditorShortcuts } from './composables/useEditorShortcuts'
@@ -140,9 +140,11 @@ const { isDraggingExternal, isDraggingExternalOnMixer, isImportingExternal, impo
 })
 const {
   showExportDialog,
-  exportFormatDraft,
+  exportFormatsDraft,
   exportWavBitDepthDraft,
   exportFlacBitDepthDraft,
+  exportMp3BitRateDraft,
+  exportM4aBitRateDraft,
   exportSampleRateDraft,
   exportPeakProtectionDraft,
   exportFileNameDraft,
@@ -152,9 +154,11 @@ const {
   exportProgressText,
   openExportDialog,
   setExportDialogVisible,
-  setExportFormat,
+  setExportFormats,
   setExportWavBitDepth,
   setExportFlacBitDepth,
+  setExportMp3BitRate,
+  setExportM4aBitRate,
   setExportSampleRate,
   setExportPeakProtection,
   setExportFileName,
@@ -168,6 +172,7 @@ const {
   message,
   t,
 })
+const mixedTrackCount = computed(() => editor.session ? tracksInMix(editor.session.tracks, editor.sourceMap).length : 0)
 const playback = useEditorPlayback({ editor, scrollEl: mixerScrollEl, trackHeaderWidth, followPlayback })
 const {
   transportVisualState,
@@ -977,23 +982,28 @@ watch(
       :session-name="sessionName"
       :duration="displayedTimelineDuration"
       :track-count="session?.tracks.length || 0"
+      :mixed-track-count="mixedTrackCount"
       :exporting="editor.exporting"
       :export-cancelling="editor.exportCancelling"
       :export-progress="exportProgressPercentage"
       :export-progress-indeterminate="!editor.exportProgress || (editor.exportProgress.phase === 'preparing' && editor.exportProgress.completed === 0)"
       :export-progress-text="exportProgressText"
-      :format="exportFormatDraft"
+      :formats="exportFormatsDraft"
       :wav-bit-depth="exportWavBitDepthDraft"
       :flac-bit-depth="exportFlacBitDepthDraft"
+      :mp3-bit-rate="exportMp3BitRateDraft"
+      :m4a-bit-rate="exportM4aBitRateDraft"
       :sample-rate="exportSampleRateDraft"
       :peak-protection="exportPeakProtectionDraft"
       :file-name="exportFileNameDraft"
       :export-dir="exportDirDraft"
       :export-dir-resolving="exportDirPicking"
       @update:show="setExportDialogVisible"
-      @update:format="setExportFormat"
+      @update:formats="setExportFormats"
       @update:wav-bit-depth="setExportWavBitDepth"
       @update:flac-bit-depth="setExportFlacBitDepth"
+      @update:mp3-bit-rate="setExportMp3BitRate"
+      @update:m4a-bit-rate="setExportM4aBitRate"
       @update:sample-rate="setExportSampleRate"
       @update:peak-protection="setExportPeakProtection"
       @update:file-name="setExportFileName"

@@ -24,6 +24,13 @@ export function clipsForTrack(track: EditorTrack, sourceMap: Map<string, EditorS
   }]
 }
 
+/** Tracks heard in the exported mix, matching the rules the export worker applies. */
+export function tracksInMix(tracks: EditorTrack[], sourceMap: Map<string, EditorSource>) {
+  const hasSolo = tracks.some(track => track.solo)
+  return tracks.filter(track => !track.muted && (!hasSolo || track.solo) && track.volume > 0
+    && clipsForTrack(track, sourceMap).some(clip => !clip.muted && clip.duration > 0 && clip.volume > 0))
+}
+
 export function clipIsActive(clip: EditorClip, timelineTime: number) {
   return timelineTime >= clip.start && timelineTime < clip.start + clip.duration
 }

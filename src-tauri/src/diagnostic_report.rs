@@ -819,7 +819,8 @@ pub(crate) fn summarize_request(command: &str, payload: &Value) -> Value {
             result[count] = json!(payload.get(key).and_then(Value::as_object).map_or(0, |fields| fields.len()));
         }
     } else if feature == "editor-export" {
-        result["parameters"] = summary.pick(payload, &["format", "projectId"]);
+        result["parameters"] = summary.pick(payload, &["projectId"]);
+        result["parameters"]["formats"] = summary.scalars(&payload["formats"]);
         if let Some(params) = payload.get("audioParams") {
             result["audioParams"] = summary.pick(params, AUDIO_FIELDS);
         }
@@ -2344,9 +2345,10 @@ mod tests {
         }
         let export = summarize_request(
             "export_editor_mix",
-            &json!({"taskId": "mix", "format": "flac", "audioParams": {"sampleRate": 48000}, "project": {"id": "p", "sources": [{"path": "/private/file"}], "tracks": [{"id": "1", "effects": {"reverb": 0.3}, "clips": [{"duration": 3}]}]}}),
+            &json!({"taskId": "mix", "formats": ["flac", "mp3"], "audioParams": {"sampleRate": 48000}, "project": {"id": "p", "sources": [{"path": "/private/file"}], "tracks": [{"id": "1", "effects": {"reverb": 0.3}, "clips": [{"duration": 3}]}]}}),
         );
         assert_eq!(export["project"]["clipCount"], 1);
+        assert_eq!(export["parameters"]["formats"]["items"], json!(["flac", "mp3"]));
         assert!(export["project"]["tracks"]["items"][0]
             .get("effects")
             .is_none());

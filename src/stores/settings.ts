@@ -914,14 +914,18 @@ export const useSettingsStore = defineStore('settings', () => {
   }
 
   async function saveEditorExportPreference(preference: EditorExportPreference) {
-    const allowed = preference.format === 'wav' ? ['PCM_16', 'PCM_24', 'FLOAT']
-      : preference.format === 'flac' ? ['PCM_16', 'PCM_24'] : []
-    if (!allowed.includes(preference.bitDepth)) throw new Error('Invalid export bit depth')
+    const targets = {
+      wavBitDepth: { value: wavBitDepth, allowed: ['PCM_16', 'PCM_24', 'FLOAT'] },
+      flacBitDepth: { value: flacBitDepth, allowed: ['PCM_16', 'PCM_24'] },
+      mp3BitRate: { value: mp3BitRate, allowed: ['128k', '192k', '256k', '320k'] },
+      m4aBitRate: { value: m4aBitRate, allowed: ['128k', '192k', '256k', '320k', '512k'] },
+    }
+    const entries = Object.entries(preference) as [keyof EditorExportPreference, string][]
+    if (entries.some(([key, value]) => !targets[key]?.allowed.includes(value))) throw new Error('Invalid export quality')
     if (!initialized.value) throw new Error('Settings are not initialized')
     const owner = isMainTaskOwner()
     if (!owner) await requestEditorExportPreference(preference)
-    if (preference.format === 'wav') wavBitDepth.value = preference.bitDepth
-    else flacBitDepth.value = preference.bitDepth
+    for (const [key, value] of entries) targets[key].value.value = value
     if (!owner) return
     // Flush the main window's current settings before acknowledging the export.
     await nextTick()

@@ -9,6 +9,8 @@ import subprocess
 import tempfile
 import time
 import traceback
+from collections.abc import Iterator
+from fractions import Fraction
 from pathlib import Path
 from typing import Any
 
@@ -516,10 +518,58 @@ def cmd_waveform_peaks(payload: dict[str, Any]) -> int:
         return emit_error("WAVEFORM_PEAKS_FAILED", str(exc), traceback.format_exc())
 
 
+_EDITOR_EXPORT_FORMATS = ("wav", "flac", "mp3", "m4a")
+
+
+def _write_editor_export(
+    path: Path, output_format: str, audio_params: dict[str, Any], sample_rate: int, channels: int, blocks: Iterator[Any],
+) -> None:
+    """Encode channel-first float blocks without loading the complete mix into memory."""
+    if output_format in {"wav", "flac"}:
+        import soundfile as sf  # type: ignore
+
+        allowed = {"PCM_16", "PCM_24", "FLOAT"} if output_format == "wav" else {"PCM_16", "PCM_24"}
+        requested = str(audio_params.get(f"{output_format}BitDepth") or "PCM_24").upper()
+        with sf.SoundFile(
+            str(path),
+            mode="w",
+            samplerate=sample_rate,
+            channels=channels,
+            format=output_format.upper(),
+            subtype=requested if requested in allowed else "PCM_24",
+        ) as output_file:
+            for block in blocks:
+                output_file.write(block.T)
+        return
+
+    import av  # type: ignore
+    import numpy as np  # type: ignore
+
+    # The temporary file name has no usable extension, so the container is explicit.
+    container_format, codec, default_rate = (
+        ("mp3", "libmp3lame", "320k") if output_format == "mp3" else ("ipod", "aac", "512k")
+    )
+    bit_rate = int(str(audio_params.get(f"{output_format}BitRate") or default_rate).removesuffix("k")) * 1000
+    layout = "stereo" if channels == 2 else "mono"
+    with av.open(str(path), "w", format=container_format) as container:
+        stream = container.add_stream(codec, rate=sample_rate)
+        stream.layout = layout
+        stream.bit_rate = bit_rate
+        position = 0
+        for block in blocks:
+            frame = av.AudioFrame.from_ndarray(np.ascontiguousarray(block), format="fltp", layout=layout)
+            frame.sample_rate = sample_rate
+            frame.time_base = Fraction(1, sample_rate)
+            frame.pts = position
+            position += block.shape[-1]
+            container.mux(stream.encode(frame))
+        container.mux(stream.encode())
+
+
 def cmd_export_editor_mix(payload: dict[str, Any]) -> int:
     project = payload.get("project") or {}
     export_dir = Path(payload.get("exportDir") or ".")
-    output_format = str(payload.get("format") or "wav").lower()
+    output_formats = list(dict.fromkeys(str(value).lower() for value in payload.get("formats") or ["wav"]))
     audio_params = payload.get("audioParams") or {}
     task_id_value = str(payload.get("taskId") or payload.get("requestId") or "").strip()
     task_id = task_id_value or None
@@ -545,13 +595,13 @@ def cmd_export_editor_mix(payload: dict[str, Any]) -> int:
         if cancel_path is not None and cancel_path.exists():
             raise _EditorExportCancelled()
 
-    if output_format not in {"wav", "flac"}:
-        return fail("EDITOR_EXPORT_FORMAT_UNSUPPORTED", f"Unsupported editor export format: {output_format}")
+    unsupported_formats = [value for value in output_formats if value not in _EDITOR_EXPORT_FORMATS]
+    if unsupported_formats:
+        return fail("EDITOR_EXPORT_FORMAT_UNSUPPORTED", f"Unsupported editor export format: {', '.join(unsupported_formats)}")
     if not project.get("tracks"):
         return fail("EDITOR_EXPORT_FAILED", "Project has no tracks")
     try:
         import numpy as np  # type: ignore
-        import soundfile as sf  # type: ignore
 
         if export_dir.exists() and not export_dir.is_dir():
             return fail("EDITOR_EXPORT_DIR_INVALID", "Export path is not a directory")
@@ -829,15 +879,12 @@ def cmd_export_editor_mix(payload: dict[str, Any]) -> int:
             report_progress("finalizing", 86 + int(block_index / peak_block_count * 6))
 
         peak_protection_value = audio_params.get("peak_protection", audio_params.get("peakProtection"))
-        requested_wav_subtype = str(
-            audio_params.get("wav_bit_depth") or audio_params.get("wavBitDepth") or "PCM_24"
-        ).upper()
-        float_output = output_format == "wav" and requested_wav_subtype == "FLOAT"
+        float_output = output_formats == ["wav"] and str(audio_params.get("wavBitDepth") or "").upper() == "FLOAT"
         peak_protection = bool(peak_protection_value)
         if not float_output and peak > 1.0 and not peak_protection:
             return fail(
                 "EDITOR_EXPORT_PEAK_EXCEEDED",
-                "Mix peaks exceed the output format's range. Lower the master volume, use WAV FLOAT, or enable peak protection.",
+                "Mix peaks exceed the range of a selected format. Lower the master volume, export WAV FLOAT only, or enable peak protection.",
             )
         peak_adjustment_db = 0.0
         peak_protection_applied = peak_protection and peak > 1.0
@@ -849,7 +896,7 @@ def cmd_export_editor_mix(payload: dict[str, Any]) -> int:
         project_name = str(project.get("name") or project.get("id") or "editor_mix")
         requested_name = str(payload.get("fileName") or "").strip()
         name_source = requested_name or project_name
-        for suffix in (".wav", ".flac"):
+        for suffix in (f".{value}" for value in _EDITOR_EXPORT_FORMATS):
             if name_source.lower().endswith(suffix):
                 name_source = name_source[:-len(suffix)]
                 break
@@ -859,66 +906,50 @@ def cmd_export_editor_mix(payload: dict[str, Any]) -> int:
             windows_stem.startswith(("COM", "LPT")) and windows_stem[3:] in set("123456789")
         ):
             safe_name = f"_{safe_name}"
-        output_path = export_dir / f"{safe_name}_mix.{output_format}"
-        if requested_name:
-            output_path = export_dir / f"{safe_name}.{output_format}"
-        subtype = None
-        if output_format == "wav":
-            requested = str(audio_params.get("wav_bit_depth") or audio_params.get("wavBitDepth") or "PCM_24").upper()
-            subtype = requested if requested in {"PCM_16", "PCM_24", "FLOAT"} else "PCM_24"
-        elif output_format == "flac":
-            requested = str(audio_params.get("flac_bit_depth") or audio_params.get("flacBitDepth") or "PCM_24").upper()
-            subtype = requested if requested in {"PCM_16", "PCM_24"} else "PCM_24"
+        output_stem = safe_name if requested_name else f"{safe_name}_mix"
+        block_count = math.ceil(total_samples / block_frames)
 
-        write_kwargs: dict[str, Any] = {}
-        if subtype:
-            write_kwargs["subtype"] = subtype
-        temporary_path: Path | None = None
+        def output_blocks(format_index: int, name: str) -> Iterator[Any]:
+            for block_index, start in enumerate(range(0, total_samples, block_frames), 1):
+                check_cancelled()
+                block = master_block(start, min(total_samples, start + block_frames))
+                if output_gain != 1.0:
+                    block *= output_gain
+                yield block
+                completed = (format_index + block_index / block_count) / len(output_formats)
+                report_progress("writing", 92 + int(completed * 7), name)
+
+        # Publish only after every format is encoded, so a failure or cancellation leaves no partial set.
+        temporary_paths: list[Path] = []
+        output_paths: list[Path] = []
         try:
+            for format_index, output_format in enumerate(output_formats):
+                check_cancelled()
+                file_descriptor, temporary_name = tempfile.mkstemp(
+                    prefix=f".pymss-export-{safe_task_id}-",
+                    suffix=f".{output_format}.part",
+                    dir=str(export_dir),
+                )
+                os.close(file_descriptor)
+                temporary_paths.append(Path(temporary_name))
+                _write_editor_export(
+                    temporary_paths[-1], output_format, audio_params, target_rate, channels,
+                    output_blocks(format_index, f"{output_stem}.{output_format}"),
+                )
             check_cancelled()
-            file_descriptor, temporary_name = tempfile.mkstemp(
-                prefix=f".pymss-export-{safe_task_id}-",
-                suffix=f".{output_format}.part",
-                dir=str(export_dir),
-            )
-            os.close(file_descriptor)
-            temporary_path = Path(temporary_name)
-            block_count = math.ceil(total_samples / block_frames)
-            with sf.SoundFile(
-                str(temporary_path),
-                mode="w",
-                samplerate=target_rate,
-                channels=channels,
-                format=output_format.upper(),
-                **write_kwargs,
-            ) as output_file:
-                for block_index, start in enumerate(range(0, total_samples, block_frames), 1):
-                    check_cancelled()
-                    end = min(total_samples, start + block_frames)
-                    block = master_block(start, end)
-                    if output_gain != 1.0:
-                        block *= output_gain
-                    output_file.write(block.T)
-                    report_progress(
-                        "writing",
-                        92 + int(block_index / block_count * 7),
-                        output_path.name,
-                    )
-            check_cancelled()
-            published_path = _publish_export_path(temporary_path, output_path)
-            temporary_path = None
-            output_path = published_path
-        except Exception:
-            if temporary_path is not None:
+            for temporary_path, output_format in zip(temporary_paths, output_formats):
+                output_paths.append(_publish_export_path(temporary_path, export_dir / f"{output_stem}.{output_format}"))
+        finally:
+            for temporary_path in temporary_paths:
                 temporary_path.unlink(missing_ok=True)
-            raise
-        report_progress("completed", 100, output_path.name)
+        report_progress("completed", 100, output_paths[0].name)
         emit("editor_mix_exported", {
-            "path": str(output_path),
+            "path": str(output_paths[0]),
+            "paths": [str(path) for path in output_paths],
             "duration": total_samples / target_rate,
             "sampleRate": target_rate,
             "channels": channels,
-            "format": output_path.suffix.lstrip("."),
+            "format": ",".join(output_formats),
             "peakProtectionApplied": peak_protection_applied,
             "peakAdjustmentDb": peak_adjustment_db,
         }, task_id=task_id)

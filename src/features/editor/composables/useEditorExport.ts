@@ -4,6 +4,7 @@ import { invoke } from '@tauri-apps/api/core'
 import type { MessageApiInjection } from 'naive-ui/es/message/src/MessageProvider'
 import type { ComposerTranslation } from 'vue-i18n'
 import type { EditorExportFormat, EditorExportSampleRate } from '../types'
+import type { EditorExportPreference } from '../utils/editorExportPreferences'
 import type { useEditorStore } from '../stores/editor'
 import { EditorExportCancelledError } from '../stores/editor'
 import type { useSettingsStore } from '@/stores/settings'
@@ -25,9 +26,11 @@ export function useEditorExport(options: UseEditorExportOptions) {
   let exportInFlight = false
 
   const showExportDialog = ref(false)
-  const exportFormatDraft = ref<EditorExportFormat>('wav')
+  const exportFormatsDraft = ref<EditorExportFormat[]>(['wav'])
   const exportWavBitDepthDraft = ref('PCM_24')
   const exportFlacBitDepthDraft = ref('PCM_24')
+  const exportMp3BitRateDraft = ref('320k')
+  const exportM4aBitRateDraft = ref('512k')
   const exportSampleRateDraft = ref<EditorExportSampleRate>('auto')
   const exportPeakProtectionDraft = ref(false)
   const exportFileNameDraft = ref('')
@@ -58,10 +61,13 @@ export function useEditorExport(options: UseEditorExportOptions) {
 
   function openExportDialog() {
     if (exportInFlight) return
-    exportFormatDraft.value = editor.exportFormat
+    exportFormatsDraft.value = [...editor.exportFormats]
     exportWavBitDepthDraft.value = settings.wavBitDepth
     exportFlacBitDepthDraft.value = settings.flacBitDepth
+    exportMp3BitRateDraft.value = settings.mp3BitRate
+    exportM4aBitRateDraft.value = settings.m4aBitRate
     const projectName = String(editor.session?.name || editor.session?.id || 'editor').trim()
+      .replace(/\.(wav|flac|mp3|m4a|aac|ogg|opus)$/i, '')
     exportFileNameDraft.value = `${projectName || 'editor'}_mix`
     exportDirDraft.value = editor.lastExport?.path
       ? editor.lastExport.path.replace(/[\\/][^\\/]+$/, '')
@@ -77,8 +83,8 @@ export function useEditorExport(options: UseEditorExportOptions) {
     if (!value) closeExportDialog()
   }
 
-  function setExportFormat(value: EditorExportFormat) {
-    exportFormatDraft.value = value
+  function setExportFormats(value: EditorExportFormat[]) {
+    exportFormatsDraft.value = value
   }
 
   function setExportWavBitDepth(value: string) {
@@ -87,6 +93,14 @@ export function useEditorExport(options: UseEditorExportOptions) {
 
   function setExportFlacBitDepth(value: string) {
     exportFlacBitDepthDraft.value = value
+  }
+
+  function setExportMp3BitRate(value: string) {
+    exportMp3BitRateDraft.value = value
+  }
+
+  function setExportM4aBitRate(value: string) {
+    exportM4aBitRateDraft.value = value
   }
 
   function setExportSampleRate(value: EditorExportSampleRate) {
@@ -121,26 +135,36 @@ export function useEditorExport(options: UseEditorExportOptions) {
     if (exportInFlight) return
     exportInFlight = true
     try {
-      const format = exportFormatDraft.value
-      const wavBitDepth = exportWavBitDepthDraft.value
-      const flacBitDepth = exportFlacBitDepthDraft.value
+      const formats = [...exportFormatsDraft.value]
+      const quality = {
+        wavBitDepth: exportWavBitDepthDraft.value,
+        flacBitDepth: exportFlacBitDepthDraft.value,
+        mp3BitRate: exportMp3BitRateDraft.value,
+        m4aBitRate: exportM4aBitRateDraft.value,
+      }
       const peakProtection = exportPeakProtectionDraft.value
       const result = await editor.exportMix({
-        format,
+        formats,
         exportDir: exportDirDraft.value.trim() || undefined,
         fileName: exportFileNameDraft.value.trim() || undefined,
         audioParams: {
-          wavBitDepth,
-          flacBitDepth,
+          ...quality,
           sampleRate: exportSampleRateDraft.value,
           peakProtection,
         },
       })
-      editor.exportFormat = format
-      message.success(t('editor.exported', { path: result.path }))
+      editor.exportFormats = formats
+      message.success(result.paths.length > 1
+        ? t('editor.exportedMultiple', { count: result.paths.length, names: result.paths.map(path => path.split(/[\\/]/).pop()).join(', ') })
+        : t('editor.exported', { path: result.path }))
       if (result.pluginTailLimited) message.warning(t('editor.plugins.tailLimited'), { duration: 10000 })
       try {
-        await settings.saveEditorExportPreference({ format, bitDepth: format === 'wav' ? wavBitDepth : flacBitDepth })
+        const preference: EditorExportPreference = {}
+        if (formats.includes('wav')) preference.wavBitDepth = quality.wavBitDepth
+        if (formats.includes('flac')) preference.flacBitDepth = quality.flacBitDepth
+        if (formats.includes('mp3')) preference.mp3BitRate = quality.mp3BitRate
+        if (formats.includes('m4a')) preference.m4aBitRate = quality.m4aBitRate
+        await settings.saveEditorExportPreference(preference)
       } catch (error) {
         studioLog.warn('Failed to save editor export preference', error)
         message.warning(t('editor.exportPreferencesSaveFailed'))
@@ -174,9 +198,11 @@ export function useEditorExport(options: UseEditorExportOptions) {
 
   return {
     showExportDialog,
-    exportFormatDraft,
+    exportFormatsDraft,
     exportWavBitDepthDraft,
     exportFlacBitDepthDraft,
+    exportMp3BitRateDraft,
+    exportM4aBitRateDraft,
     exportSampleRateDraft,
     exportPeakProtectionDraft,
     exportFileNameDraft,
@@ -187,9 +213,11 @@ export function useEditorExport(options: UseEditorExportOptions) {
     openExportDialog,
     closeExportDialog,
     setExportDialogVisible,
-    setExportFormat,
+    setExportFormats,
     setExportWavBitDepth,
     setExportFlacBitDepth,
+    setExportMp3BitRate,
+    setExportM4aBitRate,
     setExportSampleRate,
     setExportPeakProtection,
     setExportFileName,

@@ -112,7 +112,8 @@ test('export blocks offline clips in the mix and preserves the timing of exclude
   assert.equal(exports.length, 0)
 
   editor.setClipMuted(first.id, clip.id, true)
-  await editor.exportMix('wav')
+  await editor.exportMix({ formats: ['flac', 'mp3'] })
+  assert.deepEqual(exports[0].formats, ['flac', 'mp3'])
   assert.deepEqual(exports[0].project.tracks[0].clips[0], { ...clip, muted: true })
 
   editor.setClipMuted(first.id, clip.id, false)
