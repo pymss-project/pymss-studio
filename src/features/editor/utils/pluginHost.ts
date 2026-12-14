@@ -70,7 +70,7 @@ function scheduleMonitor(reset = false) {
     const current = loaded
     if (!current || current.unavailable) return
     try {
-      // The playback adapter already polls at 100 ms; an idle native editor still needs observation.
+      // The playback adapter already polls the host; an idle native editor still needs observation.
       if (Date.now() - current.lastStatus >= (current.openEditors.length && current.nativeTransport ? 75 : 750)) await pluginHostRequest({ op: 'status', projectId: current.project.id })
       if (loaded === current && current.openEditors.length && !current.error && Date.now() - current.lastFallback >= 15000) {
         current.lastFallback = Date.now(); current.dirty = true; publish()

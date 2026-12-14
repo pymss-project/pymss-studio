@@ -3,8 +3,12 @@ import i18n from '@/i18n'
 import type { useEditorStore } from '../stores/editor'
 import { useEditorPlaybackStore } from '../stores/editorPlayback'
 import { hasEditorPlugins, pluginProjectSignature } from '../utils/editorPlugins'
-import { extrapolateTransportPosition, type TransportAnchor } from '../utils/editorTime'
+import { correctTransportAnchor, extrapolateTransportPosition, type TransportAnchor } from '../utils/editorTime'
 import { ensurePluginSession, PluginHostDialogPendingError, pluginHostCapabilities, pluginHostRequest, type PluginHostStatus } from '../utils/pluginHost'
+
+// Level meters need a steady report while audio plays; a paused host is only observed.
+const PLAYING_POLL_MS = 33
+const PAUSED_POLL_MS = 100
 
 type PlaybackHandoff = {
   isCurrent: () => boolean
@@ -125,7 +129,6 @@ export function useEditorNativePlayback(
     failedProjectId = null
     playback.clearError()
     const recording = recordingOwnsPosition(projectId)
-    if (!recording && !preservePosition) playback.setCurrentTime(result.position)
     playback.setMasterLevel(result.masterLevel || [0, 0])
     playback.setTrackLevels(result.levels || {})
     const master = result.masterLevel || [0, 0]
@@ -135,9 +138,15 @@ export function useEditorNativePlayback(
     // The host reports from its UI thread, which a plugin window can block while it is dragged.
     // The playhead follows elapsed time between reports, and each report corrects it.
     if (result.playing && !recording && !preservePosition && playback.status === 'playing') {
-      anchor = { position: result.position, duration: result.duration, at: performance.now(), rate: result.playbackRate ?? 1 }
+      const now = performance.now()
+      anchor = correctTransportAnchor(anchor,
+        { position: result.position, duration: result.duration, at: now, rate: result.playbackRate ?? 1 }, playback.loop)
+      playback.setCurrentTime(anchor.position)
       if (frame === null && typeof requestAnimationFrame === 'function') frame = requestAnimationFrame(advanceFrame)
-    } else stopFrame()
+    } else {
+      stopFrame()
+      if (!recording && !preservePosition) playback.setCurrentTime(result.position)
+    }
     followPlayhead()
   }
 
@@ -160,7 +169,7 @@ export function useEditorNativePlayback(
         polling = false
         if (pollingEnabled && playback.status !== 'error') schedulePoll()
       }
-    }, 100)
+    }, playback.status === 'playing' ? PLAYING_POLL_MS : PAUSED_POLL_MS)
   }
 
   async function play(position = playback.currentTime, handoff?: PlaybackHandoff) {

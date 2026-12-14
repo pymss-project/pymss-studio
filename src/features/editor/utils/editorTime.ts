@@ -37,6 +37,17 @@ export function extrapolateTransportPosition(anchor: TransportAnchor, now: numbe
   return Math.min(position, anchor.duration)
 }
 
+/**
+ * 用新报告校正播放位置。宿主按音频设备的回调块上报位置，自带数毫秒抖动；
+ * 偏差较小时只修正一部分，使播放指针匀速前进，偏差较大（循环回绕、设备停顿）时直接采用报告值。
+ */
+export function correctTransportAnchor(previous: TransportAnchor | null, report: TransportAnchor, loop: boolean): TransportAnchor {
+  if (!previous || previous.rate !== report.rate) return report
+  const predicted = extrapolateTransportPosition(previous, report.at, loop)
+  const error = report.position - predicted
+  return Math.abs(error) < 0.05 ? { ...report, position: predicted + error * 0.15 } : report
+}
+
 /** Seconds as m:ss.mmm (or h:mm:ss.mmm), for editable timing fields. */
 export function formatTimecodeMs(value: number): string {
   const totalMs = Math.round((Number.isFinite(value) && value > 0 ? value : 0) * 1000)

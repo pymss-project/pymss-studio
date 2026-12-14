@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
-import { extrapolateTransportPosition, formatTimecodeMs, parseTimecode } from '../src/features/editor/utils/editorTime.ts'
+import { correctTransportAnchor, extrapolateTransportPosition, formatTimecodeMs, parseTimecode } from '../src/features/editor/utils/editorTime.ts'
 
 describe('native transport position', () => {
   const anchor = { position: 10, duration: 60, at: 1000 }
@@ -46,5 +46,30 @@ describe('editable timecodes', () => {
     assert.equal(parseTimecode('12.5'), 12.5)
     assert.equal(parseTimecode('0,25'), 0.25)
     for (const value of ['', 'abc', '1:75', '1.5:20', '1:2:3:4', '-3']) assert.equal(parseTimecode(value), null)
+  })
+})
+
+describe('correctTransportAnchor', () => {
+  const report = (position: number, at: number, rate = 1) => ({ position, at, rate, duration: 60 })
+
+  it('advances steadily through jittered reports and converges on the host clock', () => {
+    let anchor = correctTransportAnchor(null, report(10, 0), false)
+    assert.equal(anchor.position, 10)
+    let largest = 0
+    for (let index = 1; index <= 120; index++) {
+      const at = index * 33
+      const reported = 10.02 + at / 1000 + (index % 2 ? 0.005 : -0.005)
+      const predicted = extrapolateTransportPosition(anchor, at, false)
+      anchor = correctTransportAnchor(anchor, report(reported, at), false)
+      if (index > 40) largest = Math.max(largest, Math.abs(anchor.position - predicted))
+    }
+    assert.ok(largest < 0.0015, `visible correction of ${largest} s`)
+    assert.ok(Math.abs(anchor.position - (10.02 + 3.96)) < 0.002)
+  })
+
+  it('follows loop wraps, device stalls and rate changes immediately', () => {
+    assert.equal(correctTransportAnchor(report(59.98, 0), report(0.5, 33), false).position, 0.5)
+    assert.equal(correctTransportAnchor(report(10, 0), report(10, 100), false).position, 10)
+    assert.equal(correctTransportAnchor(report(10, 0), report(10.03, 33, 2), false).position, 10.03)
   })
 })

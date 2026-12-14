@@ -182,9 +182,24 @@ pub(crate) enum Event {
     Render(Result<Value, String>),
 }
 
+/// Highest level rendered since the last report. Reports are less frequent than
+/// audio blocks, so keeping only the latest block would miss most short peaks.
+#[derive(Default)]
 struct Meter {
     left: AtomicU32,
     right: AtomicU32,
+}
+
+impl Meter {
+    /// Non-negative floats keep their order when compared as bits.
+    fn record(&self, level: [f32; 2]) {
+        self.left.fetch_max(level[0].to_bits(), Ordering::Relaxed);
+        self.right.fetch_max(level[1].to_bits(), Ordering::Relaxed);
+    }
+
+    fn take(&self) -> [f32; 2] {
+        [&self.left, &self.right].map(|level| f32::from_bits(level.swap(0, Ordering::Relaxed)))
+    }
 }
 
 #[derive(Default)]
@@ -304,17 +319,11 @@ impl Session {
         let meters: Arc<Vec<Meter>> = Arc::new(
             spec.tracks
                 .iter()
-                .map(|_| Meter {
-                    left: AtomicU32::new(0),
-                    right: AtomicU32::new(0),
-                })
+                .map(|_| Meter::default())
                 .collect(),
         );
         let cancel = Arc::new(AtomicBool::new(false));
-        let master_meter = Arc::new(Meter {
-            left: AtomicU32::new(0),
-            right: AtomicU32::new(0),
-        });
+        let master_meter = Arc::new(Meter::default());
         let (tx, rx) = bounded(256);
         let (events_tx, events) = bounded(32);
         let (producer, consumer) = output::audio_ring();
@@ -378,21 +387,13 @@ impl Session {
             .tracks
             .iter()
             .zip(self.meters.iter())
-            .map(|(t, m)| {
-                (
-                    t.id.clone(),
-                    json!([
-                        f32::from_bits(m.left.load(Ordering::Relaxed)),
-                        f32::from_bits(m.right.load(Ordering::Relaxed))
-                    ]),
-                )
-            })
+            .map(|(t, m)| (t.id.clone(), json!(m.take())))
             .collect();
         json!({ "projectId": self.spec.id, "sessionId": self.session_id, "stateRevision": self.state_revision,
             "openEditors": self.open_editors(), "unavailablePlugins": self.unavailable_plugins, "position": self.clock.position() as f64 / f64::from(self.sample_rate),
             "duration": self.spec.duration(), "sampleRate": self.sample_rate, "offline": self.offline,
             "playing": self.playback_intent(), "recovering": self.clock.recovering.load(Ordering::Acquire), "levels": levels,
-            "masterLevel": [f32::from_bits(self.master_meter.left.load(Ordering::Relaxed)), f32::from_bits(self.master_meter.right.load(Ordering::Relaxed))],
+            "masterLevel": self.master_meter.take(),
             "loop": self.looping, "playbackRate": self.playback_rate, "suppressedTrackIds": self.suppressed_track_ids,
             "underruns": self.clock.underruns.load(Ordering::Relaxed), "error": self.error })
     }
@@ -1243,8 +1244,7 @@ fn process(
                     if result.is_ok() {
                         for (meter, suppressed) in meters.iter().zip(graph.monitor_mask()) {
                             if *suppressed {
-                                meter.left.store(0, Ordering::Relaxed);
-                                meter.right.store(0, Ordering::Relaxed);
+                                meter.take();
                             }
                         }
                     }
@@ -1372,25 +1372,14 @@ fn process(
             }
         }
         for (meter, level) in meters.iter().zip(&graph.levels) {
-            meter.left.store(level[0].to_bits(), Ordering::Relaxed);
-            meter.right.store(level[1].to_bits(), Ordering::Relaxed);
+            meter.record(*level);
         }
-        master_meter.left.store(
-            graph.mix[0][..frames]
+        master_meter.record([0, 1].map(|channel| {
+            graph.mix[channel][..frames]
                 .iter()
                 .map(|v| v.abs())
                 .fold(0.0f32, f32::max)
-                .to_bits(),
-            Ordering::Relaxed,
-        );
-        master_meter.right.store(
-            graph.mix[1][..frames]
-                .iter()
-                .map(|v| v.abs())
-                .fold(0.0f32, f32::max)
-                .to_bits(),
-            Ordering::Relaxed,
-        );
+        }));
         input += frames as u64;
         // The callback owns completion; queued final frames must remain audible.
         if tempo.is_none() && !looping && position >= end {
@@ -1403,6 +1392,16 @@ fn process(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn meters_keep_the_highest_level_until_it_is_reported() {
+        let meter = Meter::default();
+        for level in [[0.1, 0.0], [0.9, 0.2], [0.3, 1.5], [0.0, 0.0]] {
+            meter.record(level);
+        }
+        assert_eq!(meter.take(), [0.9, 1.5]);
+        assert_eq!(meter.take(), [0.0, 0.0]);
+    }
 
     #[test]
     fn variable_tempo_wraps_and_seeks_on_the_source_clock() {
