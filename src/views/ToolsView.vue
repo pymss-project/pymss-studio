@@ -5,7 +5,7 @@ import { useRoute, useRouter, type LocationQueryRaw } from 'vue-router'
 import {
   ExtensionPuzzleOutline, SwapHorizontalOutline, InformationCircleOutline, AnalyticsOutline,
   CutOutline, GitMergeOutline, VolumeHighOutline, MicOutline, MusicalNoteOutline, PulseOutline,
-  ChevronDownOutline,
+  ContractOutline, ChevronDownOutline,
 } from '@vicons/ionicons5'
 import { loadPluginToolState, updatePluginToolState } from '@/features/plugin-marketplace/toolState'
 import { usePluginMarketplace } from '@/features/plugin-marketplace/composable'
@@ -102,7 +102,7 @@ function toolLabel(entry: PluginToolEntry) {
 function toolIcon(entry: PluginToolEntry) {
   const icons = {
     SwapHorizontalOutline, InformationCircleOutline, AnalyticsOutline, CutOutline,
-    GitMergeOutline, VolumeHighOutline, MicOutline, MusicalNoteOutline, PulseOutline,
+    GitMergeOutline, VolumeHighOutline, MicOutline, MusicalNoteOutline, PulseOutline, ContractOutline,
   }
   return icons[entry.icon as keyof typeof icons] || ExtensionPuzzleOutline
 }
