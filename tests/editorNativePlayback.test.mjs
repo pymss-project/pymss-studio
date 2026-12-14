@@ -245,3 +245,121 @@ test('relinking an asset keeps the live project and its unsaved plugin chain', a
   assert.deepEqual(project.pluginChain.map(plugin => plugin.id), ['live'])
   await editor.flushSave()
 })
+
+test('plugin loading is reported until the session is ready', async t => {
+  const { native, playback } = setup(t)
+  const invoke = window.__TAURI_INTERNALS__.invoke
+  let release
+  const gate = new Promise(resolve => { release = resolve })
+  window.__TAURI_INTERNALS__.invoke = async (command, args) => {
+    if (args?.request?.op === 'load') await gate
+    return invoke(command, args)
+  }
+  assert.equal(native.loadingPlugins.value, false)
+  const played = native.play(1)
+  await waitFor(() => native.loadingPlugins.value)
+  assert.equal(playback.status, 'starting')
+  release()
+  assert.equal(await played, true)
+  assert.equal(native.loadingPlugins.value, false)
+})
+
+function setupPreload(t) {
+  const ops = []
+  let sessions = 0
+  let gate = Promise.resolve()
+  window.__TAURI_INTERNALS__.invoke = async (command, args) => {
+    if (command === 'plugin_host_capabilities') return { enabled: true, formats: ['vst3'], recording: true }
+    if (command === 'save_editor_project') { ops.push('save'); return args.project }
+    assert.equal(command, 'plugin_host_request')
+    const { request } = args
+    ops.push(`${request.op}:${request.projectId}`)
+    if (request.op === 'load') { sessions += 1; await gate }
+    return { projectId: request.projectId, sessionId: `host-${sessions}`, stateRevision: 0, duration: 60,
+      playing: request.op === 'play', position: request.position ?? 0, states: { first: 'captured' } }
+  }
+  const pinia = createPinia()
+  const editor = useEditorStore(pinia)
+  const open = id => ({ id, name: id, masterVolume: 1, masterPan: 0, pluginChain: [{ ...slot('first'), state: 'saved' }],
+    sources: [], tracks: [], createdAt: 1, updatedAt: 1 })
+  editor.session = open('one')
+  const mount = () => {
+    let native
+    const app = renderer.createApp({ setup() { native = useEditorNativePlayback(editor, () => {}); return () => null } })
+    app.use(pinia).mount({})
+    return { native, app }
+  }
+  t.after(async () => {
+    await waitFor(() => !currentPluginSession())
+    editor.$dispose()
+  })
+  return { editor, ops, open, mount, hold() { let release; gate = new Promise(resolve => { release = resolve }); return release } }
+}
+
+test('opening a project loads its plugins without a notice or a save', async t => {
+  const { ops, mount } = setupPreload(t)
+  const { native, app } = mount()
+  await waitFor(() => currentPluginSession())
+  assert.equal(native.loadingPlugins.value, false)
+  await delay(1100)
+  app.unmount()
+  await waitFor(() => !currentPluginSession())
+  assert.deepEqual(ops.filter(op => op !== 'status:one'), ['load:one', 'unload:one'])
+})
+
+test('playback during a preload shows the notice, reuses the load and saves on release', async t => {
+  const { editor, ops, mount, hold } = setupPreload(t)
+  const release = hold()
+  const { native, app } = mount()
+  await waitFor(() => ops.includes('load:one'))
+  const played = native.play(1)
+  await waitFor(() => native.loadingPlugins.value)
+  release()
+  assert.equal(await played, true)
+  assert.equal(ops.filter(op => op === 'load:one').length, 1)
+  app.unmount()
+  await waitFor(() => !currentPluginSession())
+  assert.ok(ops.includes('save'))
+  assert.equal(editor.session.pluginChain[0].state, 'captured')
+})
+
+test('a project opened during a preload waits for the previous release', async t => {
+  const { editor, ops, open, mount, hold } = setupPreload(t)
+  const release = hold()
+  const { native, app } = mount()
+  await waitFor(() => ops.includes('load:one'))
+  editor.session = open('two')
+  await delay(20)
+  release()
+  await waitFor(() => currentPluginSession()?.project.id === 'two')
+  assert.equal(native.preloadingPlugins.value, false)
+  assert.deepEqual(ops.filter(op => !op.startsWith('status')), ['load:one', 'unload:one', 'load:two'])
+  app.unmount()
+})
+
+test('switching to a project without plugins during a preload ends the preload state', async t => {
+  const { editor, ops, open, mount, hold } = setupPreload(t)
+  const release = hold()
+  const { native, app } = mount()
+  await waitFor(() => ops.includes('load:one'))
+  editor.session = { ...open('two'), pluginChain: [] }
+  await delay(20)
+  release()
+  await waitFor(() => ops.includes('unload:one'))
+  assert.equal(native.preloadingPlugins.value, false)
+  app.unmount()
+})
+
+test('reopening a project while its preload is released keeps the new session', async t => {
+  const { ops, mount, hold } = setupPreload(t)
+  const release = hold()
+  const first = mount()
+  await waitFor(() => ops.includes('load:one'))
+  assert.equal(first.native.preloadingPlugins.value, true)
+  first.app.unmount()
+  const second = mount()
+  release()
+  await waitFor(() => ops.filter(op => op === 'load:one').length === 2 && currentPluginSession())
+  assert.deepEqual(ops.filter(op => !op.startsWith('status')), ['load:one', 'unload:one', 'load:one'])
+  second.app.unmount()
+})

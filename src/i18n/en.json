@@ -1012,6 +1012,7 @@
       "stateCaptureSuperseded": "The audio session changed; its previous plugin state was not applied.",
       "retrySave": "Retry save",
       "stateReloadRequired": "The audio session is unavailable. Reload plugins to restore their last saved state.",
+      "loadingPlugins": "Loading plugins…",
       "reloadPlugins": "Reload plugins",
       "reloadWarning": "Reload plugins from the last successfully saved project state? Uncaptured changes in the native plugin windows may be lost. Timeline and mixer edits will be retained.",
       "relocate": "Relocate",

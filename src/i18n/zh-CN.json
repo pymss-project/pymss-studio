@@ -1012,6 +1012,7 @@
       "stateCaptureSuperseded": "音频会话已变更，未应用过期的插件状态。",
       "retrySave": "重试保存",
       "stateReloadRequired": "音频会话无法连接。请重新加载插件以恢复最近保存的状态。",
+      "loadingPlugins": "正在加载插件…",
       "reloadPlugins": "重新加载插件",
       "reloadWarning": "是否从工程最近成功保存的状态重新加载插件？原生插件窗口中尚未捕获的修改可能丢失，当前时间线和混音编辑将保留。",
       "relocate": "重新定位",

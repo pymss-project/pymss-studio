@@ -1338,6 +1338,8 @@ export function useEditorPlayback(options: PlaybackOptions) {
     isActuallyPlaying,
     shouldFollowPlayhead,
     playbackError: error,
+    loadingPlugins: nativePlayback.loadingPlugins,
+    preloadingPlugins: nativePlayback.preloadingPlugins,
     playbackRate,
     setPlaybackRate,
     currentTime,

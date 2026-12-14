@@ -12,7 +12,7 @@ export type PluginScanStatus = { scanId: string; phase: 'collecting' | 'scanning
 export type PluginScanReport = { plugins: PluginDescriptor[]; failures: { path: string; message: string }[]; scanned: number; cached: number; blacklisted?: PluginScanBlacklistEntry[]; cancelled?: boolean }
 export type UnavailablePlugin = { slotId: string; message: string }
 export type PluginHostStatus = { projectId?: string; sessionId?: string; stateRevision?: number; transportOwner?: string; transportRevision?: number; openEditors?: string[]; unavailablePlugins?: UnavailablePlugin[]; position: number; playing: boolean; duration: number; playbackRate?: number; levels?: Record<string, [number, number]>; masterLevel?: [number, number]; error?: string }
-export type PluginSessionState = { project: EditorSession; sessionId: string; revision: number; dirty: boolean; error: string | null; openEditors: string[]; unavailablePlugins: UnavailablePlugin[]; unavailable: boolean; transportOwner?: string; interactionRequired?: boolean }
+export type PluginSessionState = { project: EditorSession; sessionId: string; revision: number; dirty: boolean; error: string | null; openEditors: string[]; unavailablePlugins: UnavailablePlugin[]; unavailable: boolean; preloaded?: boolean; transportOwner?: string; interactionRequired?: boolean }
 export class PluginHostDialogPendingError extends Error {
   constructor() { super(String(i18n.global.t('editor.plugins.dialogPending'))); this.name = 'PluginHostDialogPendingError' }
 }
@@ -129,6 +129,7 @@ function observeResponse(request: Record<string, unknown>, value: unknown) {
 async function requestNow<T>(request: Record<string, unknown>): Promise<T> {
   const current = loaded
   const update = current && request.projectId === current.project.id && pendingUpdate?.session === current ? pendingUpdate : null
+  if (current && request.projectId === current.project.id && request.op !== 'status' && request.op !== 'unload') current.preloaded = false
   try {
     const result = await invoke<T>('plugin_host_request', { request })
     // The native host drains a deferred update before returning the next successful reply.
@@ -172,17 +173,17 @@ export function assertPluginProjectSupported(project: EditorSession, formats?: r
   if (pluginProjectBlockReason(project, formats)) throw new Error(String(i18n.global.t('editor.plugins.formatBlocked')))
 }
 
-function acceptPluginLoad(project: EditorSession, signature: string, response: Partial<PluginHostStatus>, hostCapabilities: PluginHostCapabilities) {
+function acceptPluginLoad(project: EditorSession, signature: string, response: Partial<PluginHostStatus>, hostCapabilities: PluginHostCapabilities, preloaded: boolean) {
   recoveryGenerations.delete(project)
   pendingUpdate = null
   loaded = { project, sessionId: response.sessionId || `session-${++sessionSequence}`, revision: response.stateRevision || 0,
-    capturedRevision: -1, dirty: projectPluginSlots(project).length > 0, error: null, signature, unavailable: false, unavailablePlugins: response.unavailablePlugins || [], openEditors: response.openEditors || [], lastStatus: 0, lastFallback: Date.now(), nativeTransport: hostCapabilities.nativeTransport ?? Number.isSafeInteger(response.transportRevision), transportOwner: response.transportOwner,
+    capturedRevision: -1, dirty: !preloaded && projectPluginSlots(project).length > 0, preloaded, error: null, signature, unavailable: false, unavailablePlugins: response.unavailablePlugins || [], openEditors: response.openEditors || [], lastStatus: 0, lastFallback: Date.now(), nativeTransport: hostCapabilities.nativeTransport ?? Number.isSafeInteger(response.transportRevision), transportOwner: response.transportOwner,
     transportRevision: Number.isSafeInteger(response.transportRevision) && Number(response.transportRevision) >= 0 ? response.transportRevision : undefined }
   publish()
   scheduleMonitor()
 }
 
-async function ensureNow(project: EditorSession) {
+async function ensureNow(project: EditorSession, preload = false) {
   const hostCapabilities = await pluginHostCapabilities()
   assertPluginProjectSupported(project, hostCapabilities.formats || ['vst3'])
   if (!hostCapabilities.enabled) throw new Error(String(i18n.global.t('editor.plugins.unavailable')))
@@ -194,7 +195,7 @@ async function ensureNow(project: EditorSession) {
       // Status drains the outstanding load. Sending another load would replace the helper and reopen the dialog.
       const response = await requestNow<PluginHostStatus>({ op: 'status', projectId: pending.project.id })
       pendingLoad = null
-      if (pending.project === project) acceptPluginLoad(project, pending.signature, response, hostCapabilities)
+      if (pending.project === project) acceptPluginLoad(project, pending.signature, response, hostCapabilities, preload)
     } catch (cause) {
       if (cause instanceof PluginHostDialogPendingError) throw cause
       pendingLoad = null
@@ -237,7 +238,7 @@ async function ensureNow(project: EditorSession) {
   }
   if (op === 'load' || !loaded || loaded.project !== project) {
     pendingLoad = null
-    acceptPluginLoad(project, signature, response, hostCapabilities)
+    acceptPluginLoad(project, signature, response, hostCapabilities, preload)
   } else {
     recoveryGenerations.delete(project)
     loaded.signature = signature
@@ -246,6 +247,9 @@ async function ensureNow(project: EditorSession) {
   }
 }
 export function ensurePluginSession(project: EditorSession) { return enqueue(() => ensureNow(project)) }
+
+/** Loads a newly opened project. Until it is used, its plugins still hold the saved state and need no capture. */
+export function preloadPluginSession(project: EditorSession) { return enqueue(() => ensureNow(project, true)) }
 
 export function snapshotPluginStates(project: EditorSession, options: { force?: boolean; recovery?: boolean } = {}) {
   return enqueue(async () => {

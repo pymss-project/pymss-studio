@@ -185,6 +185,8 @@ const {
   setPlaybackRate,
   trackLevels,
   playbackError,
+  loadingPlugins,
+  preloadingPlugins,
   stop: playbackStop,
   requestPlay: playbackRequestPlay,
   requestPause: playbackRequestPause,
@@ -297,6 +299,18 @@ async function togglePlayback() {
   return toggleTransport()
 }
 
+// Some plugins take several seconds to start, while most sessions are ready at once.
+watch(loadingPlugins, (loading, _, onCleanup) => {
+  if (!loading) return
+  let notice: ReturnType<typeof message.loading> | null = null
+  const timer = setTimeout(() => {
+    notice = message.loading(t('editor.plugins.loadingPlugins'), { duration: 0 })
+  }, 300)
+  onCleanup(() => {
+    clearTimeout(timer)
+    notice?.destroy()
+  })
+})
 watch(playbackError, error => {
   if (error && !recordingBusy.value) message.error(error)
 }, { flush: 'sync' })
@@ -652,6 +666,8 @@ watch(() => editor.pluginStateError, error => {
 })
 
 onBeforeRouteLeave(async () => {
+  // Plugins that are still loading have nothing to save; they are released in the background.
+  if (preloadingPlugins.value) return true
   try {
     if (editor.session) await editor.releasePluginSession(editor.session)
     return true

@@ -909,8 +909,8 @@ export const useEditorStore = defineStore('editor', () => {
     if (await unloadPendingPluginLoad(project.id)) return
     const host = currentPluginSession()
     if (host?.project.id !== project.id) return
-    // A tempo-only preview has no plugin state to capture or persist.
-    if (!hasEditorPlugins(project) && !host.dirty && !host.error) {
+    // A tempo-only preview or an unused preload has no plugin state to capture or persist.
+    if ((!hasEditorPlugins(project) || host.preloaded) && !host.dirty && !host.error) {
       await drainPendingSaves()
       await unloadPluginSession(project.id)
       return
