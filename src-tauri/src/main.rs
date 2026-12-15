@@ -237,6 +237,8 @@ fn main() {
             commands::app_cmd::debug_log_read,
             commands::app_cmd::check_managed_update,
             commands::app_cmd::start_managed_update,
+            commands::app_cmd::check_managed_update_install,
+            commands::app_cmd::install_managed_update,
             commands::app_cmd::confirm_managed_update_startup,
             commands::app_cmd::get_managed_update_state,
             commands::app_cmd::check_application_integrity,
@@ -325,6 +327,7 @@ fn main() {
                 window_state::save(app);
                 app.state::<commands::plugin_host::PluginHostState>().shutdown();
                 python::worker::shutdown_idle_inference();
+                update_manager::discard_pending_download();
                 session_log::finish_automatic_reports(app);
                 // A new launch may start normally while this process waits for the update helper.
                 drop(single_instance.take());

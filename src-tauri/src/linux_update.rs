@@ -309,17 +309,13 @@ mod platform {
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .map_err(|_| failure("Another application update is already in progress"))?;
         let _running = UpdateGuard;
-        drop(worker::acquire_application_update()?);
-        if app.webview_windows().keys().any(|label| label != "main") {
-            return Err(failure("Save your changes and close additional editor windows before installing an application update"));
-        }
         let target = current_image()?;
         check_location(&target)?;
-        drop(crate::cli_access::installed_application(&target, true)?);
         let original = identity(&target)?;
         let stage = tempfile::Builder::new()
             .prefix(".pymss-studio-update-")
             .tempdir_in(target.parent().unwrap())?;
+        update_manager::track_pending_download(stage.path());
         let image = stage.path().join("update.AppImage");
         let candidates = update_manager::download_candidates(
             &update.version,
@@ -345,6 +341,7 @@ mod platform {
                 last_error.unwrap_or_else(|| failure("No update download source is available"))
             );
         }
+        update_manager::wait_for_install_request(app).await?;
         let app = app.clone();
         let version = update.version.clone();
         tauri::async_runtime::spawn_blocking(move || -> AppResult<()> {

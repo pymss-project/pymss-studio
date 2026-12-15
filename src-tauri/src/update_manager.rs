@@ -7,6 +7,7 @@ use minisign_verify::{PublicKey, Signature};
 use reqwest::{NoProxy, Proxy};
 use semver::Version;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::fs;
 use std::fs::OpenOptions;
 use std::io::Cursor;
@@ -15,6 +16,7 @@ use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::thread;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter, Manager};
 use tauri_plugin_updater::{Update, UpdaterBuilder, UpdaterExt};
@@ -45,6 +47,70 @@ static UPDATE_RESTART_REQUIRED: AtomicBool = AtomicBool::new(false);
 
 pub fn restart_required() -> bool {
     UPDATE_RESTART_REQUIRED.load(Ordering::SeqCst)
+}
+
+type InstallRequest = tauri::async_runtime::Sender<()>;
+/// Resumes the downloaded update that is waiting for the user to restart the application.
+static PENDING_INSTALL: Mutex<Option<InstallRequest>> = Mutex::new(None);
+/// Download directory of an update that has not started installing. The application usually
+/// exits while the update is still waiting, which skips the directory's own cleanup.
+static PENDING_DOWNLOAD: Mutex<Option<PathBuf>> = Mutex::new(None);
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(crate) fn track_pending_download(directory: &Path) {
+    if let Ok(mut pending) = PENDING_DOWNLOAD.lock() {
+        *pending = Some(directory.to_path_buf());
+    }
+}
+
+/// Removes an update that was downloaded, or partly downloaded, but not installed.
+pub fn discard_pending_download() {
+    let directory = PENDING_DOWNLOAD.lock().ok().and_then(|mut pending| pending.take());
+    if let Some(directory) = directory.filter(|directory| directory.exists()) {
+        if let Err(error) = fs::remove_dir_all(&directory) {
+            crate::session_log::early("WARN", "update.diagnostic", &format!("Unable to remove the unused update download: {error}"));
+        }
+    }
+}
+
+/// Holds a downloaded update until the user restarts the application to install it.
+pub(crate) async fn wait_for_install_request(app: &AppHandle) -> AppResult<()> {
+    let mut request = register_pending_install()?;
+    let _ = app.emit(UPDATE_EVENT, serde_json::json!({ "event": "Downloaded" }));
+    request.recv().await
+        .ok_or_else(|| AppError::Worker("The downloaded update is no longer available. Download it again.".into()))?;
+    // The installation owns its download directory from here, including any retained backup.
+    if let Ok(mut pending) = PENDING_DOWNLOAD.lock() {
+        pending.take();
+    }
+    Ok(())
+}
+
+fn register_pending_install() -> AppResult<tauri::async_runtime::Receiver<()>> {
+    let (sender, receiver) = tauri::async_runtime::channel(1);
+    *PENDING_INSTALL.lock().map_err(|_| AppError::Worker("Pending update lock poisoned".into()))? = Some(sender);
+    Ok(receiver)
+}
+
+/// Resumes the waiting update. Its outcome is reported by the request that downloaded it.
+pub fn install_downloaded() -> AppResult<()> {
+    PENDING_INSTALL.lock().map_err(|_| AppError::Worker("Pending update lock poisoned".into()))?
+        .take()
+        .and_then(|request| request.try_send(()).ok())
+        .ok_or_else(|| AppError::Worker("No downloaded update is waiting to be installed".into()))
+}
+
+/// Reports work that has to finish before installing, while the download can still be kept.
+pub fn ensure_install_ready(app: &AppHandle) -> AppResult<()> {
+    let busy = |error: AppError| AppError::Worker(format!("APPLICATION_UPDATE_BUSY: {error}"));
+    drop(crate::python::worker::acquire_application_update().map_err(busy)?);
+    #[cfg(windows)]
+    drop(crate::cli_access::application(&current_app_root()?, true).map_err(busy)?);
+    #[cfg(target_os = "macos")]
+    drop(crate::cli_access::installed_application(&crate::macos_update::current_bundle()?, true).map_err(busy)?);
+    #[cfg(target_os = "linux")]
+    drop(crate::cli_access::installed_application(&crate::linux_update::current_image()?, true).map_err(busy)?);
+    ensure_update_idle(&app.state::<AppState>(), app.webview_windows().keys().any(|label| label != "main"))
 }
 
 /// Set when the managed-update helper that launched this process is still verifying it.
@@ -138,13 +204,23 @@ impl UpdateChannel {
     }
 }
 
+/// Release text added by the metadata generator. Older or edited metadata leaves it empty.
+fn localized_items(metadata: &serde_json::Value, key: &str) -> HashMap<String, Vec<String>> {
+    metadata.get(key).cloned()
+        .and_then(|value| serde_json::from_value(value).ok())
+        .unwrap_or_default()
+}
+
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ManagedUpdateInfo {
     pub current_version: String,
     pub version: String,
     pub date: Option<String>,
-    pub body: Option<String>,
+    /// Highlights of the release keyed by interface language.
+    pub release_notes: HashMap<String, Vec<String>>,
+    /// Compatibility and migration notes of the release keyed by interface language.
+    pub upgrade_notes: HashMap<String, Vec<String>>,
     pub prerelease: bool,
     pub distribution: DistributionKind,
     pub auto_update_supported: bool,
@@ -372,7 +448,8 @@ pub async fn check(
             prerelease: update.version.contains('-') || update.raw_json.get("prerelease").and_then(|value| value.as_bool()) == Some(true),
             version: update.version,
             date: update.date.map(|date| date.to_string()),
-            body: update.body,
+            release_notes: localized_items(&update.raw_json, "pymss_release_notes"),
+            upgrade_notes: localized_items(&update.raw_json, "pymss_upgrade_notes"),
             distribution,
             auto_update_supported,
             requires_manual_install,
@@ -414,16 +491,6 @@ pub async fn start(
     if current_distribution().is_none() {
         return Err(AppError::Worker("This application directory is not managed by an installer or portable package".into()));
     }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    let application_guard = {
-        let guard = crate::python::worker::acquire_application_update()
-            .map_err(|error| AppError::Worker(format!("APPLICATION_UPDATE_BUSY: {error}")))?;
-        #[cfg(windows)]
-        let guard = (guard, crate::cli_access::application(&current_app_root()?, true)
-            .map_err(|error| AppError::Worker(format!("APPLICATION_UPDATE_BUSY: {error}")))?);
-        ensure_update_idle(&app.state::<AppState>(), app.webview_windows().keys().any(|label| label != "main"))?;
-        guard
-    };
     let Some(checked) = check_sources(app, channel, endpoint_override, source).await?
     else {
         return Err(AppError::Worker("No newer managed update is available".into()));
@@ -458,7 +525,17 @@ pub async fn start(
             candidate.download_url = download_url;
             match download_archive(app, &candidate).await {
                 Ok(bytes) => {
+                    wait_for_install_request(app).await?;
                     let root = current_app_root()?;
+                    let application_guard = {
+                        let guard = crate::python::worker::acquire_application_update()
+                            .map_err(|error| AppError::Worker(format!("APPLICATION_UPDATE_BUSY: {error}")))?;
+                        #[cfg(windows)]
+                        let guard = (guard, crate::cli_access::application(&root, true)
+                            .map_err(|error| AppError::Worker(format!("APPLICATION_UPDATE_BUSY: {error}")))?);
+                        ensure_update_idle(&app.state::<AppState>(), app.webview_windows().keys().any(|label| label != "main"))?;
+                        guard
+                    };
                     stage_update(&root, &update.version, &update.signature, &bytes)?;
                     UPDATE_RESTART_REQUIRED.store(true, Ordering::SeqCst);
                     let _ = app.emit(UPDATE_EVENT, serde_json::json!({ "event": "RestartRequired" }));
@@ -1918,6 +1995,30 @@ mod recovery_tests;
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_downloaded_update_waits_for_one_install_request() {
+        let mut request = super::register_pending_install().unwrap();
+        assert!(request.try_recv().is_err());
+        super::install_downloaded().unwrap();
+        assert!(request.try_recv().is_ok());
+        assert!(super::install_downloaded().is_err());
+        // An update abandoned by its download no longer accepts the request.
+        drop(super::register_pending_install().unwrap());
+        assert!(super::install_downloaded().is_err());
+    }
+
+    #[test]
+    fn exiting_removes_an_update_that_was_not_installed() {
+        let root = tempfile::tempdir().unwrap();
+        let directory = root.path().join("macos-update-test");
+        std::fs::create_dir(&directory).unwrap();
+        std::fs::write(directory.join("update.app.tar.gz"), b"archive").unwrap();
+        *super::PENDING_DOWNLOAD.lock().unwrap() = Some(directory.clone());
+        super::discard_pending_download();
+        assert!(!directory.exists());
+        super::discard_pending_download();
+    }
+
     #[test]
     fn closing_during_verification_waits_for_the_helper_to_confirm() {
         use std::time::Duration;

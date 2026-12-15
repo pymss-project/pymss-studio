@@ -153,7 +153,6 @@ function selectSettingsSection(section: SettingsSection) {
 }
 const buildInfo = ref<BuildInfo | null>(null)
 const updateChecking = ref(false)
-const updateInstalling = ref(false)
 const appVersion = computed(() => buildInfo.value?.version || packageMeta.version || '0.0.0')
 const repoUrl = 'https://github.com/pymss-project/pymss-studio'
 const officialRepository = 'pymss-project/pymss-studio'
@@ -1170,9 +1169,10 @@ const updateStatusLabel = computed(() => {
   if (!updateSupported.value) return t('settings.updateUnsupported')
   if (updates.requiresManualInstall) return t('settings.updateManualInstallTitle')
   if (updates.status === 'failed' && updates.installFailed) return t('settings.updateInstallFailed')
-  if (updates.shouldShowDeferred) return t('settings.updateDeferred')
   if (updates.status === 'checking') return t('settings.updateChecking')
   if (updates.status === 'downloading') return t('settings.updateDownloading')
+  if (updates.status === 'downloaded') return t('settings.updateReady')
+  if (updates.shouldShowDeferred) return t('settings.updateDeferred')
   if (updates.status === 'installing') return t('settings.updateInstalling')
   if (updates.status === 'available') return t('settings.updateAvailable')
   if (updates.status === 'failed') return t('settings.updateCheckFailed')
@@ -1182,6 +1182,7 @@ const updateBadgeTone = computed(() => {
   if (updates.restartRequired) return 'warning'
   if (!updateSupported.value) return 'default'
   if (updates.status === 'failed') return 'error'
+  if (updates.status === 'downloaded') return 'success'
   if (updates.shouldShowDeferred) return 'warning'
   if (updates.status === 'available') return 'success'
   if (updates.status === 'checking' || updates.status === 'downloading' || updates.status === 'installing') return 'warning'
@@ -1195,8 +1196,10 @@ const updateOverviewEmphasized = computed(() => {
   return updates.requiresManualInstall
     || updates.shouldShowDeferred
     || updates.status === 'available'
+    || updates.status === 'downloaded'
     || updates.status === 'failed'
 })
+const updateHighlights = computed(() => updates.releaseNotes[locale.value.startsWith('zh') ? 'zh-CN' : 'en'] || [])
 const updateLastCheckedLabel = computed(() => {
   return formatDateTime(updates.lastCheckedAt) || t('settings.updateNeverChecked')
 })
@@ -1284,47 +1287,6 @@ async function changeUpdateSource(value: 'auto' | 'github' | 'modelscope') {
   updateSource.value = value
   updates.dismiss()
   if (updateSupported.value) await checkForUpdates(true)
-}
-
-async function installUpdate() {
-  if (updateInstalling.value || !updates.hasUpdate) return
-  if (updates.shouldShowDeferred && updates.latestVersion) {
-    const confirmed = await confirmRuntimeAction(
-      t('settings.updateInstallTitle'),
-      updates.updateIsPrerelease
-        ? t('settings.updateInstallPrereleaseDeferredContent', { version: updates.latestVersion })
-        : t('settings.updateInstallDeferredContent', { version: updates.latestVersion }),
-      t('settings.updateInstallConfirm'),
-    )
-    if (!confirmed) return
-    try {
-      updateInstalling.value = true
-      const exiting = await updates.downloadAndInstall()
-      if (exiting) message.success(t('settings.updateDeferredSaved'))
-      return
-    } catch (error) {
-      message.error(error instanceof Error ? error.message : String(error))
-      return
-    } finally {
-      updateInstalling.value = false
-    }
-  }
-  const confirmed = await confirmRuntimeAction(
-    t('settings.updateInstallTitle'),
-    updates.updateIsPrerelease
-      ? t('settings.updateInstallPrereleaseContent', { version: updates.latestVersion || appVersion.value })
-      : t('settings.updateInstallContent', { version: updates.latestVersion || appVersion.value }),
-    t('settings.updateInstallConfirm'),
-  )
-  if (!confirmed) return
-  updateInstalling.value = true
-  try {
-    await updates.downloadAndInstall()
-  } catch (error) {
-    message.error(error instanceof Error ? error.message : String(error))
-  } finally {
-    updateInstalling.value = false
-  }
 }
 
 const SCALE_FACTOR_PRESET_VALUES = [0.75, 0.9, 1, 1.1, 1.25, 1.5] as const
@@ -1738,13 +1700,11 @@ onMounted(async () => {
                     <n-button
                       v-else-if="updates.hasUpdate"
                       type="primary"
-                      :loading="updateInstalling || updates.isInstallingUpdate"
-                      :disabled="updates.isBusy || Boolean(updates.installationBlockedReason)"
-                      :title="updates.installationBlockedReason"
-                      @click="installUpdate"
+                      :disabled="updates.isInstallingUpdate"
+                      @click="updates.dialogVisible = true"
                     >
                       <template #icon><n-icon :component="CloudDownloadOutline" /></template>
-                      {{ t('settings.installUpdate') }}
+                      {{ updates.status === 'downloading' ? t('settings.updateDownloadProgress', { percent: updates.downloadProgressPercent }) : t('settings.updateView') }}
                     </n-button>
                     <n-button
                       v-else
@@ -1758,13 +1718,13 @@ onMounted(async () => {
                     </n-button>
                   </div>
                 </div>
-                <details v-if="updates.latestVersion && updates.releaseNotes" class="update-panel__release-notes">
+                <details v-if="updates.latestVersion && updateHighlights.length" class="update-panel__release-notes">
                   <summary>
                     <n-icon class="update-panel__notes-chevron" :component="ChevronForwardOutline" size="13" />
-                    <span>{{ t('settings.updateReleaseNotesLabel') }}</span>
-                    <span class="update-panel__notes-preview">{{ updates.releaseNotes.replace(/\s+/g, ' ') }}</span>
+                    <span>{{ t('settings.updateHighlights') }}</span>
+                    <span class="update-panel__notes-preview">{{ updateHighlights.join(' ') }}</span>
                   </summary>
-                  <p class="update-panel__notes">{{ updates.releaseNotes }}</p>
+                  <ul class="update-panel__notes"><li v-for="(item, index) in updateHighlights" :key="index">{{ item }}</li></ul>
                 </details>
                 <n-space v-if="applicationMaintenanceVisible" vertical :size="12">
                   <n-space>
@@ -3647,11 +3607,10 @@ onMounted(async () => {
 
 .update-panel__notes {
   margin: 0;
-  padding: 8px 0 0 19px;
+  padding: 8px 0 0 32px;
   color: var(--on-surface);
   font-size: 12px;
   line-height: 1.65;
-  white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
 

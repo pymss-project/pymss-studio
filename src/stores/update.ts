@@ -9,12 +9,12 @@ import { useAppStore } from '@/stores/app'
 import { useSettingsStore } from '@/stores/settings'
 import { isTauriRuntime, loadAppStore, saveAppStore } from '@/utils/appStore'
 import { isMainTaskOwner } from '@/utils/taskOwner'
-import { registerWindowCloseGuard } from '@/utils/windowCloseGuards'
+import { registerWindowCloseGuard, runWindowCloseGuards, runWindowCloseRecoveries } from '@/utils/windowCloseGuards'
 import i18n from '@/i18n'
 
 const studioLog = createLogger('ui.stores.update')
 
-export type UpdateStatus = 'idle' | 'checking' | 'available' | 'downloading' | 'ready' | 'installing' | 'restart-required' | 'failed'
+export type UpdateStatus = 'idle' | 'checking' | 'available' | 'downloading' | 'downloaded' | 'ready' | 'installing' | 'restart-required' | 'failed'
 
 type UpdateStorePayload = {
   deferredVersion?: string
@@ -26,7 +26,8 @@ type ManagedUpdate = {
   currentVersion: string
   version: string
   date?: string
-  body?: string
+  releaseNotes?: Record<string, string[]>
+  upgradeNotes?: Record<string, string[]>
   prerelease: boolean
   distribution: 'inno' | 'portable' | 'macosApp' | 'appImage'
   autoUpdateSupported: boolean
@@ -47,6 +48,7 @@ type UpdateDownloadEvent =
   | { event: 'SourceSelected'; data: { source: 'github' | 'modelscope' | 'custom'; fallback?: boolean } }
   | { event: 'Started'; data: { contentLength?: number | null } }
   | { event: 'Progress'; data: { chunkLength?: number; downloadedBytes?: number; contentLength?: number | null; speedBytesPerSecond?: number } }
+  | { event: 'Downloaded' }
   | { event: 'Finished'; data?: null }
   | { event: 'RestartRequired'; data?: null }
 
@@ -63,7 +65,8 @@ export const useUpdateStore = defineStore('update', () => {
   const status = ref<UpdateStatus>('idle')
   const currentVersion = ref('')
   const latestVersion = ref('')
-  const releaseNotes = ref('')
+  const releaseNotes = ref<Record<string, string[]>>({})
+  const upgradeNotes = ref<Record<string, string[]>>({})
   const releaseDate = ref('')
   const updateMessage = ref('')
   const manualInstallUrl = ref('')
@@ -78,6 +81,8 @@ export const useUpdateStore = defineStore('update', () => {
   const downloadTotalBytes = ref(0)
   const downloadSpeedBytesPerSecond = ref(0)
   const downloadLogs = ref<UpdateLogEntry[]>([])
+  const dialogVisible = ref(false)
+  const restarting = ref(false)
   const installErrorVisible = ref(false)
   const installFailed = ref(false)
   const restartRequired = ref(false)
@@ -94,11 +99,13 @@ export const useUpdateStore = defineStore('update', () => {
   let lastProgressLogAt = 0
   let lastProgressLogPercent = -1
   let installInFlight = false
+  let windowPreparedForInstall = false
   let exitInFlight: Promise<boolean> | null = null
 
   const hasUpdate = computed(() => availableUpdate.value !== null)
-  const isBusy = computed(() => integrityChecking.value || restartRequired.value || ['checking', 'downloading', 'installing'].includes(status.value))
-  const isInstallingUpdate = computed(() => restartRequired.value || ['downloading', 'installing'].includes(status.value))
+  const isBusy = computed(() => integrityChecking.value || restartRequired.value || ['checking', 'downloading', 'downloaded', 'installing'].includes(status.value))
+  // An update downloads while the application stays in use; a repair replaces it without a pause.
+  const isInstallingUpdate = computed(() => restartRequired.value || status.value === 'installing' || (repairing.value && status.value === 'downloading'))
   const isInstallOverlayVisible = computed(() => isInstallingUpdate.value || installErrorVisible.value)
   const installationBlockedReason = computed(() => {
     const app = useAppStore()
@@ -219,8 +226,13 @@ export const useUpdateStore = defineStore('update', () => {
             if (event.payload.event === 'Finished') {
               if (downloadTotalBytes.value > 0) downloadDownloadedBytes.value = downloadTotalBytes.value
               downloadSpeedBytesPerSecond.value = 0
-              appendDownloadLog('Download finished; preparing installation')
-              status.value = 'installing'
+              appendDownloadLog('Download finished')
+              if (repairing.value) status.value = 'installing'
+              return
+            }
+            if (event.payload.event === 'Downloaded') {
+              appendDownloadLog('Update ready; waiting for restart')
+              status.value = 'downloaded'
             }
           })
           unlistenProgress?.()
@@ -251,7 +263,8 @@ export const useUpdateStore = defineStore('update', () => {
   function resetResult() {
     availableUpdate.value = null
     latestVersion.value = ''
-    releaseNotes.value = ''
+    releaseNotes.value = {}
+    upgradeNotes.value = {}
     releaseDate.value = ''
     updateMessage.value = ''
     manualInstallUrl.value = ''
@@ -326,7 +339,8 @@ export const useUpdateStore = defineStore('update', () => {
           }
           availableUpdate.value = update
           latestVersion.value = update.version
-          releaseNotes.value = update.body || ''
+          releaseNotes.value = update.releaseNotes || {}
+          upgradeNotes.value = update.upgradeNotes || {}
           releaseDate.value = update.date || ''
           updateMessage.value = update.updateMessage || ''
           manualInstallUrl.value = update.manualInstallUrl || ''
@@ -430,7 +444,7 @@ export const useUpdateStore = defineStore('update', () => {
     if (!isMainTaskOwner()) throw new Error('Application installation is available only in the main window.')
     if (restartRequired.value) return retryUpdateExit()
     if (installInFlight || ['checking', 'downloading', 'installing'].includes(status.value) || integrityChecking.value) throw new Error('An application operation is already in progress.')
-    if (installationBlockedReason.value) throw new Error(installationBlockedReason.value)
+    if (repair && installationBlockedReason.value) throw new Error(installationBlockedReason.value)
     const update = availableUpdate.value
     if (repair && (!useAppStore().buildInfoUpdateSupported || !integrity.value?.repairSupported)) {
       throw new Error('Application repair is unavailable for this installation.')
@@ -447,6 +461,7 @@ export const useUpdateStore = defineStore('update', () => {
     installErrorVisible.value = false
     installFailed.value = false
     installInFlight = true
+    windowPreparedForInstall = false
     try {
       const settings = useSettingsStore()
       const endpointOverride = settings.developerMode ? settings.updateEndpointOverride.trim() : ''
@@ -480,19 +495,50 @@ export const useUpdateStore = defineStore('update', () => {
       return await retryUpdateExit()
     } catch (err) {
       const detail = err instanceof Error ? err.message : String(err)
-      error.value = detail.includes('APPLICATION_UPDATE_BUSY:') ? String(i18n.global.t('settings.updateTasksBusy'))
-        : detail.includes('APPLICATION_UPDATE_WINDOWS:') ? String(i18n.global.t('settings.updateCloseEditors'))
-        : detail.includes('MACOS_UPDATE_SIGNATURE_INVALID:') ? String(i18n.global.t('settings.updateMacosSignatureInvalid'))
-        : detail.includes('MACOS_UPDATE_ROLLBACK_FAILED:') ? String(i18n.global.t('settings.updateRollbackFailed'))
-        : detail.includes('MACOS_UPDATE_ROLLED_BACK:') ? String(i18n.global.t('settings.updateRolledBack'))
-        : detail.includes('APPLICATION_REPAIR_UNAVAILABLE:') ? String(i18n.global.t('settings.applicationRepairUnavailable')) : detail
+      error.value = describeInstallError(detail)
       appendDownloadLog(`Update failed: ${detail}`)
       status.value = 'failed'
       installErrorVisible.value = true
       installFailed.value = true
+      if (windowPreparedForInstall) await runWindowCloseRecoveries()
       throw err
     } finally {
       installInFlight = false
+    }
+  }
+
+  function describeInstallError(detail: string) {
+    const summaries = [
+      ['APPLICATION_UPDATE_BUSY:', 'settings.updateTasksBusy'],
+      ['APPLICATION_UPDATE_WINDOWS:', 'settings.updateCloseEditors'],
+      ['MACOS_UPDATE_SIGNATURE_INVALID:', 'settings.updateMacosSignatureInvalid'],
+      ['MACOS_UPDATE_ROLLBACK_FAILED:', 'settings.updateRollbackFailed'],
+      ['MACOS_UPDATE_ROLLED_BACK:', 'settings.updateRolledBack'],
+      ['APPLICATION_REPAIR_UNAVAILABLE:', 'settings.applicationRepairUnavailable'],
+    ] as const
+    const summary = summaries.find(([code]) => detail.includes(code))
+    return summary ? String(i18n.global.t(summary[1])) : detail
+  }
+
+  /** Installs the downloaded update. The request that downloaded it reports the outcome. */
+  async function restartToUpdate() {
+    if (status.value !== 'downloaded' || restarting.value) return
+    if (installationBlockedReason.value) throw new Error(installationBlockedReason.value)
+    restarting.value = true
+    try {
+      // Closing guards cancel running work, so make sure nothing is active before saving.
+      await invoke('check_managed_update_install')
+      await runWindowCloseGuards()
+      windowPreparedForInstall = true
+      status.value = 'installing'
+      await invoke('install_managed_update')
+    } catch (err) {
+      if (windowPreparedForInstall) await runWindowCloseRecoveries()
+      windowPreparedForInstall = false
+      status.value = 'downloaded'
+      throw new Error(describeInstallError(err instanceof Error ? err.message : String(err)))
+    } finally {
+      restarting.value = false
     }
   }
 
@@ -508,7 +554,7 @@ export const useUpdateStore = defineStore('update', () => {
     if (!update) return false
     deferredVersion.value = update.version
     deferredAt.value = new Date().toISOString()
-    status.value = 'ready'
+    if (status.value === 'available') status.value = 'ready'
     await persistState()
     return true
   }
@@ -546,6 +592,7 @@ export const useUpdateStore = defineStore('update', () => {
     currentVersion,
     latestVersion,
     releaseNotes,
+    upgradeNotes,
     releaseDate,
     updateMessage,
     manualInstallUrl,
@@ -558,6 +605,8 @@ export const useUpdateStore = defineStore('update', () => {
     downloadEtaSeconds,
     downloadLogs,
     downloadProgressPercent,
+    dialogVisible,
+    restarting,
     installErrorVisible,
     installFailed,
     restartRequired,
@@ -577,6 +626,7 @@ export const useUpdateStore = defineStore('update', () => {
     initialize,
     checkForUpdates,
     downloadAndInstall,
+    restartToUpdate,
     retryUpdateExit,
     closeForUpdate,
     dismissInstallError,

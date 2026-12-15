@@ -269,3 +269,27 @@ class ReleaseAssetsTests(unittest.TestCase):
         self.assertEqual((destination / stage.name / "Pymss Studio.exe").read_bytes(), body)
         self.assertTrue((destination / stage.name / "pymss-studio.portable").is_file())
         self.assertEqual((stage / "Pymss Studio.exe").read_bytes(), body)
+
+
+class ReleaseHighlightTests(unittest.TestCase):
+    def setUp(self):
+        spec = importlib.util.spec_from_file_location("release_highlights", ROOT / "scripts/generate-update-metadata.py")
+        self.metadata = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.metadata)
+
+    def test_update_metadata_carries_the_reviewed_highlights_by_language(self):
+        with tempfile.TemporaryDirectory() as value:
+            root = Path(value)
+            (root / "1.2.3.md").write_text(
+                "## 主要变化 / Highlights\n\n<!-- - 备注 -->\n- 新增 `A`。\n  Added `A`.\n- 修复 B。\n  Fixed B on\n  Linux.\n\n"
+                "## 升级注意事项 / Upgrade notes\n\n- 注意。\n  Note.\n", encoding="utf-8")
+            (root / "Pymss-Studio-1.2.3-linux-x64.AppImage").write_bytes(b"image")
+            (root / "Pymss-Studio-1.2.3-linux-x64.AppImage.sig").write_text("signature", encoding="utf-8")
+            name = self.metadata.generate(root, {"RELEASE_TAG": "v1.2.3"}, root)[0]
+            data = json.loads((root / name).read_text(encoding="utf-8"))
+        self.assertEqual(data["pymss_release_notes"], {"zh-CN": ["新增 A。", "修复 B。"], "en": ["Added A.", "Fixed B on Linux."]})
+        self.assertEqual(data["pymss_upgrade_notes"], {"zh-CN": ["注意。"], "en": ["Note."]})
+        self.assertEqual(data["notes"], "- 新增 A。\n- 修复 B。\n\n- Added A.\n- Fixed B on Linux.")
+
+    def test_a_release_without_reviewed_notes_keeps_the_release_page_hint(self):
+        self.assertEqual(self.metadata.release_section("## 主要变化 / Highlights\n\n<!-- empty -->\n"), {})

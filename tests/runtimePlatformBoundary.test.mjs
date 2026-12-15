@@ -139,25 +139,26 @@ test('repair failure opens the current release instead of an offered upgrade', a
   assert.deepEqual(opened, ['https://github.com/pymss-project/pymss-studio/releases/tag/v0.0.16'])
 })
 
-test('deferred update preflight keeps busy feedback visible', async () => {
-  const scope = {
-    deferredUpdateInstalling: { value: false }, deferredUpdateError: { value: '' }, deferredUpdateModalVisible: { value: true },
-    updates: { installationBlockedReason: 'busy', downloadAndInstall() { assert.fail('busy update must not start') } },
-  }
-  await componentFunction('../src/App.vue', 'installDeferredUpdate', scope)()
-  assert.equal(scope.deferredUpdateModalVisible.value, true)
-  assert.equal(scope.deferredUpdateError.value, 'busy')
+function updateDialogScope(updates) {
+  const error = { value: '' }
+  return { error, updates, report: cause => { error.value = cause.message } }
+}
+
+test('a busy restart keeps the update dialog open with its reason', async () => {
+  const scope = updateDialogScope({ dialogVisible: true, restartToUpdate: async () => { throw new Error('busy') } })
+  await componentFunction('../src/components/UpdateDialog.vue', 'restart', scope)()
+  assert.equal(scope.updates.dialogVisible, true)
+  assert.equal(scope.error.value, 'busy')
 })
 
-test('deferred early errors reopen the prompt when no install overlay owns the error', async () => {
+test('download errors appear in the update dialog unless the install overlay owns them', async () => {
   for (const overlay of [false, true]) {
-    const scope = {
-      deferredUpdateInstalling: { value: false }, deferredUpdateError: { value: '' }, deferredUpdateModalVisible: { value: true },
-      updates: { installationBlockedReason: '', isInstallOverlayVisible: overlay, downloadAndInstall: async () => { throw new Error('update unavailable') } },
-    }
-    await componentFunction('../src/App.vue', 'installDeferredUpdate', scope)()
-    assert.equal(scope.deferredUpdateModalVisible.value, !overlay)
-    assert.match(scope.deferredUpdateError.value, /update unavailable/)
+    const scope = updateDialogScope({
+      dialogVisible: true, isInstallOverlayVisible: overlay, downloadAndInstall: async () => { throw new Error('update unavailable') },
+    })
+    await componentFunction('../src/components/UpdateDialog.vue', 'download', scope)()
+    assert.equal(scope.updates.dialogVisible, true)
+    assert.equal(scope.error.value, overlay ? '' : 'update unavailable')
   }
 })
 

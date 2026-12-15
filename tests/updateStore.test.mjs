@@ -38,7 +38,7 @@ afterEach(() => {
 })
 
 const { useUpdateStore } = await vite.ssrLoadModule('/src/stores/update.ts')
-const { runWindowCloseGuards } = await vite.ssrLoadModule('/src/utils/windowCloseGuards.ts')
+const { registerWindowCloseGuard, runWindowCloseGuards } = await vite.ssrLoadModule('/src/utils/windowCloseGuards.ts')
 const { settings } = await vite.ssrLoadModule('/src/stores/settings.ts')
 const { application } = await vite.ssrLoadModule('/src/stores/app.ts')
 const stores = []
@@ -76,7 +76,7 @@ function browserStorage(raw = JSON.stringify(persisted016)) {
   return { values, writes }
 }
 
-function desktopStorage({ update = offeredUpdate, checkError, checkRequest, installError, installRequest, integrityReport = { supported: false, valid: null, repairSupported: false }, integrityError, integrityRequest, repairError, repairRequest, exitError, destroyError, closeError, exitRequest, restartPending = false, loadError, onSave, windowLabel = 'main' } = {}) {
+function desktopStorage({ update = offeredUpdate, checkError, checkRequest, installError, installRequest, integrityReport = { supported: false, valid: null, repairSupported: false }, integrityError, integrityRequest, repairError, repairRequest, exitError, destroyError, closeError, exitRequest, restartPending = false, installReadyError, installRequestError, loadError, onSave, windowLabel = 'main' } = {}) {
   let payload = structuredClone(persisted016)
   const writes = []
   const commands = []
@@ -116,6 +116,8 @@ function desktopStorage({ update = offeredUpdate, checkError, checkRequest, inst
           if (installRequest) return installRequest()
           return null
         }
+        if (command === 'check_managed_update_install') { if (installReadyError) throw installReadyError; return null }
+        if (command === 'install_managed_update') { if (installRequestError) throw installRequestError; return null }
         if (command === 'get_managed_update_state') return { restartRequired: restartPending }
         if (command === 'check_application_integrity') {
           if (integrityError) throw integrityError
@@ -443,12 +445,19 @@ test('Windows installation saves acceptance before exiting for its update helper
   assert.deepEqual(storage.payload(), { lastAcceptedVersion: offeredUpdate.version })
 })
 
-test('an application update blocks window closing until installation finishes or fails', async () => {
+test('only an update that is being installed blocks window closing', async () => {
   const store = newStore()
-  for (const status of ['downloading', 'installing']) {
+  for (const status of ['downloading', 'downloaded']) {
     store.status = status
-    await assert.rejects(runWindowCloseGuards(), /update is in progress/)
+    assert.equal(store.isInstallOverlayVisible, false)
+    await runWindowCloseGuards()
   }
+  store.status = 'installing'
+  await assert.rejects(runWindowCloseGuards(), /update is in progress/)
+  store.status = 'downloading'
+  store.repairing = true
+  await assert.rejects(runWindowCloseGuards(), /update is in progress/)
+  store.repairing = false
   store.status = 'failed'
   await runWindowCloseGuards()
 })
@@ -496,20 +505,18 @@ for (const windowLabel of ['editor-1', 'workflow-node-editor-1', 'workflow-simpl
 }
 
 for (const busy of ['installing', 'preparing', 'updating', 'migration']) {
-  test(`application updates do not start during ${busy}`, async () => {
+  test(`a downloaded update is not installed during ${busy}`, async () => {
     const storage = desktopStorage()
     const store = newStore()
     await store.initialize()
-    await store.checkForUpdates(true)
-    const statusBefore = store.status
+    storage.emit({ event: 'Downloaded' })
     if (busy === 'installing') application.runtimeInstallStatus = busy
     else if (busy === 'migration') settings.isModelDirMigrating = true
     else application.runtimeCoreUpdateStatus = busy
     assert.ok(store.installationBlockedReason)
-    await assert.rejects(store.downloadAndInstall())
-    assert.equal(storage.commands.includes('start_managed_update'), false)
-    assert.equal(storage.commands.includes('plugin:process|exit'), false)
-    assert.equal(store.status, statusBefore)
+    await assert.rejects(store.restartToUpdate(), /settings.updateTasksBusy/)
+    assert.equal(storage.commands.includes('install_managed_update'), false)
+    assert.equal(store.status, 'downloaded')
   })
 }
 
@@ -641,7 +648,9 @@ test('a native staged event restores pending exit after a renderer reload during
   storage.emit({ event: 'Started', data: { contentLength: 1000 } })
   storage.emit({ event: 'Progress', data: { downloadedBytes: 1000, contentLength: 1000 } })
   storage.emit({ event: 'Finished' })
-  assert.equal(store.status, 'installing')
+  assert.equal(store.status, 'downloading')
+  storage.emit({ event: 'Downloaded' })
+  assert.equal(store.status, 'downloaded')
   storage.emit({ event: 'RestartRequired' })
   assert.equal(store.restartRequired, true)
   assert.equal(store.status, 'restart-required')
@@ -699,6 +708,8 @@ test('an active installation saves acceptance before handling its staged exit', 
   const installation = store.downloadAndInstall()
   try {
     storage.emit({ event: 'Finished' })
+    storage.emit({ event: 'Downloaded' })
+    await store.restartToUpdate()
     storage.emit({ event: 'RestartRequired' })
     assert.equal(store.restartRequired, true)
     assert.equal(store.status, 'installing')
@@ -716,6 +727,85 @@ test('an active installation saves acceptance before handling its staged exit', 
   assert.equal(await installation, true)
   assert.deepEqual(storage.payload(), { lastAcceptedVersion: offeredUpdate.version })
   assert.equal(storage.commands.at(-1), 'plugin:process|exit')
+})
+
+async function downloadedUpdate(options = {}) {
+  let resolveInstall
+  let rejectInstall
+  const storage = desktopStorage({ ...options, installRequest: () => new Promise((resolve, reject) => { resolveInstall = resolve; rejectInstall = reject }) })
+  const store = newStore()
+  await store.initialize()
+  await store.checkForUpdates(true)
+  const installation = store.downloadAndInstall()
+  storage.emit({ event: 'Finished' })
+  storage.emit({ event: 'Downloaded' })
+  assert.equal(store.status, 'downloaded')
+  return { storage, store, installation, resolveInstall, rejectInstall }
+}
+
+function closeProbe(guard = () => {}) {
+  const calls = []
+  const unregister = registerWindowCloseGuard(() => { calls.push('close'); return guard() }, 0, () => { calls.push('recover') })
+  return { calls, unregister }
+}
+
+test('a downloaded update waits for the user and stays available to the same request', async () => {
+  const { storage, store, installation, resolveInstall } = await downloadedUpdate()
+  const probe = closeProbe()
+  assert.equal(await store.checkForUpdates(true), store.availableUpdate)
+  assert.equal(storage.commands.includes('install_managed_update'), false)
+  await store.restartToUpdate()
+  probe.unregister()
+  assert.deepEqual(probe.calls, ['close'])
+  assert.equal(store.status, 'installing')
+  assert.deepEqual(storage.commands.slice(-2), ['check_managed_update_install', 'install_managed_update'])
+  resolveInstall(null)
+  assert.equal(await installation, true)
+  assert.equal(storage.commands.filter(command => command === 'start_managed_update').length, 1)
+})
+
+test('running work keeps the downloaded update without closing anything', async () => {
+  const { storage, store, installation, resolveInstall } = await downloadedUpdate({ installReadyError: new Error('APPLICATION_UPDATE_BUSY: active worker') })
+  const probe = closeProbe()
+  await assert.rejects(store.restartToUpdate(), /settings.updateTasksBusy/)
+  probe.unregister()
+  assert.deepEqual(probe.calls, [])
+  assert.equal(store.status, 'downloaded')
+  assert.equal(storage.commands.includes('install_managed_update'), false)
+  resolveInstall(null)
+  await installation
+})
+
+test('a project that cannot be saved keeps the downloaded update', async () => {
+  const { storage, store, installation, resolveInstall } = await downloadedUpdate()
+  const probe = closeProbe(() => { throw new Error('Project could not be saved') })
+  await assert.rejects(store.restartToUpdate(), /could not be saved/)
+  probe.unregister()
+  assert.equal(store.status, 'downloaded')
+  assert.equal(storage.commands.includes('install_managed_update'), false)
+  resolveInstall(null)
+  await installation
+})
+
+test('a failed installation releases what was closed for the restart', async () => {
+  const { store, installation, rejectInstall } = await downloadedUpdate()
+  const probe = closeProbe()
+  await store.restartToUpdate()
+  rejectInstall(new Error('Permission request was declined'))
+  await assert.rejects(installation, /declined/)
+  probe.unregister()
+  assert.deepEqual(probe.calls, ['close', 'recover'])
+  assert.equal(store.status, 'failed')
+  assert.equal(store.isInstallOverlayVisible, true)
+})
+
+test('postponing a downloaded update keeps it ready and reminds at the next launch', async () => {
+  const { storage, store, installation, resolveInstall } = await downloadedUpdate()
+  await store.deferUntilNextLaunch()
+  assert.equal(store.status, 'downloaded')
+  assert.equal(storage.payload().deferredVersion, offeredUpdate.version)
+  resolveInstall(null)
+  await installation
 })
 
 const damagedApplication = { supported: true, valid: false, repairSupported: true, detail: 'Contents/Resources/python/worker.py: resource missing' }

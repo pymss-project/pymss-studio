@@ -161,6 +161,17 @@ pub async fn start_managed_update(
     result
 }
 
+/// Fails while running work still blocks the installation of a downloaded update.
+#[tauri::command]
+pub async fn check_managed_update_install(app: AppHandle) -> AppResult<()> {
+    update_manager::ensure_install_ready(&app)
+}
+
+#[tauri::command]
+pub async fn install_managed_update() -> AppResult<()> {
+    update_manager::install_downloaded()
+}
+
 #[tauri::command]
 pub fn get_managed_update_state() -> Value {
     serde_json::json!({ "restartRequired": update_manager::restart_required() })

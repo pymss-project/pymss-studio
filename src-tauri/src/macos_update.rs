@@ -658,17 +658,14 @@ mod platform {
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .map_err(|_| failure("Another application update is already in progress"))?;
         let _update_guard = UpdateGuard;
-        // Fail before a large download when a separation or runtime operation is active.
-        // Reserve the worker gate again below immediately before replacing the bundle.
-        drop(worker::acquire_application_update()?);
-        if app.webview_windows().keys().any(|label| label != "main") {
-            return Err(failure("Save your changes and close additional editor windows before installing an application update"));
-        }
+        let repairing = update.version == env!("CARGO_PKG_VERSION");
         let target = current_bundle()?;
         check_location(&target)?;
-        drop(crate::cli_access::installed_application(&target, true)?);
+        // Updates download while the application stays in use and wait to be installed. A repair
+        // continues without a pause, so active work has to be reported before its download.
+        // The worker gate is reserved again below immediately before replacing the bundle.
+        if repairing { update_manager::ensure_install_ready(app)?; }
         validate_installed_bundle(&target, env!("CARGO_PKG_VERSION"))?;
-        let repairing = update.version == env!("CARGO_PKG_VERSION");
         if !repairing { check_runtime_contract(app, &update.raw_json)?; }
         let size = unpacked_size(update)?;
         let root = storage::temp_dir(app)?;
@@ -676,6 +673,7 @@ mod platform {
         let staging = tempfile::Builder::new()
             .prefix("macos-update-")
             .tempdir_in(&root)?;
+        if !repairing { update_manager::track_pending_download(staging.path()); }
         let archive = staging.path().join("update.app.tar.gz");
         let candidates = update_manager::download_candidates(
             &update.version,
@@ -699,6 +697,7 @@ mod platform {
         let archive_digest = archive_digest.ok_or_else(|| {
             last_error.unwrap_or_else(|| failure("No update download source is available"))
         })?;
+        if !repairing { update_manager::wait_for_install_request(app).await?; }
         let app = app.clone();
         let version = update.version.clone();
         tauri::async_runtime::spawn_blocking(move || -> AppResult<()> {

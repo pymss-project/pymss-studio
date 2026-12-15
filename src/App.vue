@@ -13,6 +13,7 @@ import StartupOnboarding from '@/components/StartupOnboarding.vue'
 import BeginnerGuide from '@/components/BeginnerGuide.vue'
 import WorkflowRecoveryNotice from '@/components/workflow/WorkflowRecoveryNotice.vue'
 import { useBeginnerGuideStore } from '@/stores/beginnerGuide'
+import UpdateDialog from '@/components/UpdateDialog.vue'
 import ViewportRecoveryOverlay from '@/components/ViewportRecoveryOverlay.vue'
 import { useSettingsStore } from '@/stores/settings'
 import { useAppStore } from '@/stores/app'
@@ -59,9 +60,6 @@ const componentLocale = computed(() => ({ ...(locale.value.startsWith('zh') ? zh
 const bootReady = ref(false)
 const backgroundWarmupsStarted = ref(false)
 const deferredPromptShown = ref(false)
-const deferredUpdateModalVisible = ref(false)
-const deferredUpdateInstalling = ref(false)
-const deferredUpdateError = ref('')
 const manualUpdatePromptShown = ref(false)
 const manualUpdateModalVisible = ref(false)
 const manualUpdateError = ref('')
@@ -104,11 +102,8 @@ const resolvedTheme = computed(() => {
 })
 const showStartupOnboarding = computed(() => bootReady.value && !isStandaloneRoute.value && settings.shouldShowStartupOnboarding)
 const beginnerGuideEnabled = computed(() => bootReady.value && settings.initialized && isMainTaskOwner()
-  && !isStandaloneRoute.value && !showStartupOnboarding.value && !deferredUpdateModalVisible.value
+  && !isStandaloneRoute.value && !showStartupOnboarding.value && !updates.dialogVisible
   && !manualUpdateModalVisible.value && !runtimeCorePromptVisible.value && !updates.isInstallOverlayVisible)
-const deferredUpdatePrompt = computed(() => updates.updateIsPrerelease
-  ? t('settings.updatePrereleaseDeferredPrompt', { version: updates.latestVersion })
-  : t('settings.updateDeferredPrompt', { version: updates.latestVersion }))
 const manualUpdatePrompt = computed(() => updates.updateMessage || t('settings.updateManualInstallPrompt', { version: updates.latestVersion }))
 const activeRuntime = computed(() => activeRuntimeEnvironment(app.runtimeInfo))
 const pluginMarketplace = usePluginMarketplace()
@@ -219,8 +214,7 @@ function showDeferredUpdatePrompt() {
   if (!updates.shouldShowDeferred || !updates.latestVersion) return
   if (updates.requiresManualInstall) return
   deferredPromptShown.value = true
-  deferredUpdateError.value = ''
-  deferredUpdateModalVisible.value = true
+  updates.dialogVisible = true
 }
 
 function showManualUpdatePrompt() {
@@ -258,35 +252,6 @@ function showRuntimeCorePrompt() {
 function openRuntimeSettings() {
   runtimeCorePromptVisible.value = false
   void router.push({ path: '/settings', query: { section: 'runtime' } })
-}
-
-async function installDeferredUpdate() {
-  if (deferredUpdateInstalling.value) return
-  if (updates.installationBlockedReason) {
-    deferredUpdateError.value = updates.installationBlockedReason
-    return
-  }
-  deferredUpdateInstalling.value = true
-  deferredUpdateError.value = ''
-  deferredUpdateModalVisible.value = false
-  try {
-    await updates.downloadAndInstall()
-  } catch (error) {
-    deferredUpdateError.value = error instanceof Error ? error.message : String(error)
-    if (!updates.isInstallOverlayVisible) deferredUpdateModalVisible.value = true
-  } finally {
-    deferredUpdateInstalling.value = false
-  }
-}
-
-async function keepDeferredUpdateForNextLaunch() {
-  deferredUpdateError.value = ''
-  try {
-    await updates.deferUntilNextLaunch()
-    deferredUpdateModalVisible.value = false
-  } catch (error) {
-    deferredUpdateError.value = error instanceof Error ? error.message : String(error)
-  }
 }
 
 async function listenForMainWorkflowEvent<T>(event: string, handler: EventCallback<T>) {
@@ -442,26 +407,7 @@ const themeOverrides = computed(() => {
           <BeginnerGuide v-if="isMainTaskOwner() && !isStandaloneRoute" :enabled="beginnerGuideEnabled" />
           <ViewportRecoveryOverlay :enabled="bootReady && !isStandaloneRoute" />
         </div>
-        <n-modal v-model:show="deferredUpdateModalVisible" preset="dialog" type="warning" :mask-closable="false" :closable="false">
-          <template #header>
-            {{ t('settings.updateDeferred') }}
-          </template>
-          <div>{{ deferredUpdatePrompt }}</div>
-          <n-alert v-if="updates.installationBlockedReason" type="info" :bordered="false" style="margin-top: 12px">
-            {{ updates.installationBlockedReason }}
-          </n-alert>
-          <n-alert v-if="deferredUpdateError && deferredUpdateError !== updates.installationBlockedReason" type="error" :bordered="false" style="margin-top: 12px">
-            {{ deferredUpdateError }}
-          </n-alert>
-          <template #action>
-            <n-button secondary :disabled="deferredUpdateInstalling" @click="keepDeferredUpdateForNextLaunch">
-              {{ t('settings.updateRemindLater') }}
-            </n-button>
-            <n-button type="primary" :loading="deferredUpdateInstalling" :disabled="Boolean(updates.installationBlockedReason)" @click="installDeferredUpdate">
-              {{ t('settings.installUpdate') }}
-            </n-button>
-          </template>
-        </n-modal>
+        <UpdateDialog v-if="isMainTaskOwner()" />
         <n-modal v-model:show="manualUpdateModalVisible" preset="dialog" type="warning" :mask-closable="false" :closable="false">
           <template #header>
             {{ t('settings.updateManualInstallTitle') }}
@@ -532,7 +478,7 @@ const themeOverrides = computed(() => {
             <n-alert v-if="updates.status === 'failed' && manualUpdateError" type="error" :bordered="false">
               {{ manualUpdateError }}
             </n-alert>
-            <section v-if="updates.downloadLogs.length" class="update-install-panel__logs" aria-live="polite">
+            <section v-if="updates.status === 'failed' && updates.downloadLogs.length" class="update-install-panel__logs" aria-live="polite">
               <div class="update-install-panel__logs-head">
                 <strong>{{ t('settings.updateDownloadLogs') }}</strong>
                 <span>{{ t('settings.updateDownloadLogHint') }}</span>

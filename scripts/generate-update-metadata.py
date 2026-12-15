@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
@@ -12,9 +13,30 @@ from pathlib import Path
 WINDOWS_BUNDLED_EXECUTABLES = frozenset({"Pymss Studio.exe", "pymss.exe"})
 
 
-def generate(artifacts: Path, environment: dict[str, str]) -> list[str]:
+NOTES_DIRECTORY = Path(__file__).resolve().parents[1] / ".github/release-notes"
+
+
+def release_section(summary: str, heading: str = "## 主要变化 / Highlights") -> dict[str, list[str]]:
+    """Read a section shown before updating: each Chinese item is followed by its indented English text."""
+    section = re.sub(r"<!--.*?-->", "", summary, flags=re.DOTALL)
+    section = section.partition(heading)[2].split("\n## ", 1)[0]
+    items: dict[str, list[str]] = {"zh-CN": [], "en": []}
+    for item in re.split(r"^- ", section, flags=re.MULTILINE)[1:]:
+        chinese, _, english = item.replace("`", "").strip().partition("\n")
+        items["zh-CN"].append(chinese.strip())
+        items["en"].append(" ".join(english.split()) or chinese.strip())
+    return items if items["zh-CN"] else {}
+
+
+def generate(artifacts: Path, environment: dict[str, str], notes_directory: Path = NOTES_DIRECTORY) -> list[str]:
     tag = environment["RELEASE_TAG"]
     version = tag.removeprefix("v")
+    summary = notes_directory / f"{version}.md"
+    text = summary.read_text(encoding="utf-8-sig") if summary.is_file() else ""
+    highlights = release_section(text)
+    upgrade_notes = release_section(text, "## 升级注意事项 / Upgrade notes")
+    # Releases up to 0.1.5 show this plain text instead of the highlights for the interface language.
+    notes = "\n\n".join("\n".join(f"- {item}" for item in items) for items in highlights.values())
     prerelease = environment.get("RELEASE_PRERELEASE", "false").lower() == "true"
     channels = ("prerelease",) if prerelease else ("stable", "prerelease")
     generated = []
@@ -57,7 +79,9 @@ def generate(artifacts: Path, environment: dict[str, str]) -> list[str]:
         for channel in channels:
             data = {
                 "version": version,
-                "notes": "See the GitHub release notes for details.",
+                "notes": notes or "See the GitHub release notes for details.",
+                "pymss_release_notes": highlights,
+                "pymss_upgrade_notes": upgrade_notes,
                 "pub_date": datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z"),
                 "prerelease": prerelease,
                 "channel": channel,
