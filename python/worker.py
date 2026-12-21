@@ -55,6 +55,9 @@ def run_command(command: str, payload: dict) -> int:
         configure_process_proxy(load_proxy_config())
         from worker_bootstrap import cmd_update_runtime_core
         return cmd_update_runtime_core(payload)
+    if command == "discover_external_runtimes":
+        from worker_runtime_external import cmd_discover_external_runtimes
+        return cmd_discover_external_runtimes()
     if command == "probe_external_runtime":
         from worker_runtime_external import cmd_probe_external_runtime
         return cmd_probe_external_runtime(payload)

@@ -206,6 +206,14 @@ export type InstalledRuntime = RuntimeProfileState & {
   updatedAt?: string
 }
 
+export type ExternalRuntimeCandidate = {
+  pythonPath: string
+  name: string
+  kind: 'Python' | 'Conda' | 'venv' | 'uv'
+  version: string
+  hasTorch: boolean
+}
+
 /** Result of checking a Python environment before it is registered. */
 export type ExternalRuntimeProbe = {
   pythonPath: string
@@ -763,20 +771,25 @@ export const useAppStore = defineStore('app', () => {
   const runtimeCoreUpdateSupported = computed(() => supportsRuntimeCoreUpdate({
     platform: runtimeInfo.value?.platform || envInfo.value?.platform,
   }))
-  const runtimeDebugSupported = computed(() => {
+  const runtimeIsWindows = computed(() => {
     const platform = String(runtimeInfo.value?.platform || envInfo.value?.platform || '').toLowerCase()
     return platform ? ['win32', 'windows'].includes(platform)
       : typeof navigator !== 'undefined' && /^win/i.test(navigator.platform)
   })
 
-  /** Registered environments are offered on Linux, and elsewhere in developer mode. */
-  const externalRuntimeSupported = computed(() => {
-    if (!isTauriRuntime()) return false
-    const platform = String(runtimeInfo.value?.platform || envInfo.value?.platform || '').toLowerCase()
-    return platform.startsWith('linux') || settings.developerMode
-  })
+  const externalRuntimeSupported = computed(() =>
+    isTauriRuntime() && (runtimeManagementSupported.value || settings.developerMode),
+  )
   const externalRuntime = computed(() => runtimeInfo.value?.installedEnvironments?.find(entry => entry.backend === 'external'))
   const externalRuntimeActive = computed(() => String(runtimeInfo.value?.installedBackend || '') === 'external')
+
+  async function discoverExternalRuntimes() {
+    if (!externalRuntimeSupported.value || !runtimeIsWindows.value) return []
+    const result = await runRuntimeQuery(() =>
+      invoke<{ candidates: ExternalRuntimeCandidate[] }>('discover_external_runtimes'),
+    )
+    return result.candidates
+  }
 
   async function probeExternalRuntime(pythonPath: string, initScript: string) {
     // A check keeps running after its dialog moves on, and the runtime queue waits for it.
@@ -1085,7 +1098,7 @@ export const useAppStore = defineStore('app', () => {
   }
 
   async function updateDebugRuntime<T>(command: RuntimeDebugCommand, payload: Record<string, unknown>): Promise<T> {
-    if (!runtimeDebugSupported.value) throw new Error('Runtime file editing is only available on Windows.')
+    if (!runtimeIsWindows.value) throw new Error('Runtime file editing is only available on Windows.')
     const result = await mutateRuntime(() => invoke<T>(command, { payload }))
     // A debug write may deliberately leave the interpreter unusable. Preserve the
     // successful file-write result while recording probe failures in diagnostics.
@@ -1349,7 +1362,8 @@ export const useAppStore = defineStore('app', () => {
     checkEnvInBackground,
     runtimeInfo, runtimeHardwareInventory, runtimeHardwareInventoryLoading, runtimeHardwareInventoryError, selectedRocmDeviceIds, loadRuntimeHardwareInventory,
     runtimeManagementSupported,
-    runtimeDebugSupported,
+    runtimeIsWindows,
+    runtimeDebugSupported: runtimeIsWindows,
     runtimeCoreUpdateSupported,
     runtimeInfoLoading,
     runtimeInfoError,
@@ -1373,7 +1387,7 @@ export const useAppStore = defineStore('app', () => {
     runtimeCoreUpdateStage,
     prepareRuntimeCoreUpdate,
     discardRuntimeCorePlan,
-    externalRuntimeSupported, externalRuntime, externalRuntimeActive,
+    externalRuntimeSupported, externalRuntime, externalRuntimeActive, discoverExternalRuntimes,
     externalRuntimeTaskId, externalRuntimeStatus, externalRuntimeStage, externalRuntimeMessage, externalRuntimeError,
     externalRuntimeRequest, externalRuntimeProbing, probeExternalRuntime, installExternalRuntime, cancelExternalRuntimeInstall,
     activateExternalRuntime, removeExternalRuntime, clearExternalRuntimeResult,

@@ -59,10 +59,8 @@ pub(super) struct ExternalRegistration {
     pub(super) torch_backend: Option<String>,
 }
 
-/// Registered environments are supported on Linux; other platforms only in developer mode.
-pub(super) fn external_runtime_allowed(developer_mode: bool) -> bool {
-    cfg!(target_os = "linux") || developer_mode
-}
+/// Registration is independent of the developer-only interpreter override.
+pub(crate) const EXTERNAL_RUNTIME_SUPPORTED: bool = cfg!(any(windows, target_os = "linux"));
 
 fn read_external_registration(root: &Path) -> Option<ExternalRegistration> {
     let content = std::fs::read_to_string(root.join("external").join("registration.json")).ok()?;
@@ -76,7 +74,7 @@ pub(super) fn active_external_registration(
     python_path: &str,
     developer_mode: bool,
 ) -> Option<ExternalRegistration> {
-    if !external_runtime_allowed(developer_mode) {
+    if !EXTERNAL_RUNTIME_SUPPORTED && !developer_mode {
         return None;
     }
     let record: ActiveRuntimeRecord = serde_json::from_str(&std::fs::read_to_string(file).ok()?).ok()?;

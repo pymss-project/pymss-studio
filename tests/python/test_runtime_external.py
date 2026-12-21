@@ -3,6 +3,7 @@ from __future__ import annotations
 import io
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -203,7 +204,7 @@ class RegisteredRuntimeTests(unittest.TestCase):
         state = worker_bootstrap._read_runtime_state()
         self.assertEqual((state["backend"], state["source"], state["overlayPath"]), ("external", "external", str(self.overlay.resolve())))
 
-    def test_pointer_to_another_interpreter_or_without_permission_is_ignored(self):
+    def test_only_the_registered_interpreter_is_selected_on_supported_platforms(self):
         self.register()
         other = self.root / "other" / "bin" / "python"
         other.parent.mkdir(parents=True)
@@ -211,9 +212,139 @@ class RegisteredRuntimeTests(unittest.TestCase):
         self.activate(other)
         self.assertIsNone(worker_bootstrap._read_runtime_state())
         self.activate()
-        with mock.patch.dict(os.environ, {"PYMSS_STUDIO_ALLOW_DEBUG_RUNTIME_OVERRIDE": "0"}), \
-             mock.patch.object(external.sys, "platform", "win32"):
-            self.assertIsNone(worker_bootstrap._read_runtime_state())
+        with mock.patch.dict(os.environ, {"PYMSS_STUDIO_ALLOW_DEBUG_RUNTIME_OVERRIDE": "0"}):
+            for platform in ("win32", "linux", "darwin"):
+                with self.subTest(platform=platform), mock.patch.object(external.sys, "platform", platform):
+                    self.assertEqual(worker_bootstrap._read_runtime_state() is not None, platform != "darwin")
+
+    def test_discovery_is_read_only_deduplicated_and_prefers_local_torch(self):
+        system = self.root / "Python312" / "python.exe"
+        conda = self.root / "环境 A" / "python.exe"
+        uv = self.root / "project" / ".venv" / "Scripts" / "python.exe"
+        managed = self.envs / "cpu" / "Scripts" / "python.exe"
+        alias = self.root / "WindowsApps" / "python.exe"
+        old = self.root / "Python310" / "python.exe"
+        for path in (system, conda, uv, managed, alias, old):
+            path.parent.mkdir(parents=True)
+            path.touch()
+            path.chmod(0o755)
+        (old.parent / "python310.dll").touch()
+        (system.parent / "python312.dll").touch()
+        (conda.parent / "conda-meta").mkdir()
+        torch = conda.parent / "Lib/site-packages/torch"
+        torch.mkdir(parents=True)
+        (torch / "__init__.py").touch()
+        (uv.parent.parent / "pyvenv.cfg").write_text("uv = 0.10.0\nversion_info = 3.12.9\n")
+        paths = [system, uv, conda, system, managed, alias, old, self.root / "missing.exe"]
+        with (
+            mock.patch.object(external, "_windows_python_paths", return_value=paths),
+            mock.patch.object(external.subprocess, "Popen", side_effect=AssertionError("unexpected process")),
+        ):
+            found = external._discover_windows_runtimes()
+        self.assertEqual(len(found), 3)
+        self.assertEqual(found[0]["kind"], "Conda")
+        self.assertTrue(found[0]["hasTorch"])
+        versions = {item["kind"]: item["version"] for item in found}
+        self.assertEqual(versions, {"uv": "3.12.9", "Conda": "", "Python": "3.12"})
+        self.assertFalse(self.active_file.exists())
+
+    def test_discovery_reads_conda_records_and_only_direct_children_of_known_folders(self):
+        home = self.root / "home"
+        (home / ".conda").mkdir(parents=True)
+        conda = self.root / "custom conda"
+        (home / ".conda/environments.txt").write_text(str(conda), encoding="utf-8")
+        workon = home / ".virtualenvs"
+        (workon / "audio" / "nested").mkdir(parents=True)
+        environment = {
+            "PATH": str(self.root / "system"), "WORKON_HOME": str(workon),
+            "APPDATA": str(home), "LOCALAPPDATA": str(home),
+            "UV_PYTHON_INSTALL_DIR": str(home / "uv"), "ProgramData": str(home),
+        }
+        with mock.patch.object(external, "_registered_windows_pythons", return_value=[]), mock.patch.dict(os.environ, environment):
+            paths = set(external._windows_python_paths(home))
+        self.assertIn(conda / "python.exe", paths)
+        self.assertIn(self.root / "system" / "python.exe", paths)
+        self.assertIn(workon / "audio/Scripts/python.exe", paths)
+        self.assertNotIn(workon / "audio/nested/Scripts/python.exe", paths)
+
+    def test_windows_conda_probe_and_registered_workers_share_dll_paths(self):
+        prefix = self.root / "已有环境" / "conda env"
+        for name in ("conda-meta", "Library/bin", "Scripts"):
+            (prefix / name).mkdir(parents=True)
+        python = prefix / "python.exe"
+        python.touch()
+        with mock.patch.object(external.sys, "platform", "win32"), mock.patch.object(external, "_run_probe", return_value={}) as probe:
+            delta, _, _ = external._inspect(python, None)
+        self.assertEqual(probe.call_args.args[1], delta)
+        self.assertEqual(delta["set"]["CONDA_PREFIX"], str(prefix))
+        env = external.apply_environment({"PATH": "studio-tools"}, delta)
+        self.assertEqual(env["PATH"].split(SEP), [str(prefix), str(prefix / "Library/bin"), str(prefix / "Scripts"), "studio-tools"])
+
+    def test_windows_rejects_non_python_programs_before_launch(self):
+        for filename in ("setup.exe", "py.exe", "pythonw.exe", "python3.12-installer.exe", "python3.bat"):
+            program = self.root / filename
+            program.touch()
+            program.chmod(0o755)
+            with self.subTest(filename=filename), mock.patch.object(external.sys, "platform", "win32"):
+                with self.assertRaises(external.ExternalRuntimeError) as raised:
+                    external._candidate_python(str(program))
+                self.assertEqual(raised.exception.code, "EXTERNAL_RUNTIME_PYTHON_EXE_REQUIRED")
+
+    def test_windows_versioned_interpreters_and_unrelated_pth_files_are_accepted(self):
+        for filename in ("python.exe", "python3.exe", "python3.12.exe"):
+            directory = self.root / filename.replace(".", "-")
+            (directory / "Lib").mkdir(parents=True)
+            python = directory / filename
+            python.touch()
+            python.chmod(0o755)
+            (directory / "python310._pth").write_text("python310.zip")
+            with self.subTest(filename=filename), mock.patch.object(external.sys, "platform", "win32"):
+                self.assertEqual(external._candidate_python(str(python)), python)
+                with mock.patch.object(external, "_windows_python_paths", return_value=[directory / "python.exe"]):
+                    found = external._discover_windows_runtimes()
+                self.assertEqual([Path(item["pythonPath"]) for item in found], [python])
+
+    def test_windows_discovery_skips_inaccessible_directories(self):
+        denied = self.root / "restricted" / "python.exe"
+        available = self.root / "python.exe"
+        available.touch()
+        available.chmod(0o755)
+        is_file = Path.is_file
+
+        def check_file(path):
+            if path == denied:
+                raise PermissionError(str(path))
+            return is_file(path)
+
+        with (
+            mock.patch.object(external, "_windows_python_paths", return_value=[denied, available]),
+            mock.patch.object(Path, "is_file", check_file),
+        ):
+            found = external._discover_windows_runtimes()
+        self.assertEqual([Path(item["pythonPath"]) for item in found], [available])
+
+    def test_windows_discovery_prefers_the_default_executable_and_skips_path_shims(self):
+        prefix = self.root / "env"
+        scripts = prefix / "Scripts"
+        scripts.mkdir(parents=True)
+        (prefix / "pyvenv.cfg").write_text("version = 3.12.9")
+        default = scripts / "python.exe"
+        alias = scripts / "python3.exe"
+        alias.touch()
+        self.assertEqual(list(external._windows_interpreters(default)), [alias])
+        default.touch()
+        self.assertEqual(list(external._windows_interpreters(default)), [default])
+        (self.root / "python3.12.exe").touch()
+        self.assertEqual(list(external._windows_interpreters(self.root / "python.exe")), [])
+
+    def test_isolated_probe_rejects_an_ignored_overlay_before_importing_torch(self):
+        request = {"overlayPath": str(self.overlay)}
+        result = subprocess.run(
+            [sys.executable, "-I", str(Path(external.__file__).with_name("runtime_external_probe.py")), json.dumps(request)],
+            env={**os.environ, "PYTHONPATH": str(self.overlay)}, timeout=20, capture_output=True, text=True, check=True,
+        )
+        response = json.loads(result.stdout.strip().removeprefix(external.PROBE_MARKER))
+        self.assertEqual(response["error"], "EXTERNAL_RUNTIME_ISOLATED")
 
     def test_subprocesses_of_the_registered_interpreter_receive_its_environment(self):
         self.register()
@@ -280,7 +411,7 @@ class RegisteredRuntimeTests(unittest.TestCase):
         self.assertEqual(events(output)[-1]["payload"], {"wasActive": True})
 
     def test_managed_interpreters_cannot_be_registered(self):
-        managed = self.envs / "cuda" / "bin" / "python"
+        managed = self.envs / "cuda" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
         managed.parent.mkdir(parents=True)
         managed.write_text("")
         managed.chmod(0o755)

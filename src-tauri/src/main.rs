@@ -295,6 +295,7 @@ fn main() {
             commands::app_cmd::optional_runtime_package_status,
             commands::app_cmd::manage_optional_runtime_package,
             commands::app_cmd::start_runtime_install,
+            commands::app_cmd::discover_external_runtimes,
             commands::app_cmd::probe_external_runtime,
             commands::app_cmd::start_external_runtime_install,
             commands::app_cmd::remove_external_runtime,

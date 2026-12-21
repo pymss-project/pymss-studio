@@ -6,7 +6,7 @@ use crate::model_dir_migration::{
 };
 use crate::python::worker::{
     bundled_bin_dirs, cleanup_editor_export_temp_files, editor_export_task_token, run_worker_once,
-    run_worker_with_payload, spawn_worker_background,
+    run_worker_with_payload, spawn_worker_background, EXTERNAL_RUNTIME_SUPPORTED,
 };
 use crate::session_log::{self, DebugLogContent, DebugLogInfo, DebugLogReport};
 use crate::state::{AppState, ProxySettings};
@@ -698,13 +698,18 @@ fn developer_mode_enabled(app: &AppHandle) -> AppResult<bool> {
     Ok(settings.get("developerMode").and_then(Value::as_bool) == Some(true))
 }
 
-/// Registered Python environments are supported on Linux; other platforms only in developer mode.
 fn require_external_runtime(app: &AppHandle) -> AppResult<()> {
-    if cfg!(target_os = "linux") || developer_mode_enabled(app)? {
+    if EXTERNAL_RUNTIME_SUPPORTED || developer_mode_enabled(app)? {
         Ok(())
     } else {
-        Err(AppError::Worker("EXTERNAL_RUNTIME_UNSUPPORTED: Registering a Python environment is available on Linux".into()))
+        Err(AppError::Worker("EXTERNAL_RUNTIME_UNSUPPORTED: Registering a Python environment is available on Windows and Linux".into()))
     }
+}
+
+#[tauri::command]
+pub async fn discover_external_runtimes(app: AppHandle) -> AppResult<Value> {
+    require_external_runtime(&app)?;
+    run_worker_with_payload(&app, "discover_external_runtimes", None)
 }
 
 #[tauri::command]
@@ -2734,7 +2739,7 @@ pub async fn pick_model_config_file(app: AppHandle, title: Option<String>) -> Ap
     Ok(builder.blocking_pick_file().map(|p| p.to_string()))
 }
 
-/// Interpreters and shell scripts usually have no extension, so no filter is applied.
+/// Unix interpreters and initialization scripts may have no file extension.
 #[tauri::command]
 pub async fn pick_external_runtime_file(
     app: AppHandle,
@@ -2742,6 +2747,10 @@ pub async fn pick_external_runtime_file(
     directory: Option<String>,
 ) -> AppResult<Option<String>> {
     let mut builder = app.dialog().file();
+    #[cfg(windows)]
+    {
+        builder = builder.add_filter("Python", &["exe"]);
+    }
     if let Some(title) = title.as_deref().filter(|value| !value.trim().is_empty()) {
         builder = builder.set_title(title);
     }

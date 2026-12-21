@@ -5,9 +5,10 @@ import { useMessage } from 'naive-ui'
 import { invoke } from '@tauri-apps/api/core'
 import {
   AlertCircleOutline, CheckmarkCircleOutline, CloseCircleOutline, EllipseOutline, FolderOpenOutline,
-  InformationCircleOutline, RemoveCircleOutline,
+  InformationCircleOutline, RefreshOutline, RemoveCircleOutline, ArrowForwardOutline,
+  LogoPython, CheckmarkOutline, ChevronDownOutline, LayersOutline, TerminalOutline, CubeOutline, ShieldCheckmarkOutline,
 } from '@vicons/ionicons5'
-import { useAppStore, type AcceleratorInfo, type ExternalRuntimeProbe } from '@/stores/app'
+import { useAppStore, type AcceleratorInfo, type ExternalRuntimeCandidate, type ExternalRuntimeProbe } from '@/stores/app'
 import { acceleratorLabel } from '@/utils/accelerators'
 import { knownRuntimeErrorSummary, runtimeErrorCode, runtimeErrorDetails, runtimeOperationError } from '@/utils/runtimeErrors'
 
@@ -37,19 +38,53 @@ const STEP_INSTALL = 2
 const STAGES = ['probe', 'resolve', 'install', 'verify', 'activate'] as const
 
 const step = ref(STEP_SELECT)
-const pythonPath = ref('')
+const manualEntry = ref(false)
+const selectedPath = ref('')
+const manualPath = ref('')
+const pythonPath = computed(() => app.runtimeIsWindows && !manualEntry.value ? selectedPath.value : manualPath.value)
 const initScript = ref('')
 const probing = ref(false)
 const probe = ref<ExternalRuntimeProbe | null>(null)
 const probeFailure = ref<unknown>(null)
 const cancelling = ref(false)
 let probeRun = 0
+const candidates = ref<ExternalRuntimeCandidate[]>([])
+const discovering = ref(false)
+const discoveryFailed = ref(false)
 
-const initScriptSupported = computed(() => !['win32', 'windows'].includes(String(app.runtimeInfo?.platform || '').toLowerCase()))
-const requestedInitScript = computed(() => initScriptSupported.value ? initScript.value.trim() : '')
+async function discover() {
+  if (discovering.value) return
+  discovering.value = true
+  discoveryFailed.value = false
+  try {
+    candidates.value = await app.discoverExternalRuntimes()
+    if (!candidates.value.some(item => item.pythonPath === selectedPath.value)) selectedPath.value = ''
+    if (!candidates.value.length) manualEntry.value = true
+  } catch {
+    discoveryFailed.value = true
+    selectedPath.value = ''
+    manualEntry.value = true
+  } finally {
+    discovering.value = false
+  }
+}
+
+function selectCandidate(item: ExternalRuntimeCandidate) {
+  selectedPath.value = item.pythonPath
+  manualEntry.value = false
+}
+
+function candidateLabel(item: ExternalRuntimeCandidate) {
+  const python = item.version ? `Python ${item.version}` : 'Python'
+  if (item.kind === 'Python' || (item.kind === 'uv' && item.name.startsWith('cpython-'))) return python
+  return `${item.name} · ${python}`
+}
+
+const requestedInitScript = computed(() => app.runtimeIsWindows ? '' : initScript.value.trim())
 const installing = computed(() => app.externalRuntimeStatus === 'running')
 // A check this dialog has moved on from still holds the runtime queue until it ends.
 const blocked = computed(() => props.busy || (!probing.value && app.externalRuntimeProbing))
+const canProbe = computed(() => Boolean(pythonPath.value.trim()) && !blocked.value && (manualEntry.value || !discovering.value))
 const cancellable = computed(() => Boolean(app.externalRuntimeTaskId) && app.externalRuntimeStage !== 'activate')
 
 watch(() => props.show, (visible) => {
@@ -58,7 +93,8 @@ watch(() => props.show, (visible) => {
     step.value = STEP_INSTALL
   } else if (props.recheck) {
     app.clearExternalRuntimeResult()
-    pythonPath.value = props.recheck.pythonPath
+    manualEntry.value = true
+    manualPath.value = props.recheck.pythonPath
     initScript.value = props.recheck.initScript
     void runProbe()
   } else if (app.externalRuntimeStatus === 'error') {
@@ -66,10 +102,17 @@ watch(() => props.show, (visible) => {
   } else {
     app.clearExternalRuntimeResult()
     step.value = STEP_SELECT
+    if (app.runtimeIsWindows) {
+      manualEntry.value = false
+      selectedPath.value = ''
+      manualPath.value = ''
+      void discover()
+    }
   }
   const request = app.externalRuntimeRequest
   if (step.value === STEP_INSTALL && request) {
-    pythonPath.value = request.pythonPath
+    manualEntry.value = true
+    manualPath.value = request.pythonPath
     initScript.value = request.initScript
   }
 })
@@ -97,7 +140,7 @@ function parentDirectory(path: string) {
 }
 
 async function pickFile(field: 'python' | 'init') {
-  const target = field === 'python' ? pythonPath : initScript
+  const target = field === 'python' ? manualPath : initScript
   try {
     const picked = await invoke<string | null>('pick_external_runtime_file', {
       title: t(field === 'python' ? 'settings.externalRuntime.pickPython' : 'settings.externalRuntime.pickInit'),
@@ -130,6 +173,7 @@ function backToSelect() {
   probing.value = false
   app.clearExternalRuntimeResult()
   step.value = STEP_SELECT
+  if (app.runtimeIsWindows && !candidates.value.length) void discover()
 }
 
 async function install() {
@@ -229,7 +273,7 @@ const checks = computed<CheckItem[]>(() => {
             key: `device-${accelerator.backend}`,
             state: 'warn',
             text: t('settings.externalRuntime.checkDeviceUnavailable', { label }),
-            hint: requestedInitScript.value || !initScriptSupported.value ? undefined : t('settings.externalRuntime.checkDeviceInitHint'),
+            hint: requestedInitScript.value || app.runtimeIsWindows ? undefined : t('settings.externalRuntime.checkDeviceInitHint'),
             detail: accelerator.error,
           })
     }
@@ -315,6 +359,7 @@ const installLogPath = computed(() => {
   <n-modal :show="show" @update:show="(value: boolean) => emit('update:show', value)" @after-leave="afterLeave">
     <n-card
       class="ert-modal"
+      :class="{ 'ert-modal--windows': app.runtimeIsWindows }"
       :bordered="false"
       closable
       role="dialog"
@@ -323,34 +368,110 @@ const installLogPath = computed(() => {
       @close="close"
     >
       <template #header>
-        <span class="ert-title">{{ t('settings.externalRuntime.dialogTitle') }}</span>
-      </template>
-
-      <n-steps :current="step + 1" size="small" class="ert-steps">
-        <n-step :title="t('settings.externalRuntime.stepSelect')" />
-        <n-step :title="t('settings.externalRuntime.stepCheck')" />
-        <n-step :title="t('settings.externalRuntime.stepInstall')" />
-      </n-steps>
-
-      <section v-if="step === STEP_SELECT" class="ert-section">
-        <p class="ert-hint">{{ t('settings.externalRuntime.intro') }}</p>
-        <div class="ert-field">
-          <label class="ert-label" for="external-runtime-python">{{ t('settings.externalRuntime.pythonLabel') }}</label>
-          <div class="ert-file-row">
-            <n-input
-              v-model:value="pythonPath"
-              :placeholder="t('settings.externalRuntime.pythonPlaceholder')"
-              :input-props="{ id: 'external-runtime-python', spellcheck: false, autocomplete: 'off' }"
-              clearable
-              @keydown.enter.prevent="pythonPath.trim() && !blocked && runProbe()"
-            />
-            <n-button secondary :aria-label="t('settings.externalRuntime.pickPython')" @click="pickFile('python')">
-              <template #icon><n-icon :component="FolderOpenOutline" /></template>
-              {{ t('settings.externalRuntime.browse') }}
-            </n-button>
+        <div class="ert-heading">
+          <span class="ert-logo" aria-hidden="true"><n-icon :component="LogoPython" size="25" /></span>
+          <div>
+            <div class="ert-title">{{ t('settings.externalRuntime.dialogTitle') }}</div>
+            <p v-if="app.runtimeIsWindows" class="ert-requirements">{{ t('settings.externalRuntime.windowsIntro') }}</p>
           </div>
         </div>
-        <div v-if="initScriptSupported" class="ert-field">
+      </template>
+
+      <ol class="ert-steps">
+        <li
+          v-for="(key, index) in ['stepSelect', 'stepCheck', 'stepInstall']"
+          :key="key"
+          :aria-current="step === index ? 'step' : undefined"
+          :class="{ 'is-done': index < step }"
+        >
+          <span aria-hidden="true">
+            <n-icon v-if="index < step" :component="CheckmarkOutline" size="14" />
+            <template v-else>{{ index + 1 }}</template>
+          </span>
+          {{ t(`settings.externalRuntime.${key}`) }}
+        </li>
+      </ol>
+
+      <section v-if="step === STEP_SELECT" class="ert-section">
+        <p v-if="!app.runtimeIsWindows" class="ert-hint">{{ t('settings.externalRuntime.intro') }}</p>
+        <section v-if="app.runtimeIsWindows" class="ert-field" aria-labelledby="ert-candidates-title">
+          <div class="ert-discovery-head">
+            <strong id="ert-candidates-title" class="ert-label">
+              {{ t('settings.externalRuntime.discovered') }}
+              <span v-if="!discovering && !discoveryFailed && candidates.length" class="ert-count">{{ candidates.length }}</span>
+            </strong>
+            <n-button text size="small" :loading="discovering" @click="discover">
+              <template #icon><n-icon :component="RefreshOutline" /></template>
+              {{ t('settings.externalRuntime.refresh') }}
+            </n-button>
+          </div>
+          <p v-if="discovering || discoveryFailed || !candidates.length" class="ert-hint ert-hint--muted" role="status">
+            {{ t(discovering ? 'settings.externalRuntime.discovering'
+              : discoveryFailed ? 'settings.externalRuntime.discoveryFailed' : 'settings.externalRuntime.noCandidates') }}
+          </p>
+          <div v-else class="ert-candidates console-scrollbar">
+            <button
+              v-for="item in candidates"
+              :key="item.pythonPath"
+              type="button"
+              class="ert-candidate"
+              :aria-pressed="!manualEntry && selectedPath === item.pythonPath"
+              :title="item.pythonPath"
+              @click="selectCandidate(item)"
+            >
+              <span class="ert-kind" aria-hidden="true">
+                <n-icon :component="item.kind === 'Python' ? TerminalOutline : item.kind === 'uv' ? LayersOutline : CubeOutline" size="18" />
+              </span>
+              <span class="ert-candidate__copy">
+                <span class="ert-candidate__heading">
+                  <strong>{{ candidateLabel(item) }}</strong>
+                  <span v-if="item.kind !== 'Python'" class="ert-source">{{ item.kind }}</span>
+                  <span v-if="item.hasTorch" class="ert-torch">{{ t('settings.externalRuntime.torchFound') }}</span>
+                </span>
+                <span class="ert-candidate__path">{{ item.pythonPath }}</span>
+              </span>
+              <span class="ert-selector" aria-hidden="true">
+                <n-icon v-if="!manualEntry && selectedPath === item.pythonPath" :component="CheckmarkOutline" size="14" />
+              </span>
+            </button>
+          </div>
+        </section>
+        <div class="ert-field">
+          <button
+            v-if="app.runtimeIsWindows"
+            type="button"
+            class="ert-manual"
+            :aria-expanded="manualEntry"
+            aria-controls="ert-manual-field"
+            @click="manualEntry = !manualEntry"
+          >
+            <n-icon :component="FolderOpenOutline" size="17" />
+            {{ t('settings.externalRuntime.manualEntry') }}
+            <n-icon class="ert-chevron" :component="ChevronDownOutline" size="14" />
+          </button>
+          <div v-show="!app.runtimeIsWindows || manualEntry" id="ert-manual-field" class="ert-field">
+            <label :class="app.runtimeIsWindows ? 'sr-only' : 'ert-label'" for="external-runtime-python">{{ t('settings.externalRuntime.pythonLabel') }}</label>
+            <div class="ert-file-row">
+              <n-input
+                v-model:value="manualPath"
+                :placeholder="t(app.runtimeIsWindows ? 'settings.externalRuntime.windowsPlaceholder' : 'settings.externalRuntime.pythonPlaceholder')"
+                :input-props="{ id: 'external-runtime-python', spellcheck: false, autocomplete: 'off' }"
+                clearable
+                @keydown.enter.prevent="canProbe && runProbe()"
+              />
+              <n-button secondary :aria-label="t('settings.externalRuntime.pickPython')" @click="pickFile('python')">
+                <template #icon><n-icon :component="FolderOpenOutline" /></template>
+                {{ t('settings.externalRuntime.browse') }}
+              </n-button>
+            </div>
+            <p v-if="app.runtimeIsWindows" class="ert-hint ert-hint--muted">{{ t('settings.externalRuntime.windowsPathHint') }}</p>
+          </div>
+        </div>
+        <p v-if="app.runtimeIsWindows" class="ert-trust">
+          <n-icon :component="ShieldCheckmarkOutline" size="16" />
+          {{ t('settings.externalRuntime.trustHint') }}
+        </p>
+        <div v-else class="ert-field">
           <label class="ert-label" for="external-runtime-init">{{ t('settings.externalRuntime.initLabel') }}</label>
           <div class="ert-file-row">
             <n-input
@@ -452,8 +573,9 @@ const installLogPath = computed(() => {
           <template v-if="step === STEP_SELECT">
             <div class="ert-footer__spacer" />
             <n-button secondary @click="close">{{ t('common.cancel') }}</n-button>
-            <n-button type="primary" :disabled="!pythonPath.trim() || blocked" @click="runProbe">
+            <n-button type="primary" :disabled="!canProbe" @click="runProbe">
               {{ t('settings.externalRuntime.check') }}
+              <n-icon class="ert-next" :component="ArrowForwardOutline" size="15" />
             </n-button>
           </template>
           <template v-else-if="step === STEP_CHECK">
@@ -486,16 +608,173 @@ const installLogPath = computed(() => {
 </template>
 
 <style scoped>
-.ert-modal {
+.ert-modal.n-card {
   width: var(--modal-width-sm);
+  border-radius: 20px;
+  background: var(--surface-1);
+  box-shadow: 0 24px 76px rgb(15 23 42 / 20%), 0 4px 16px rgb(15 23 42 / 8%);
 }
 
-.ert-title {
-  font-weight: 600;
+.ert-modal--windows.n-card { width: min(640px, var(--modal-width-md)); }
+.ert-modal.n-card :deep(> .n-card-header) { padding: 22px 26px 18px; }
+.ert-modal.n-card :deep(> :is(.n-card__content, .n-card-content)) { padding: 0 26px 18px; }
+.ert-modal.n-card :deep(> .n-card__footer) {
+  border-top: 1px solid color-mix(in srgb, var(--outline) 60%, transparent);
+  padding: 15px 26px;
+  background: color-mix(in srgb, var(--surface-2) 38%, transparent);
 }
+
+.ert-heading, .ert-discovery-head, .ert-candidate__heading, .ert-trust, .ert-manual {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.ert-heading { gap: 14px; }
+.ert-logo, .ert-kind, .ert-selector, .ert-steps li > span {
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+}
+.ert-logo {
+  width: 44px;
+  height: 44px;
+  background: var(--primary-soft);
+  border-radius: 14px;
+  color: var(--primary-strong);
+}
+.ert-title { font-size: 19px; font-weight: 650; color: var(--on-surface); line-height: 1.4; }
+.ert-requirements { margin: 3px 0 0; font-size: 12px; font-weight: 400; color: var(--on-surface-muted); }
 
 .ert-steps {
-  margin-bottom: 20px;
+  display: flex;
+  list-style: none;
+  align-items: center;
+  padding: 12px 16px;
+  margin: 0 0 20px;
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--surface-2) 72%, transparent);
+}
+.ert-steps li {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--on-surface-muted);
+}
+.ert-steps li:not(:last-child) { flex: 1; }
+.ert-steps li:not(:last-child)::after {
+  content: '';
+  height: 1px;
+  flex: 1;
+  margin: 0 16px 0 8px;
+  background: var(--outline-strong);
+}
+.ert-steps li > span {
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
+  font-size: 12px;
+  box-shadow: inset 0 0 0 1px var(--outline-strong);
+}
+.ert-steps li[aria-current], .ert-steps li.is-done { color: var(--primary-strong); }
+.ert-steps li[aria-current] > span, .ert-steps li.is-done > span {
+  background: var(--primary);
+  color: var(--surface-1);
+  box-shadow: none;
+}
+
+.ert-discovery-head { justify-content: space-between; padding-bottom: 4px; }
+.ert-discovery-head .ert-label { font-size: 14px; }
+.ert-count, .ert-source, .ert-torch {
+  display: inline-flex;
+  align-items: center;
+  background: var(--surface-2);
+  color: var(--on-surface-muted);
+  border-radius: 6px;
+  padding: 2px 7px;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 16px;
+  white-space: nowrap;
+}
+.ert-count { margin-left: 4px; border-radius: 10px; }
+.ert-torch { color: var(--primary-strong); background: var(--primary-soft); }
+.ert-candidates {
+  display: grid;
+  gap: 7px;
+  max-height: 277px;
+  grid-template-columns: minmax(0, 1fr);
+  padding: 2px 6px 2px 2px;
+  margin: -2px -6px -2px -2px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+.ert-candidate {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 12px;
+  width: 100%;
+  min-width: 0;
+  height: 63px;
+  padding: 0 14px;
+  text-align: left;
+  border: 1px solid color-mix(in srgb, var(--outline) 80%, transparent);
+  border-radius: 12px;
+  color: var(--on-surface);
+  background: var(--surface-1);
+  cursor: pointer;
+}
+.ert-candidate:hover { border-color: var(--primary-border); background: var(--primary-softer); }
+.ert-candidate[aria-pressed="true"] {
+  background: var(--primary-softer);
+  border-color: var(--primary);
+  box-shadow: inset 0 0 0 .5px var(--primary);
+}
+.ert-candidate:focus-visible, .ert-manual:focus-visible { outline: 2px solid var(--primary); outline-offset: 1px; }
+.ert-kind {
+  width: 34px;
+  height: 34px;
+  border-radius: 10px;
+  color: var(--on-surface-muted);
+  background: var(--surface-2);
+}
+.ert-candidate[aria-pressed="true"] .ert-kind { background: var(--primary-soft); color: var(--primary-strong); }
+.ert-candidate__copy { display: grid; min-width: 0; gap: 4px; }
+.ert-candidate__heading strong, .ert-candidate__path {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ert-candidate__heading { min-width: 0; }
+.ert-candidate__heading strong { font-size: 14px; font-weight: 600; line-height: 20px; }
+.ert-candidate__path { font-size: 12px; color: var(--on-surface-muted); line-height: 17px; }
+.ert-selector { width: 18px; height: 18px; border-radius: 50%; border: 1px solid var(--outline-strong); }
+.ert-candidate[aria-pressed="true"] .ert-selector {
+  background: var(--primary);
+  border-color: var(--primary);
+  color: var(--surface-1);
+}
+.ert-manual {
+  justify-self: start;
+  padding: 4px 0;
+  color: var(--primary-strong);
+  background: none;
+  border: none;
+  cursor: pointer;
+  font-size: 13px;
+  font-weight: 600;
+}
+.ert-manual:hover { text-decoration: underline; text-underline-offset: 3px; }
+.ert-manual[aria-expanded="true"] .ert-chevron { transform: rotate(180deg); }
+.ert-trust { margin: 0; color: var(--on-surface-muted); font-size: 12px; line-height: 1.5; }
+.ert-footer :deep(.n-button) { border-radius: 9px; min-width: 80px; }
+.ert-next { margin-left: 7px; }
+
+@media (max-height: 760px) {
+  .ert-candidates { max-height: 207px; }
+  .ert-steps { margin-bottom: 12px; padding-block: 9px; }
 }
 
 .ert-section {

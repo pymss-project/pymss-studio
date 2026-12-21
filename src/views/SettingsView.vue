@@ -547,6 +547,9 @@ function runtimeBackendLabel(value: RuntimeBackend | string | null | undefined) 
   return value ? runtimeBackendName(value) : t('settings.envNotChecked')
 }
 
+const externalRuntimeDescription = computed(() =>
+  t(app.runtimeIsWindows ? 'settings.externalRuntime.windowsRowDesc' : 'settings.externalRuntime.rowDesc'),
+)
 const externalRuntimeTarget = computed<ExternalRuntimeTarget | null>(() => {
   const env = app.externalRuntime
   return env?.pythonPath ? { pythonPath: env.pythonPath, initScript: env.initScript || '' } : null
@@ -2621,7 +2624,7 @@ onMounted(async () => {
                 <h4 class="runtime-env-compact__title">{{ t('settings.externalRuntime.section') }}</h4>
                 <div class="runtime-env-row runtime-env-row--external" data-runtime-backend="external">
                   <strong class="runtime-env-card__backend">{{ t('settings.externalRuntime.name') }}</strong>
-                  <span class="runtime-env-row__desc" :title="t('settings.externalRuntime.rowDesc')">{{ t('settings.externalRuntime.rowDesc') }}</span>
+                  <span class="runtime-env-row__desc" :title="externalRuntimeDescription">{{ externalRuntimeDescription }}</span>
                   <n-button size="tiny" secondary type="primary" :disabled="runtimeBusy || !app.runtimeInfo" @click="openExternalRuntime()">
                     <template #icon><n-icon :component="AddOutline" /></template>
                     {{ t('settings.externalRuntime.add') }}

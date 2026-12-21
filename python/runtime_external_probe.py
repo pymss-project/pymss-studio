@@ -6,6 +6,7 @@ JSON line; other output, such as vendor SDK banners, is ignored by the caller.
 """
 import importlib.util
 import json
+import os
 import platform
 import re
 import sys
@@ -91,6 +92,12 @@ def probe_torch(result):
 
 def main():
     request = json.loads(sys.argv[1])
+    overlay = request.get("overlayPath")
+    if overlay:
+        expected = os.path.normcase(os.path.realpath(overlay))
+        if sys.flags.ignore_environment or not any(os.path.normcase(os.path.realpath(p)) == expected for p in sys.path):
+            sys.stdout.write("\n" + MARKER + json.dumps({"error": "EXTERNAL_RUNTIME_ISOLATED"}) + "\n")
+            return
     result = {
         "pythonVersion": platform.python_version(),
         "executable": sys.executable,
