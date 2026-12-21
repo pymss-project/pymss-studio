@@ -1,11 +1,12 @@
 <script setup lang="ts">
 import { vSliderA11y } from '@/directives/sliderAccessibility'
+import RuntimeCorePlanDetails from '@/components/RuntimeCorePlanDetails.vue'
 import RuntimeCliSettings from '@/components/RuntimeCliSettings.vue'
 import ExternalRuntimeDialog, { type ExternalRuntimeTarget } from '@/components/ExternalRuntimeDialog.vue'
 import TaskLogConsole from '@/components/TaskLogConsole.vue'
 import InferenceParameterHelp from '@/components/InferenceParameterHelp.vue'
 import { useBeginnerGuideStore } from '@/stores/beginnerGuide'
-import { computed, nextTick, onMounted, ref, watch } from 'vue'
+import { computed, h, nextTick, onMounted, ref, watch } from 'vue'
 import { storeToRefs } from 'pinia'
 import { useI18n } from 'vue-i18n'
 import { useNumberInputAccessibility } from '@/composables/useNumberInputAccessibility'
@@ -17,15 +18,14 @@ import packageMeta from '../../package.json'
 import appLogo from '@/assets/app-logo-symbol-canvas.png'
 import { SYSTEM_LOCALE, setLocale, type LocaleSetting } from '@/i18n'
 import { useSettingsStore } from '@/stores/settings'
-import { useAppStore, type InstalledRuntime, type RuntimeBackend, type RuntimeCoreMode, type RuntimeInstallPlan, type RuntimeInstallOptions } from '@/stores/app'
+import { useAppStore, type InstalledRuntime, type RuntimeBackend, type RuntimeCoreMode, type RuntimeCorePlan, type RuntimeInstallPlan, type RuntimeInstallOptions } from '@/stores/app'
 import { knownRuntimeErrorSummary, runtimeErrorCode, runtimeErrorDetails, runtimeErrorSummary } from '@/utils/runtimeErrors'
+import { focusUpdateTarget, useUpdateAvailability } from '@/composables/useUpdateAvailability'
 import { useUpdateStore } from '@/stores/update'
 import {
   detectRuntimePlatform,
   recommendedRuntimeBackend,
   runtimeAcceleratorReady,
-  runtimeCoreUpdateAvailable,
-  runtimeCoreSyncAvailable,
   runtimeEnvironmentForBackend,
   runtimeManifestStatus,
   runtimeLoadError,
@@ -92,6 +92,7 @@ const beginnerGuide = useBeginnerGuideStore()
 const showParameterHelp = ref(false)
 const app = useAppStore()
 const updates = useUpdateStore()
+const availability = useUpdateAvailability(app, updates)
 const modelStore = useModelStore()
 const task = useTaskStore()
 const systemNotificationSupported = computed(() => settings.appPaths?.systemNotificationSupported === true)
@@ -122,7 +123,7 @@ function previewTaskNotification() {
     .catch(() => message.error(t('settings.taskNotificationUnavailable')))
 }
 
-type SettingsSection = 'about' | 'appearance' | 'runtime' | 'paths' | 'defaults'
+type SettingsSection = 'updates' | 'about' | 'appearance' | 'runtime' | 'paths' | 'defaults'
 type BuildInfo = {
   version: string
   gitCommit: string
@@ -140,7 +141,7 @@ type BuildInfo = {
 }
 const activeSection = ref<SettingsSection>('appearance')
 watch(() => route.query.section, (section) => {
-  if (typeof section === 'string' && ['about', 'appearance', 'runtime', 'paths', 'defaults'].includes(section)) {
+  if (typeof section === 'string' && ['updates', 'about', 'appearance', 'runtime', 'paths', 'defaults'].includes(section)) {
     if (beginnerGuide.phase === 'running' && beginnerGuide.currentStep.section && beginnerGuide.currentStep.section !== section) beginnerGuide.pause()
     activeSection.value = section as SettingsSection
   }
@@ -412,7 +413,6 @@ type RuntimeBackendCard = {
   installing: boolean
   pymssVersion: string
   pymssCoreVersion: string
-  coreUpdateAvailable: boolean
 }
 
 const runtimePlatform = computed(() => detectRuntimePlatform(app.runtimeInfo))
@@ -480,13 +480,6 @@ const runtimeBackendCards = computed(() => {
       const manifestNewer = manifestStatus === 'newer'
       const workflowGraphUnavailable = env?.pymssGraphAvailable === false
       const health = String(env?.health || 'unknown')
-      // A manifest mismatch can mean that the environment was created by an
-      // older app even when PyPI already reports the same pymss/core versions.
-      // Offer the no-Torch-reinstall core sync so the environment metadata and
-      // any manifest-declared pymss extras are brought up to date.
-      const coreUpdateAvailable = app.runtimeCoreUpdateSupported && isActive && env?.coreUpdateSupported !== false && (
-        runtimeCoreUpdateAvailable(env, app.runtimeCoreVersions, app.runtimeInfo?.manifestVersion)
-      )
       const gpuBackend = item.backend === 'cuda' || item.backend === 'xpu' || item.backend === 'rocm' || item.backend === 'mlx'
       // A cancelled or failed install leaves its venv behind without an install state, so the
       // backend reads as not installed while still holding gigabytes. Surface it so the space
@@ -520,7 +513,6 @@ const runtimeBackendCards = computed(() => {
         installing: runtimeInstalling.value && app.runtimeInstallBackend === item.backend,
         pymssVersion,
         pymssCoreVersion,
-        coreUpdateAvailable,
       })
     }
   }
@@ -562,15 +554,6 @@ const externalRuntimeTarget = computed<ExternalRuntimeTarget | null>(() => {
 const externalRuntimeAccelerators = computed(() => (
   (app.externalRuntimeActive && app.envInfo?.accelerators ? app.envInfo.accelerators : app.externalRuntime?.accelerators) || []
 ).filter(accelerator => accelerator.available))
-const externalRuntimeUpdateAvailable = computed(() => {
-  const env = app.externalRuntime
-  if (!env || !app.externalRuntimeActive || !runtimeCoreVersionCheckReady.value) return false
-  const pymss = app.runtimeCoreVersions?.packages?.pymss
-  const installed = env.pymssVersion || env.packageVersions?.pymss
-  return Boolean(pymss?.updateAvailable && pymss.currentVersion === installed)
-    || runtimeManifestStatus(env, app.runtimeInfo?.manifestVersion) === 'older'
-})
-
 let locatedRuntimeBackend = ''
 function locateRuntimeBackend() {
   const backend = route.query.backend
@@ -589,11 +572,15 @@ watch([() => route.query.backend, activeSection, () => app.runtimeInfoLoading], 
   locateRuntimeBackend()
 }, { immediate: true, flush: 'post' })
 
-function confirmRuntimeAction(title: string, content: string, positiveText: string) {
+function confirmRuntimeAction(title: string, content: string | RuntimeCorePlan, positiveText: string) {
+  const isUpdate = typeof content !== 'string' && (content.mode === 'update' || content.mode === 'sync')
   return new Promise<boolean>((resolve) => {
-    dialog.warning({
+    dialog.create({
       title,
-      content,
+      type: isUpdate ? 'info' : 'warning',
+      showIcon: !isUpdate,
+      style: { borderRadius: '16px', width: 'min(440px, 92vw)' },
+      content: typeof content === 'string' ? content : () => h(RuntimeCorePlanDetails, { plan: content }),
       positiveText,
       negativeText: t('common.cancel'),
       onPositiveClick: () => resolve(true),
@@ -725,12 +712,13 @@ async function refreshRuntimeCoreVersions(fresh = false) {
   try {
     await (fresh ? app.loadRuntimeCoreVersions() : app.ensureRuntimeCoreVersions())
   } catch {
-    // Network availability is optional for the settings page; the installed version still shows.
+    // The store exposes the failed check alongside the package version.
   }
 }
 
 // Reuse recent or in-flight reads when returning to this section.
 watch(activeSection, (section) => {
+  if (section === 'updates' && availability.value.supported) void refreshRuntimeCoreVersions()
   if (section === 'runtime') {
     void refreshRuntimeStatus(false)
     void refreshRuntimeCoreVersions()
@@ -922,15 +910,9 @@ async function runRuntimeCoreOperation(card: { backend: RuntimeBackend; env?: In
         ? 'settings.runtimeDependencyRepairTitle' : 'settings.runtimeCoreSyncTitle'
     const confirmed = await confirmRuntimeAction(
       t(title),
-      t('settings.runtimeCorePlanContent', {
-        current: plan.currentVersions.pymss || t('settings.runtimeCoreVersionUnknown'),
-        coreCurrent: plan.currentVersions['pymss-core'] || t('settings.runtimeCoreVersionUnknown'),
-        latest: plan.targetVersions.pymss,
-        coreLatest: plan.targetVersions['pymss-core'],
-        count: plan.dependencyCount,
-        channel: t(plan.channel === 'prerelease' ? 'settings.updateChannelPrerelease' : 'settings.updateChannelStable'),
-      }),
-      t(mode === 'rollback' ? 'settings.runtimeCoreRollback' : mode === 'update' ? 'settings.runtimeCoreUpdate' : 'settings.runtimeCoreSync'),
+      plan,
+      t(mode === 'rollback' ? 'settings.runtimeCoreRollback' : mode === 'update' ? 'settings.runtimeCoreUpdate'
+        : mode === 'repair' ? 'settings.runtimeDependencyRepair' : 'settings.runtimeCoreSync'),
     )
     if (!confirmed) {
       app.discardRuntimeCorePlan(plan.id)
@@ -1095,6 +1077,7 @@ const settingsSections = computed(() => [
   { key: 'runtime' as const, label: t('settings.runtime'), icon: TerminalOutline, hint: t('settings.runtimeDesc') },
   { key: 'paths' as const, label: t('settings.dataDir'), icon: FolderOpenOutline, hint: t('settings.pathsNavHint') },
   { key: 'defaults' as const, label: t('settings.defaults'), icon: SettingsOutline, hint: t('settings.defaultsNavHint') },
+  { key: 'updates' as const, label: t('settings.update'), icon: CloudDownloadOutline, hint: t('settings.updatesNavHint') },
   { key: 'about' as const, label: t('settings.about'), icon: InformationCircleOutline, hint: t('settings.aboutNavHint') },
 ])
 const pymssCoreVersion = computed(() => {
@@ -1119,9 +1102,13 @@ const buildFingerprint = computed(() => {
 watch(() => app.runtimeCoreUpdateStatus, (status, previous) => {
   if (previous !== 'updating') return
   if (status === 'success') {
-    message.success(t(app.runtimeCoreUpdateMode === 'repair'
-      ? 'settings.runtimeDependencyRepairSuccess'
-      : 'settings.runtimeCoreUpdateSuccess'))
+    const success = {
+      update: 'settings.runtimeCoreUpdateSuccess',
+      sync: 'settings.coreSyncSuccess',
+      repair: 'settings.runtimeDependencyRepairSuccess',
+      rollback: 'settings.coreRollbackSuccess',
+    }
+    message.success(t(success[app.runtimeCoreUpdateMode]))
   }
 })
 function isOfficialRepositoryBuild(info: BuildInfo) {
@@ -1167,49 +1154,80 @@ const aboutVersionItems = computed(() => [
 const updateStatusLabel = computed(() => {
   if (updates.restartRequired) return t('settings.updateRestartRequiredTitle')
   if (!updateSupported.value) return t('settings.updateUnsupported')
-  if (updates.requiresManualInstall) return t('settings.updateManualInstallTitle')
-  if (updates.status === 'failed' && updates.installFailed) return t('settings.updateInstallFailed')
+  if (updates.status === 'failed' && updates.installFailed) return updates.failureTitle
   if (updates.status === 'checking') return t('settings.updateChecking')
   if (updates.status === 'downloading') return t('settings.updateDownloading')
   if (updates.status === 'downloaded') return t('settings.updateReady')
-  if (updates.shouldShowDeferred) return t('settings.updateDeferred')
   if (updates.status === 'installing') return t('settings.updateInstalling')
-  if (updates.status === 'available') return t('settings.updateAvailable')
   if (updates.status === 'failed') return t('settings.updateCheckFailed')
-  return t('settings.updateIdle')
+  if (updates.requiresManualInstall) return t('settings.updateManualInstallTitle')
+  if (updates.hasUpdate) return t('settings.updateAvailable')
+  return t(updates.lastCheckedAt ? 'settings.updateCurrent' : 'settings.updateIdle')
 })
 const updateBadgeTone = computed(() => {
   if (updates.restartRequired) return 'warning'
   if (!updateSupported.value) return 'default'
   if (updates.status === 'failed') return 'error'
-  if (updates.status === 'downloaded') return 'success'
-  if (updates.shouldShowDeferred) return 'warning'
-  if (updates.status === 'available') return 'success'
-  if (updates.status === 'checking' || updates.status === 'downloading' || updates.status === 'installing') return 'warning'
-  return 'default'
+  if (updates.status === 'downloaded' || (updates.status === 'idle' && updates.lastCheckedAt)) return 'success'
+  return updates.hasUpdate || updates.isBusy ? 'info' : 'default'
 })
 const updateSupported = computed(() => {
   return buildInfo.value?.updateSupported === true || app.buildInfoUpdateSupported
 })
 const applicationMaintenanceVisible = computed(() => updateSupported.value && buildInfo.value?.target === 'macos-arm64')
-const updateOverviewEmphasized = computed(() => {
-  return updates.requiresManualInstall
-    || updates.shouldShowDeferred
-    || updates.status === 'available'
-    || updates.status === 'downloaded'
-    || updates.status === 'failed'
+const softwareUpdateHint = computed(() => {
+  if (!updateSupported.value) return t('settings.updateUnsupportedHint')
+  if (updates.status === 'downloaded') return t('settings.updateReadyHint')
+  if (updates.requiresManualInstall) return updates.updateMessage || t('settings.updateManualInstallPrompt', { version: updates.latestVersion })
+  if (updates.latestVersion && updateReleaseDateLabel.value) return t('settings.updateReleaseDate', { time: updateReleaseDateLabel.value })
+  return t('settings.updateStatusHint')
 })
-const updateHighlights = computed(() => updates.releaseNotes[locale.value.startsWith('zh') ? 'zh-CN' : 'en'] || [])
+const inlineUpdateError = ref('')
+const inlineDownloadProgressLabel = computed(() => {
+  if (updates.downloadTotalBytes <= 0) return formatBytes(updates.downloadDownloadedBytes)
+  return `${formatBytes(updates.downloadDownloadedBytes)} / ${formatBytes(updates.downloadTotalBytes)}`
+})
+const inlineDownloadSpeedLabel = computed(() => (
+  updates.downloadSpeedBytesPerSecond > 0 ? `${formatBytes(updates.downloadSpeedBytesPerSecond)}/s` : ''
+))
+const inlineUpdateNotice = computed(() => (
+  inlineUpdateError.value || (updates.status === 'downloaded' ? updates.installationBlockedReason : '')
+))
+watch(() => updates.status, (status) => {
+  if (status === 'checking' || status === 'downloading' || status === 'idle') inlineUpdateError.value = ''
+})
+
+async function startInlineUpdateDownload() {
+  inlineUpdateError.value = ''
+  try {
+    await updates.downloadAndInstall()
+  } catch (cause) {
+    if (!updates.isInstallOverlayVisible) {
+      inlineUpdateError.value = cause instanceof Error ? cause.message : String(cause)
+    }
+  }
+}
+
+async function startInlineUpdateRestart() {
+  inlineUpdateError.value = ''
+  try {
+    await updates.restartToUpdate()
+  } catch (cause) {
+    inlineUpdateError.value = cause instanceof Error ? cause.message : String(cause)
+  }
+}
+
 const updateLastCheckedLabel = computed(() => {
-  return formatDateTime(updates.lastCheckedAt) || t('settings.updateNeverChecked')
+  return formatDateTime(updates.lastCheckedAt, currentLocale.value) || t('settings.updateNeverChecked')
 })
 const runtimeSummaryItems = computed(() => [
   { label: t('settings.runtimeCurrentLabel'), value: runtimeCurrentLabel.value, meta: t('settings.runtimeCurrentMeta') },
   { label: 'Torch', value: app.runtimeInfo?.torchVersion || app.envInfo?.torchVersion || t('common.unknown'), meta: t('settings.runtimeTorchMeta') },
-  { label: 'pymss', value: app.runtimeInfo?.pymssVersion || app.envInfo?.pymssVersion || t('common.unknown'), meta: t('settings.runtimePymssMeta') },
+  { label: 'pymss', showUpdates: availability.value.core && !runtimeCoreUpdating.value && !externalRuntimeInstalling.value,
+    value: availability.value.env?.pymssVersion || availability.value.env?.packageVersions?.pymss || app.runtimeInfo?.pymssVersion || app.envInfo?.pymssVersion || t('common.unknown'), meta: t('settings.runtimePymssMeta') },
 ])
 const updateReleaseDateLabel = computed(() => {
-  return formatDateTime(updates.releaseDate)
+  return formatDateTime(updates.releaseDate, currentLocale.value)
 })
 const updateChannelOptions = computed(() => [
   { label: t('settings.updateChannelStable'), value: 'stable' },
@@ -1245,12 +1263,105 @@ async function checkForUpdates(manual = false) {
   updateChecking.value = true
   try {
     await updates.checkForUpdates(manual)
-  } catch (error) {
-    message.error(error instanceof Error ? error.message : String(error))
+  } catch {
+    // The software panel displays the store's localized error and diagnostic detail.
   } finally {
     updateChecking.value = false
   }
 }
+
+const checkingUpdates = computed(() => updateChecking.value || updates.status === 'checking' || app.runtimeCoreVersionsLoading)
+const checkTargets = computed(() => ({
+  software: updateSupported.value && !updates.isBusy && !updateChecking.value,
+  core: availability.value.supported && !runtimeBusy.value && !app.runtimeCoreVersionsLoading && !updates.isInstallingUpdate,
+}))
+
+const checkUpdatesLabel = computed(() => {
+  if (checkingUpdates.value) return t('settings.updateChecking')
+  const { software, core } = checkTargets.value
+  if (software === core) return t('settings.checkForUpdates')
+  return t(core ? 'settings.checkCoreOnly' : 'settings.checkSoftwareOnly')
+})
+
+function checkAllUpdates() {
+  const { software, core } = checkTargets.value
+  if (software) void checkForUpdates(true)
+  if (core) void refreshRuntimeCoreVersions(true)
+}
+
+const updatePage = ref<HTMLElement | null>(null)
+watch([() => route.hash, updatePage], ([hash, page]) => {
+  if (page) focusUpdateTarget(hash)
+}, { flush: 'post' })
+
+function openCoreUpdates() {
+  beginnerGuide.pause()
+  void router.push({ path: '/settings', query: { section: 'updates' }, hash: '#core-update' })
+}
+
+const activeCoreCard = computed(() => runtimeBackendCards.value.find(card => card.env && card.env === availability.value.env))
+const coreStatus = computed(() => {
+  const { env, supported, external, version, sync } = availability.value
+  if (runtimeCoreUpdating.value || externalRuntimeInstalling.value) return { title: t('settings.runtimeCoreUpdating'), tone: 'info' }
+  if (runtimeDetecting.value || app.runtimeCoreVersionsLoading) return { title: t('settings.updateChecking'), tone: 'info' }
+  if (app.runtimeInfoError) return { title: t('settings.runtimeRefreshFailed'), tone: 'error' }
+  if (!env) return { title: t('settings.coreUnavailable'), tone: 'default', hint: t('settings.coreSelectRuntime') }
+  if (!supported) return { title: t('settings.coreUnavailable'), tone: 'default', hint: t('settings.coreUpdateUnsupported') }
+  if (!external && runtimeManifestStatus(env, app.runtimeInfo?.manifestVersion) === 'newer') {
+    return { title: t('settings.coreRequiresStudio'), tone: 'warning', hint: t('settings.runtimeManifestNewerHint') }
+  }
+  if (version) return { title: t('settings.updateAvailable'), tone: 'info' }
+  if (sync) return { title: t('settings.syncRequired'), tone: 'warning' }
+  const result = app.runtimeCoreVersions?.packages?.pymss
+  const installed = env.pymssVersion || env.packageVersions?.pymss
+  if (!result || !installed || result.error || !result.latestVersion || result.currentVersion !== installed || result.updateAvailable !== false) {
+    return { title: t('settings.updateCheckFailed'), tone: 'error' }
+  }
+  return { title: t('settings.updateCurrent'), tone: 'success', current: true }
+})
+const coreUpdateHint = computed(() => {
+  if (coreStatus.value.hint) return coreStatus.value.hint
+  if (!availability.value.env) return ''
+  const details = [runtimeCurrentLabel.value]
+  if (currentCorePymssCoreVersion.value) details.push(`pymss-core ${currentCorePymssCoreVersion.value}`)
+  if (availability.value.sync && availability.value.version) details.push(t('settings.syncRequired'))
+  return details.join(' · ')
+})
+const currentCorePymssVersion = computed(() => (
+  availability.value.env?.pymssVersion || availability.value.env?.packageVersions?.pymss || t('settings.runtimeCoreVersionUnknown')
+))
+const currentCorePymssCoreVersion = computed(() => (
+  availability.value.env?.pymssCoreVersion || availability.value.env?.packageVersions?.['pymss-core'] || ''
+))
+const updateOverview = computed(() => {
+  const { software, core, version, combinedHint } = availability.value
+  if (updates.restartRequired) return { title: t('settings.updateRestartRequiredTitle'), tone: 'warning' }
+  if (updates.status === 'downloading') return { title: t('settings.updateDownloading'), tone: 'info' }
+  if (runtimeCoreUpdating.value || externalRuntimeInstalling.value) return coreStatus.value
+  if (checkingUpdates.value || runtimeDetecting.value) {
+    return { title: t('settings.updateChecking'), tone: 'info' }
+  }
+  if (updates.status === 'downloaded') {
+    return { title: t(core ? combinedHint : 'settings.updateReady'), tone: core ? 'info' : 'success' }
+  }
+  if (updates.status === 'failed' && updates.installFailed) return { title: updates.failureTitle, tone: 'error' }
+  if (software && core) return { title: t(combinedHint), tone: 'info' }
+  if (software && updates.requiresManualInstall) return { title: t('settings.updateManualInstallTitle'), tone: 'warning' }
+  if (software && updates.status !== 'failed') return { title: t('settings.softwareUpdateHint'), tone: 'info' }
+  if (core) return { title: t(version ? 'settings.coreUpdateHint' : 'settings.coreSyncHint'), tone: 'info' }
+  if (updates.status === 'failed' || coreStatus.value.tone === 'error') return { title: t('settings.updateCheckFailed'), tone: 'error' }
+  if (updateSupported.value && updates.status === 'idle' && updates.lastCheckedAt) {
+    if (coreStatus.value.current) return { title: t('settings.updateAllCurrent'), tone: 'success' }
+    return { title: t('settings.updateSoftwareCurrent'), tone: 'default' }
+  }
+  if (!updateSupported.value && !availability.value.supported) return { title: t('settings.updateCheckUnavailable'), tone: 'default' }
+  return { title: t('settings.updateIdle'), tone: 'default' }
+})
+const updateOverviewIcon = computed(() => {
+  if (updateOverview.value.tone === 'success') return CheckmarkCircleOutline
+  if (updateOverview.value.tone === 'warning' || updateOverview.value.tone === 'error') return AlertCircleOutline
+  return CloudDownloadOutline
+})
 
 async function changeUpdateChannel(value: 'stable' | 'prerelease') {
   if (value === updateChannel.value) return
@@ -1537,7 +1648,7 @@ onMounted(async () => {
         >
           <span class="settings-nav-item__icon"><n-icon :component="section.icon" size="18" /></span>
           <span class="settings-nav-item__copy">
-            <strong>{{ section.label }}</strong>
+            <strong>{{ section.label }}<span v-if="section.key === 'updates' && availability.count" class="settings-update-dot" aria-hidden="true"></span></strong>
             <small>{{ section.hint }}</small>
           </span>
         </button>
@@ -1574,179 +1685,6 @@ onMounted(async () => {
             <div class="about-build-fingerprint">
               <span>{{ t('settings.buildFingerprint') }}</span>
               <code>{{ buildFingerprint }}</code>
-            </div>
-          </article>
-
-          <article class="about-info-card about-info-card--update">
-            <div class="section-title section-title--plain">
-              <span class="section-title__icon">
-                <n-icon :component="RefreshOutline" size="18" />
-              </span>
-              <span>{{ t('settings.update') }}</span>
-            </div>
-            <div class="update-panel">
-              <div
-                class="update-panel__overview"
-                :class="{ 'update-panel__overview--emphasis': updateOverviewEmphasized }"
-              >
-                <div class="update-panel__headline">
-                  <span class="update-panel__status-dot" :class="`update-panel__status-dot--${updateBadgeTone}`" aria-hidden="true" />
-                  <div>
-                    <strong>{{ updateStatusLabel }}</strong>
-                    <p>{{ !updateSupported ? t('settings.updateUnsupportedHint') : updates.requiresManualInstall ? (updates.updateMessage || t('settings.updateManualInstallPrompt', { version: updates.latestVersion })) : t('settings.updateStatusHint') }}</p>
-                  </div>
-                </div>
-                <div v-if="updates.updateIsPrerelease" class="update-panel__tags">
-                  <n-tag type="warning" size="small">{{ t('settings.updatePrereleaseBadge') }}</n-tag>
-                </div>
-              </div>
-
-              <div v-if="!updateSupported" class="update-panel__compact-row">
-                <div class="update-panel__version-inline">
-                  <span>{{ t('settings.updateCurrentVersionLabel') }}</span>
-                  <strong>{{ appVersion }}</strong>
-                </div>
-                <n-button type="primary" secondary @click="openExternalUrl(repoUrl + '/releases/latest')">
-                  <template #icon>
-                    <n-icon :component="OpenOutline" />
-                  </template>
-                  {{ t('settings.updateOpenGitHub') }}
-                </n-button>
-              </div>
-
-              <template v-else>
-                <div v-if="updates.latestVersion" class="update-panel__version-flow">
-                  <div class="update-panel__version-card update-panel__version-card--current">
-                    <span>{{ t('settings.updateCurrentVersionLabel') }}</span>
-                    <strong>{{ appVersion }}</strong>
-                  </div>
-                  <span class="update-panel__version-arrow" aria-hidden="true">→</span>
-                  <div class="update-panel__version-card update-panel__version-card--target">
-                    <span>{{ t('settings.updateAvailable') }}</span>
-                    <strong>{{ updates.latestVersion }}</strong>
-                  </div>
-                </div>
-                <div v-else class="update-panel__compact-row">
-                  <div class="update-panel__version-inline">
-                    <span>{{ t('settings.updateCurrentVersionLabel') }}</span>
-                    <strong>{{ appVersion }}</strong>
-                  </div>
-                  <span class="update-panel__last-checked">{{ t('settings.updateLastChecked', { time: updateLastCheckedLabel }) }}</span>
-                </div>
-
-                <div v-if="updates.latestVersion" class="update-panel__meta">
-                  <span>{{ t('settings.updateLastChecked', { time: updateLastCheckedLabel }) }}</span>
-                  <span v-if="updateReleaseDateLabel">{{ t('settings.updateReleaseDate', { time: updateReleaseDateLabel }) }}</span>
-                  <span v-if="updates.selectedSource">{{ t('settings.updateSelectedSource', { source: updateSelectedSourceLabel }) }}</span>
-                </div>
-
-                <div class="update-panel__controls">
-                  <div class="update-panel__preferences">
-                    <div class="update-panel__channel">
-                      <n-tooltip :show-arrow="false" style="max-width: 300px">
-                        <template #trigger>
-                          <span class="update-panel__field-label" tabindex="0">
-                            {{ t('settings.updateChannelLabel') }}
-                            <n-icon :component="InformationCircleOutline" size="13" />
-                          </span>
-                        </template>
-                        {{ updateChannel === 'prerelease' ? t('settings.updateChannelPrereleaseHint') : t('settings.updateChannelStableHint') }}
-                      </n-tooltip>
-                      <AppSelect :aria-label="t('settings.updateChannelLabel')"
-                        :value="updateChannel"
-                        :options="updateChannelOptions"
-                        :disabled="updates.isBusy"
-                        size="small"
-                        @update:value="changeUpdateChannel"
-                      />
-                    </div>
-                    <div class="update-panel__channel">
-                      <n-tooltip :show-arrow="false" style="max-width: 300px">
-                        <template #trigger>
-                          <span class="update-panel__field-label" tabindex="0">
-                            {{ t('settings.updateSourceLabel') }}
-                            <n-icon :component="InformationCircleOutline" size="13" />
-                          </span>
-                        </template>
-                        {{ t('settings.updateSourceAutoHint') }}
-                      </n-tooltip>
-                      <AppSelect :aria-label="t('settings.updateSourceLabel')"
-                        :value="updateSource"
-                        :options="updateSourceOptions"
-                        :disabled="updates.isBusy"
-                        size="small"
-                        @update:value="changeUpdateSource"
-                      />
-                    </div>
-                  </div>
-                  <div class="update-panel__actions">
-                    <n-button
-                      v-if="updates.status === 'checking'"
-                      type="primary"
-                      loading
-                      disabled
-                    >
-                      <template #icon><n-icon :component="RefreshOutline" /></template>
-                      {{ t('settings.checkForUpdates') }}
-                    </n-button>
-                    <n-button
-                      v-else-if="updates.requiresManualInstall"
-                      type="warning"
-                      @click="openExternalUrl(updates.manualInstallUrl || repoUrl + '/releases/latest')"
-                    >
-                      <template #icon><n-icon :component="OpenOutline" /></template>
-                      {{ t('settings.updateOpenRelease') }}
-                    </n-button>
-                    <n-button
-                      v-else-if="updates.hasUpdate"
-                      type="primary"
-                      :disabled="updates.isInstallingUpdate"
-                      @click="updates.dialogVisible = true"
-                    >
-                      <template #icon><n-icon :component="CloudDownloadOutline" /></template>
-                      {{ updates.status === 'downloading' ? t('settings.updateDownloadProgress', { percent: updates.downloadProgressPercent }) : t('settings.updateView') }}
-                    </n-button>
-                    <n-button
-                      v-else
-                      type="primary"
-                      :loading="updateChecking"
-                      :disabled="updates.isBusy"
-                      @click="checkForUpdates(true)"
-                    >
-                      <template #icon><n-icon :component="RefreshOutline" /></template>
-                      {{ t('settings.checkForUpdates') }}
-                    </n-button>
-                  </div>
-                </div>
-                <details v-if="updates.latestVersion && updateHighlights.length" class="update-panel__release-notes">
-                  <summary>
-                    <n-icon class="update-panel__notes-chevron" :component="ChevronForwardOutline" size="13" />
-                    <span>{{ t('settings.updateHighlights') }}</span>
-                    <span class="update-panel__notes-preview">{{ updateHighlights.join(' ') }}</span>
-                  </summary>
-                  <ul class="update-panel__notes"><li v-for="(item, index) in updateHighlights" :key="index">{{ item }}</li></ul>
-                </details>
-                <n-space v-if="applicationMaintenanceVisible" vertical :size="12">
-                  <n-space>
-                    <n-button size="small" :loading="updates.integrityChecking" :disabled="updates.isBusy" @click="updates.checkIntegrity()">
-                      {{ t('settings.applicationIntegrityCheck') }}
-                    </n-button>
-                    <n-button size="small" :disabled="updates.isBusy || Boolean(updates.installationBlockedReason) || !updates.integrity?.repairSupported" :title="updates.installationBlockedReason" @click="repairApplication">
-                      {{ t('settings.applicationRepair') }}
-                    </n-button>
-                  </n-space>
-                  <n-alert v-if="updates.integrityError" type="error" :show-icon="false">
-                    {{ t('settings.applicationIntegrityFailed') }} {{ updates.integrityError }}
-                  </n-alert>
-                  <n-alert v-else-if="updates.integrity?.supported" :type="updates.integrity.valid ? 'success' : 'warning'" :show-icon="false">
-                    {{ t(updates.integrity.valid ? 'settings.applicationIntegrityValid' : 'settings.applicationIntegrityInvalid') }}
-                    <details v-if="updates.integrity.detail">
-                      <summary>{{ t('settings.applicationIntegrityDetails') }}</summary>
-                      <p>{{ updates.integrity.detail }}</p>
-                    </details>
-                  </n-alert>
-                </n-space>
-              </template>
             </div>
           </article>
 
@@ -1813,6 +1751,329 @@ onMounted(async () => {
               </div>
             </article>
           </div>
+        </section>
+
+        <section v-else-if="activeSection === 'updates'" ref="updatePage" class="updates-page">
+          <header id="update-summary" tabindex="-1" class="update-summary-bar" :class="`update-summary-bar--${updateOverview.tone}`">
+            <div class="update-summary-bar__main">
+              <span class="update-summary-bar__icon" aria-hidden="true">
+                <n-icon :component="updateOverviewIcon" size="24" />
+              </span>
+              <div class="update-summary-bar__copy">
+                <div class="update-summary-bar__title-row">
+                  <h2>{{ updateOverview.title }}</h2>
+                  <span v-if="availability.count > 0" class="update-count-pill">
+                    {{ t('settings.updatePendingCount', { count: availability.count }) }}
+                  </span>
+                </div>
+                <div class="update-summary-bar__meta">
+                  <template v-if="updateSupported">
+                    <span>{{ t('settings.updateLastChecked', { time: updateLastCheckedLabel }) }}</span>
+                    <span aria-hidden="true">·</span>
+                  </template>
+                  <span>{{ t(updateChannel === 'prerelease' ? 'settings.updateChannelPrerelease' : 'settings.updateChannelStable') }}</span>
+                  <template v-if="updates.selectedSource">
+                    <span aria-hidden="true">·</span>
+                    <span>{{ t('settings.updateSelectedSource', { source: updateSelectedSourceLabel }) }}</span>
+                  </template>
+                </div>
+              </div>
+            </div>
+            <n-button
+              v-if="updateSupported || availability.supported"
+              type="primary"
+              secondary
+              class="update-summary-bar__check"
+              :loading="checkingUpdates"
+              :disabled="!checkTargets.software && !checkTargets.core"
+              @click="checkAllUpdates"
+            >
+              <template #icon><n-icon :component="RefreshOutline" /></template>
+              {{ checkUpdatesLabel }}
+            </n-button>
+          </header>
+
+          <article
+            id="software-update"
+            class="about-info-card update-module-card"
+            :class="{ 'update-module-card--active': updates.hasUpdate || updates.status === 'failed' }"
+            tabindex="-1"
+            aria-labelledby="software-update-title"
+          >
+            <header class="update-module__title-line">
+              <span class="section-title__icon update-module__icon" aria-hidden="true">
+                <n-icon :component="CloudDownloadOutline" size="20" />
+              </span>
+              <h3 id="software-update-title">{{ t('settings.softwareUpdate') }}</h3>
+              <span class="update-status-pill" :class="`update-status-pill--${updateBadgeTone}`">
+                <span class="update-status-pill__dot" aria-hidden="true" />
+                {{ updateStatusLabel }}
+              </span>
+            </header>
+            <div class="update-version-strip">
+              <div class="update-version">
+                <span>{{ t('settings.updateCurrentVersionLabel') }}</span>
+                <strong>{{ appVersion }}</strong>
+              </div>
+              <template v-if="updateSupported && updates.latestVersion">
+                <span class="update-version-arrow" aria-hidden="true">→</span>
+                <div class="update-version update-version--target">
+                  <span>{{ t(updates.status === 'downloaded' ? 'settings.downloadedVersion' : 'settings.availableVersion') }}</span>
+                  <strong>{{ updates.latestVersion }}</strong>
+                </div>
+              </template>
+            </div>
+            <p class="update-module__desc">
+              <n-tag v-if="updates.updateIsPrerelease" type="warning" size="small" :bordered="false" round>
+                {{ t('settings.updatePrereleaseBadge') }}
+              </n-tag>
+              {{ softwareUpdateHint }}
+            </p>
+
+            <div v-if="updateSupported && updates.status === 'downloading'" class="update-module__progress" role="status" aria-live="polite">
+              <div class="update-module__progress-head">
+                <span>{{ t('settings.updateDownloadProgress', { percent: updates.downloadProgressPercent }) }}</span>
+                <span v-if="inlineDownloadSpeedLabel">{{ inlineDownloadSpeedLabel }}</span>
+              </div>
+              <n-progress
+                type="line"
+                :height="6"
+                :border-radius="999"
+                :show-indicator="false"
+                :percentage="updates.downloadProgressPercent"
+                processing
+                :aria-label="updateStatusLabel"
+                :aria-valuetext="`${updates.downloadProgressPercent}%`"
+              />
+              <div class="update-module__progress-foot">
+                <span>{{ inlineDownloadProgressLabel }}</span>
+              </div>
+            </div>
+
+            <n-alert v-if="inlineUpdateNotice" type="warning" :bordered="false" class="update-module__alert">
+              {{ inlineUpdateNotice }}
+            </n-alert>
+            <n-alert v-if="updates.status === 'failed' && !updates.installFailed && updates.error" type="error" :bordered="false" class="update-module__alert">
+              {{ updates.error }}
+            </n-alert>
+            <footer class="update-module__actions">
+              <n-button v-if="!updateSupported" type="primary" secondary @click="openExternalUrl(repoUrl + '/releases/latest')">
+                <template #icon><n-icon :component="OpenOutline" /></template>
+                {{ t('settings.updateOpenGitHub') }}
+              </n-button>
+              <template v-else-if="updates.hasUpdate && updates.status !== 'checking'">
+                <n-button text type="primary" @click="updates.dialogVisible = true">
+                  {{ t(updates.status === 'downloaded' ? 'settings.updateRestartOptions' : 'settings.updateView') }}
+                </n-button>
+                <n-button v-if="updates.requiresManualInstall" type="warning" @click="openExternalUrl(updates.manualInstallUrl || repoUrl + '/releases/latest')">
+                  <template #icon><n-icon :component="OpenOutline" /></template>
+                  {{ t('settings.updateOpenRelease') }}
+                </n-button>
+                <n-button
+                  v-else-if="updates.status === 'downloaded'"
+                  type="primary"
+                  :loading="updates.restarting"
+                  :disabled="Boolean(updates.installationBlockedReason)"
+                  @click="startInlineUpdateRestart"
+                >
+                  <template #icon><n-icon :component="RefreshOutline" /></template>
+                  {{ t('settings.updateRestart') }}
+                </n-button>
+                <n-button v-else-if="updates.status !== 'downloading'" type="primary" :disabled="updates.isInstallingUpdate" @click="startInlineUpdateDownload">
+                  <template #icon><n-icon :component="CloudDownloadOutline" /></template>
+                  {{ t('settings.updateDownload') }}
+                </n-button>
+              </template>
+              <n-button v-else secondary @click="openExternalUrl(repoUrl + '/releases')">
+                <template #icon><n-icon :component="OpenOutline" /></template>
+                {{ t('settings.updateReleaseHistory') }}
+              </n-button>
+            </footer>
+          </article>
+
+          <article
+            id="core-update"
+            class="about-info-card update-module-card"
+            :class="{ 'update-module-card--active': availability.core }"
+            tabindex="-1"
+            aria-labelledby="core-update-title"
+          >
+            <header class="update-module__title-line">
+              <span class="section-title__icon update-module__icon" aria-hidden="true">
+                <n-icon :component="HardwareChipOutline" size="20" />
+              </span>
+              <h3 id="core-update-title">{{ t('settings.inferenceCore') }}</h3>
+              <span class="update-status-pill" :class="`update-status-pill--${coreStatus.tone}`">
+                <span class="update-status-pill__dot" aria-hidden="true" />
+                {{ coreStatus.title }}
+              </span>
+            </header>
+            <div class="update-version-strip">
+              <div v-if="availability.env" class="update-version">
+                <span>{{ t('settings.updateCurrentVersionLabel') }}</span>
+                <strong>{{ currentCorePymssVersion }}</strong>
+              </div>
+              <div v-else class="update-version">
+                <span>{{ t('settings.detectedBackend') }}</span>
+                <strong>{{ runtimeCurrentLabel }}</strong>
+              </div>
+              <template v-if="availability.version && latestPymssVersion">
+                <span class="update-version-arrow" aria-hidden="true">→</span>
+                <div class="update-version update-version--target">
+                  <span>{{ t('settings.availableVersion') }}</span>
+                  <strong>{{ latestPymssVersion }}</strong>
+                </div>
+              </template>
+            </div>
+            <p v-if="coreUpdateHint" class="update-module__desc">{{ coreUpdateHint }}</p>
+
+            <div v-if="runtimeCoreUpdating" class="update-module__core-progress" role="status" aria-live="polite">
+              <n-spin size="small" />
+              <span>
+                {{ app.runtimeCoreUpdateStatus === 'preparing' ? t('settings.runtimeCorePreparing') : app.runtimeCoreUpdateMessage }}
+              </span>
+            </div>
+            <n-alert v-if="app.runtimeCoreUpdateStatus === 'error'" type="error" :bordered="false" class="update-module__alert">
+              {{ runtimeCoreErrorSummary }}
+            </n-alert>
+            <n-alert
+              v-if="availability.external && app.externalRuntimeStatus === 'error' && app.externalRuntimeError?.code !== 'TASK_CANCELLED'"
+              type="error"
+              :bordered="false"
+              class="update-module__alert"
+            >
+              {{ t('settings.externalRuntime.installFailed') }}
+              <n-button size="small" tertiary @click="openExternalRuntime()">{{ t('settings.externalRuntime.viewDetails') }}</n-button>
+            </n-alert>
+            <footer class="update-module__actions">
+              <n-button
+                v-if="availability.core && !(availability.sync && availability.version) && !runtimeCoreUpdating && !externalRuntimeInstalling"
+                text type="primary"
+                @click="selectSettingsSection('runtime')"
+              >
+                {{ t('settings.runtime') }}
+              </n-button>
+              <n-button
+                v-if="runtimeCoreUpdating"
+                secondary
+                :loading="runtimeCoreCancelling"
+                :disabled="app.runtimeCoreUpdateStage === 'activate'"
+                @click="cancelRuntimeCoreUpdate"
+              >
+                {{ t('common.cancel') }}
+              </n-button>
+              <n-button v-else-if="externalRuntimeInstalling" secondary @click="openExternalRuntime()">
+                {{ t('settings.externalRuntime.viewProgress') }}
+              </n-button>
+              <n-button
+                v-else-if="availability.external && availability.core"
+                type="primary"
+                :disabled="runtimeBusy || app.runtimeCoreVersionsLoading"
+                @click="updateExternalRuntime"
+              >
+                {{ t('settings.runtimeCoreUpdate') }}
+              </n-button>
+              <template v-else-if="activeCoreCard && availability.core">
+                <n-button
+                  v-if="availability.sync"
+                  :type="availability.version ? 'default' : 'primary'"
+                  :secondary="availability.version"
+                  :disabled="runtimeBusy"
+                  @click="runRuntimeCoreOperation(activeCoreCard, 'sync')"
+                >
+                  {{ t('settings.runtimeCoreSync') }}
+                </n-button>
+                <n-button
+                  v-if="availability.version"
+                  type="primary"
+                  :disabled="runtimeBusy || app.runtimeCoreVersionsLoading"
+                  @click="updateRuntimeCore(activeCoreCard)"
+                >
+                  {{ t('settings.runtimeCoreUpdate') }}
+                </n-button>
+              </template>
+              <n-button v-else secondary @click="selectSettingsSection('runtime')">
+                {{ t('settings.manageUpdateRuntime') }}
+              </n-button>
+            </footer>
+          </article>
+
+          <article class="about-info-card update-prefs-card" aria-labelledby="update-preferences-title">
+            <div id="update-preferences-title" class="section-title section-title--plain">
+              <span class="section-title__icon" aria-hidden="true">
+                <n-icon :component="OptionsOutline" size="18" />
+              </span>
+              <span>{{ t('settings.updatePreferences') }}</span>
+            </div>
+
+            <div class="update-prefs-list">
+              <div class="update-pref-row">
+                <div class="update-pref-row__copy">
+                  <strong>{{ t('settings.updateChannelLabel') }}</strong>
+                  <p>{{ updateChannel === 'prerelease' ? t('settings.updateChannelPrereleaseHint') : t('settings.updateChannelStableHint') }}</p>
+                </div>
+                <div class="update-pref-row__control">
+                  <AppSelect
+                    :aria-label="t('settings.updateChannelLabel')"
+                    :value="updateChannel"
+                    :options="updateChannelOptions"
+                    :disabled="updates.isBusy"
+                    size="small"
+                    class="update-pref-select"
+                    @update:value="changeUpdateChannel"
+                  />
+                </div>
+              </div>
+
+              <div v-if="updateSupported" class="update-pref-row">
+                <div class="update-pref-row__copy">
+                  <strong>{{ t('settings.updateSourceLabel') }}</strong>
+                  <p>{{ t('settings.updateSourceAutoHint') }}</p>
+                </div>
+                <div class="update-pref-row__control">
+                  <AppSelect
+                    :aria-label="t('settings.updateSourceLabel')"
+                    :value="updateSource"
+                    :options="updateSourceOptions"
+                    :disabled="updates.isBusy"
+                    size="small"
+                    class="update-pref-select"
+                    @update:value="changeUpdateSource"
+                  />
+                </div>
+              </div>
+
+              <div v-if="applicationMaintenanceVisible" class="update-pref-row update-pref-row--maintenance">
+                <div class="update-pref-row__copy">
+                  <strong>{{ t('settings.applicationIntegrityCheck') }}</strong>
+                  <p v-if="updates.integrityError" class="update-pref-row__error">
+                    {{ t('settings.applicationIntegrityFailed') }} {{ updates.integrityError }}
+                  </p>
+                  <template v-else-if="updates.integrity?.supported">
+                    <p>{{ t(updates.integrity.valid ? 'settings.applicationIntegrityValid' : 'settings.applicationIntegrityInvalid') }}</p>
+                    <details v-if="updates.integrity.detail" class="update-integrity-details">
+                      <summary>{{ t('settings.applicationIntegrityDetails') }}</summary>
+                      <p>{{ updates.integrity.detail }}</p>
+                    </details>
+                  </template>
+                </div>
+                <div class="update-pref-row__actions">
+                  <n-button size="small" secondary :loading="updates.integrityChecking" :disabled="updates.isBusy" @click="updates.checkIntegrity()">
+                    {{ t('settings.applicationIntegrityCheck') }}
+                  </n-button>
+                  <n-button
+                    size="small"
+                    secondary
+                    :disabled="updates.isBusy || Boolean(updates.installationBlockedReason) || !updates.integrity?.repairSupported"
+                    :title="updates.installationBlockedReason"
+                    @click="repairApplication"
+                  >
+                    {{ t('settings.applicationRepair') }}
+                  </n-button>
+                </div>
+              </div>
+            </div>
+          </article>
         </section>
 
         <!-- Appearance -->
@@ -1975,7 +2236,11 @@ onMounted(async () => {
                 <span class="about-stat__label">{{ item.label }}</span>
                 <n-skeleton v-if="!app.runtimeInfo && !app.envInfo && runtimeDetecting" text width="65%" :sharp="false" />
                 <strong v-else :key="item.value" class="about-stat__value runtime-value">{{ item.value }}</strong>
-                <small class="about-stat__meta">{{ item.meta }}</small>
+                <button v-if="item.showUpdates" type="button" class="runtime-update-link" @click="openCoreUpdates">
+                  {{ t(availability.version ? 'settings.updateAvailable' : 'settings.syncRequired') }}
+                  <n-icon :component="ChevronForwardOutline" size="12" />
+                </button>
+                <small v-else class="about-stat__meta">{{ item.meta }}</small>
               </div>
             </div>
           </article>
@@ -2085,11 +2350,6 @@ onMounted(async () => {
                   <span v-if="card.backend === 'rocm'">{{ t(card.health === 'broken' ? 'settings.runtimeDependenciesBroken' : 'settings.runtimeDependenciesInstalled') }}</span>
                   <span v-if="card.env.torchVersion">{{ t('settings.runtimeTorchVersion', { version: card.env.torchVersion }) }}</span>
                   <span>{{ runtimeCoreVersionLabel(card) }}</span>
-                  <span v-if="runtimeCoreVersionCheckReady && card.coreUpdateAvailable" class="runtime-env-card__accel runtime-env-card__accel--warn">
-                    {{ t('settings.runtimeCoreUpdateAvailable', {
-                      pymss: latestPymssVersion || t('settings.runtimeCoreVersionUnknown'),
-                    }) }}
-                  </span>
                   <span v-if="card.backend === 'rocm'" class="runtime-env-card__accel" :class="{ 'runtime-env-card__accel--ok': runtimeGpuStatus(runtimeGpuReportForEnvironment(app.runtimeGpuProbeReport, card.env), card.env?.activationValidation) === 'available' }">{{ t(`settings.runtimeGpuStatus_${runtimeGpuStatus(runtimeGpuReportForEnvironment(app.runtimeGpuProbeReport, card.env), card.env?.activationValidation)}`) }}</span>
                   <span v-else-if="runtimeAcceleratorReady(card.env, card.backend)" class="runtime-env-card__accel runtime-env-card__accel--ok">{{ t('settings.runtimeAcceleratorAvailable') }}</span>
                   <span v-else-if="card.backend !== 'cpu'" class="runtime-env-card__accel">{{ t('settings.runtimeAcceleratorUnavailable') }}</span>
@@ -2147,7 +2407,7 @@ onMounted(async () => {
                   <n-button
                     v-if="app.runtimeManagementSupported && runtimeCoreVersionCheckReady
                       && card.state === 'active'
-                      && !card.coreUpdateAvailable
+                      && !availability.version
                       && !card.manifestNewer
                       && card.env?.source !== 'bundled'
                       && card.env?.coreUpdateSupported !== false"
@@ -2159,25 +2419,6 @@ onMounted(async () => {
                   >
                     <template #icon><n-icon :component="RefreshOutline" /></template>
                     {{ t('settings.runtimeDependencyRepair') }}
-                  </n-button>
-                  <n-button
-                    v-if="runtimeCoreVersionCheckReady && card.coreUpdateAvailable && card.state === 'active'"
-                    size="tiny"
-                    secondary
-                    type="warning"
-                    :loading="runtimeCoreUpdating && app.runtimeCoreUpdateMode === 'update'"
-                    :disabled="runtimeBusy"
-                    @click="updateRuntimeCore(card)"
-                  >
-                    <template #icon><n-icon :component="CloudDownloadOutline" /></template>
-                    {{ t('settings.runtimeCoreUpdate') }}
-                  </n-button>
-                  <n-button
-                    v-if="app.runtimeCoreUpdateSupported && card.state === 'active' && runtimeCoreSyncAvailable(card.env, app.runtimeInfo?.manifestVersion)"
-                    size="tiny" secondary type="warning" :disabled="runtimeBusy"
-                    @click="runRuntimeCoreOperation(card, 'sync')"
-                  >
-                    {{ t('settings.runtimeCoreSync') }}
                   </n-button>
                   <n-button
                     v-if="app.runtimeCoreUpdateSupported && card.state === 'active' && card.env?.coreUpdateSupported !== false && app.runtimeInfo?.rollbackAvailable"
@@ -2287,9 +2528,6 @@ onMounted(async () => {
                     pymssVersion: app.externalRuntime.pymssVersion || app.externalRuntime.packageVersions?.pymss || '',
                     pymssCoreVersion: app.externalRuntime.pymssCoreVersion || app.externalRuntime.packageVersions?.['pymss-core'] || '',
                   }) }}</span>
-                  <span v-if="externalRuntimeUpdateAvailable" class="runtime-env-card__accel runtime-env-card__accel--warn">
-                    {{ t('settings.runtimeCoreUpdateAvailable', { pymss: latestPymssVersion || t('settings.runtimeCoreVersionUnknown') }) }}
-                  </span>
                   <span v-for="accelerator in externalRuntimeAccelerators" :key="accelerator.backend" class="runtime-env-card__accel runtime-env-card__accel--ok">
                     {{ acceleratorSummary(accelerator) }}
                   </span>
@@ -2308,17 +2546,6 @@ onMounted(async () => {
                   >
                     <template #icon><n-icon :component="PlayOutline" /></template>
                     {{ t('settings.runtimeActivateShort') }}
-                  </n-button>
-                  <n-button
-                    v-if="externalRuntimeUpdateAvailable"
-                    size="tiny"
-                    secondary
-                    type="warning"
-                    :disabled="runtimeBusy"
-                    @click="updateExternalRuntime"
-                  >
-                    <template #icon><n-icon :component="CloudDownloadOutline" /></template>
-                    {{ t('settings.runtimeCoreUpdate') }}
                   </n-button>
                   <n-button size="tiny" secondary :disabled="runtimeBusy" @click="openExternalRuntime(externalRuntimeTarget)">
                     <template #icon><n-icon :component="RefreshOutline" /></template>
@@ -2482,7 +2709,7 @@ onMounted(async () => {
                   <pre>{{ runtimeCoreErrorDetails }}</pre>
                 </details>
                 <div class="runtime-install-error__actions">
-                  <n-button v-if="app.runtimeCoreUpdateError?.code === 'RUNTIME_MANIFEST_INCOMPATIBLE'" size="small" tertiary @click="selectSettingsSection('about')">
+                  <n-button v-if="app.runtimeCoreUpdateError?.code === 'RUNTIME_MANIFEST_INCOMPATIBLE'" size="small" tertiary @click="selectSettingsSection('updates')">
                     {{ t('settings.runtimeCoreOpenAppUpdate') }}
                   </n-button>
                   <n-button v-if="app.runtimeInfo?.logPath" size="small" tertiary @click="revealPath(app.runtimeInfo.logPath)">
@@ -3098,6 +3325,16 @@ onMounted(async () => {
   background: color-mix(in srgb, var(--surface-1) 78%, transparent);
 }
 
+.settings-update-dot {
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  margin-left: 6px;
+  border-radius: 50%;
+  background: var(--primary);
+  vertical-align: middle;
+}
+
 .settings-nav-item {
   width: 100%;
   display: grid;
@@ -3368,300 +3605,400 @@ onMounted(async () => {
   text-align: right;
 }
 
-.about-info-card--update {
+.updates-page {
+  container: updates / inline-size;
   display: grid;
-  gap: 12px;
-}
-
-.update-panel {
-  display: grid;
-  gap: 12px;
-}
-
-.update-panel__overview {
-  display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 16px;
-  padding: 2px;
-}
-
-.update-panel__overview--emphasis {
-  padding: 14px 16px;
-  border: 1px solid color-mix(in srgb, var(--primary) 20%, var(--outline));
-  border-radius: 14px;
-  background: color-mix(in srgb, var(--primary-softer) 70%, var(--surface));
-}
-
-.update-panel__headline {
-  display: flex;
-  align-items: flex-start;
-  gap: 12px;
   min-width: 0;
 }
 
-.update-panel__status-dot {
-  flex: 0 0 auto;
-  width: 9px;
-  height: 9px;
-  margin-top: 5px;
-  border-radius: 50%;
-  background: var(--on-surface-muted);
-  box-shadow: 0 0 0 4px color-mix(in srgb, var(--on-surface-muted) 14%, transparent);
+.update-summary-bar,
+.update-prefs-card {
+  grid-column: 1 / -1;
 }
 
-.update-panel__status-dot--success {
-  background: var(--success);
-  box-shadow: 0 0 0 4px color-mix(in srgb, var(--success) 15%, transparent);
+@container updates (width < 760px) {
+  .update-module-card { grid-column: 1 / -1; }
 }
 
-.update-panel__status-dot--warning {
-  background: var(--warning);
-  box-shadow: 0 0 0 4px color-mix(in srgb, var(--warning) 15%, transparent);
-}
-
-.update-panel__status-dot--error {
-  background: var(--danger);
-  box-shadow: 0 0 0 4px color-mix(in srgb, var(--danger) 15%, transparent);
-}
-
-.update-panel__headline strong {
-  display: block;
-  color: var(--on-surface);
-  font-size: 15px;
-  font-weight: 800;
-}
-
-.update-panel__headline p {
-  margin: 4px 0 0;
-  color: var(--on-surface-muted);
-  font-size: 12px;
-  line-height: 1.5;
-}
-
-.update-panel__tags {
-  flex: 0 0 auto;
-  display: flex;
-  flex-wrap: wrap;
-  justify-content: flex-end;
-  gap: 6px;
-}
-
-.update-panel__version-flow {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
-  align-items: stretch;
-  gap: 10px;
-}
-
-.update-panel__compact-row {
+.update-summary-bar {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 18px;
-  min-width: 0;
-  padding: 12px 0 2px;
-  border-top: 1px solid color-mix(in srgb, var(--outline) 52%, transparent);
+  gap: 16px;
+  min-height: 96px;
+  padding: 18px 22px;
+  border: 1px solid color-mix(in srgb, var(--summary-color) 22%, var(--outline));
+  border-radius: 16px;
+  --summary-color: var(--primary);
+  background: linear-gradient(110deg, color-mix(in srgb, var(--summary-color) 8%, var(--surface-1)), color-mix(in srgb, var(--surface-1) 85%, transparent) 80%);
 }
 
-.update-panel__version-inline {
+.update-summary-bar--success { --summary-color: var(--success); }
+.update-summary-bar--warning { --summary-color: var(--warning); }
+.update-summary-bar--error { --summary-color: var(--danger); }
+
+.update-summary-bar__main {
   display: flex;
-  align-items: baseline;
-  flex-wrap: wrap;
-  gap: 6px 12px;
+  align-items: center;
+  gap: 14px;
   min-width: 0;
 }
 
-.update-panel__version-inline span,
-.update-panel__last-checked {
-  color: var(--on-surface-muted);
-  font-size: 12px;
+.update-summary-bar__icon {
+  flex: 0 0 auto;
+  width: 46px;
+  height: 46px;
+  display: grid;
+  place-items: center;
+  border-radius: 14px;
+  color: var(--summary-color);
+  background: color-mix(in srgb, var(--summary-color) 10%, var(--surface-1));
+  border: 1px solid color-mix(in srgb, var(--summary-color) 18%, transparent);
 }
 
-.update-panel__version-inline strong {
+.update-summary-bar__copy {
+  display: grid;
+  gap: 3px;
+  min-width: 0;
+}
+
+.update-summary-bar__title-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  min-width: 0;
+}
+
+.update-summary-bar__title-row h2 {
+  margin: 0;
   color: var(--on-surface);
   font-size: 18px;
-  font-weight: 800;
+  font-weight: 700;
+  line-height: 1.35;
+}
+
+.update-count-pill {
+  display: inline-flex;
+  align-items: center;
+  min-height: 20px;
+  padding: 0 8px;
+  border-radius: 999px;
+  color: var(--primary-strong);
+  background: color-mix(in srgb, var(--primary-soft) 72%, var(--surface-2));
+  font-size: 11px;
+  font-weight: 700;
   font-variant-numeric: tabular-nums;
 }
 
-.update-panel__version-card {
-  display: grid;
-  gap: 4px;
-  min-width: 0;
-  padding: 12px 14px;
-  border: 1px solid var(--outline);
-  border-radius: 12px;
-  background: var(--surface-2);
-}
-
-.update-panel__version-card span {
-  color: var(--on-surface-muted);
-  font-size: 11px;
-  font-weight: 700;
-}
-
-.update-panel__version-card strong {
-  overflow: hidden;
-  color: var(--on-surface);
-  font-size: 17px;
-  font-weight: 800;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.update-panel__version-card--target {
-  border-color: color-mix(in srgb, var(--success) 35%, var(--outline));
-  background: color-mix(in srgb, var(--success) 8%, var(--surface-2));
-}
-
-.update-panel__version-arrow {
-  align-self: center;
-  color: var(--on-surface-muted);
-  font-size: 20px;
-  font-weight: 700;
-}
-
-.update-panel__meta {
+.update-summary-bar__meta {
   display: flex;
+  align-items: center;
   flex-wrap: wrap;
-  gap: 8px 12px;
+  gap: 4px 8px;
   color: var(--on-surface-muted);
   font-size: 12px;
-  line-height: 1.5;
+  line-height: 1.45;
+  font-variant-numeric: tabular-nums;
 }
 
-.update-panel__controls {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px 16px;
-  min-width: 0;
-  padding-top: 12px;
-  border-top: 1px solid color-mix(in srgb, var(--outline) 52%, transparent);
+.update-summary-bar__check {
+  flex: 0 0 auto;
 }
 
-.update-panel__preferences {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 10px 20px;
-  min-width: 0;
+.updates-page .update-module-card {
+  scroll-margin-block: 12px;
+  min-height: 238px;
+  gap: 14px;
+  padding: 20px;
+  border-radius: 16px;
+  transition: border-color 180ms ease;
 }
 
-.update-panel__channel {
-  display: grid;
-  grid-template-columns: auto 150px;
-  align-items: center;
-  gap: 8px;
-  color: var(--on-surface-muted);
-  font-size: 12px;
-  font-weight: 600;
+.update-module-card--active {
+  border-color: color-mix(in srgb, var(--primary) 26%, var(--outline));
 }
 
-.update-panel__channel .app-select {
-  width: 100%;
+.update-module-card:focus {
+  outline: 2px solid transparent;
+  outline-offset: 2px;
+  animation: update-focus 1.8s ease-out;
 }
 
-.update-panel__field-label {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  white-space: nowrap;
+@keyframes update-focus {
+  0%, 55% { outline-color: var(--primary); }
+  100% { outline-color: transparent; }
 }
 
-.update-panel__field-label .n-icon { opacity: 0.65; }
-.update-panel__field-label:focus-visible { outline: 2px solid var(--primary); outline-offset: 3px; }
+.update-module-card:focus-visible {
+  outline-color: var(--primary);
+}
 
-.update-panel__release-notes { min-width: 0; }
-
-.update-panel__release-notes summary {
+.update-module__title-line {
   display: flex;
   align-items: center;
-  gap: 6px;
-  min-width: 0;
-  cursor: pointer;
-  list-style: none;
-}
-
-.update-panel__release-notes summary::-webkit-details-marker { display: none; }
-.update-panel__notes-chevron { flex: 0 0 auto; color: var(--on-surface-muted); }
-.update-panel__release-notes[open] .update-panel__notes-chevron { transform: rotate(90deg); }
-.update-panel__release-notes[open] .update-panel__notes-preview { visibility: hidden; }
-
-.update-panel__notes-preview {
-  flex: 1;
-  min-width: 0;
-  margin-left: 6px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  font-weight: 400;
-}
-
-.update-panel__release-notes summary {
-  color: var(--on-surface-muted);
-  font-size: 12px;
-  font-weight: 700;
-}
-
-.update-panel__notes {
-  margin: 0;
-  padding: 8px 0 0 32px;
-  color: var(--on-surface);
-  font-size: 12px;
-  line-height: 1.65;
-  overflow-wrap: anywhere;
-}
-
-.update-panel__actions {
-  display: flex;
-  justify-content: flex-end;
   flex-wrap: wrap;
   gap: 10px;
 }
 
-@media (max-width: 640px) {
-  .update-panel__overview {
+.update-module__title-line .update-module__icon {
+  width: 36px;
+  height: 36px;
+  border-radius: 11px;
+}
+
+.update-module__title-line h3 {
+  margin: 0 auto 0 0;
+  color: var(--on-surface);
+  font-size: 16px;
+  font-weight: 600;
+  line-height: 1.35;
+}
+
+.update-status-pill {
+  display: inline-flex;
+  max-width: 100%;
+  align-items: center;
+  gap: 6px;
+  min-height: 22px;
+  padding: 0 9px;
+  border-radius: 999px;
+  color: var(--on-surface-muted);
+  background: color-mix(in srgb, var(--surface-2) 78%, transparent);
+  border: 1px solid color-mix(in srgb, var(--outline) 48%, transparent);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
+.update-status-pill__dot {
+  flex-shrink: 0;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+}
+
+.update-status-pill--info {
+  color: var(--primary-strong);
+  background: color-mix(in srgb, var(--primary-soft) 62%, var(--surface-2));
+  border-color: color-mix(in srgb, var(--primary-border) 48%, transparent);
+}
+
+.light-theme .update-status-pill--info {
+  color: var(--primary);
+}
+
+.update-status-pill--success {
+  color: var(--success);
+  background: color-mix(in srgb, var(--success) 12%, var(--surface-2));
+  border-color: color-mix(in srgb, var(--success) 26%, transparent);
+}
+
+.update-status-pill--warning {
+  color: var(--warning);
+  background: color-mix(in srgb, var(--warning) 13%, var(--surface-2));
+  border-color: color-mix(in srgb, var(--warning) 28%, transparent);
+}
+
+.update-status-pill--error {
+  color: var(--danger);
+  background: color-mix(in srgb, var(--danger) 13%, var(--surface-2));
+  border-color: color-mix(in srgb, var(--danger) 28%, transparent);
+}
+
+.update-version-strip {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  padding-top: 3px;
+}
+
+.update-version {
+  min-width: 0;
+  display: grid;
+  gap: 4px;
+  color: var(--on-surface-muted);
+  font-size: 12px;
+}
+
+.update-version strong {
+  color: var(--on-surface);
+  font-size: 20px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.25;
+  overflow-wrap: anywhere;
+}
+
+.update-version--target strong {
+  color: var(--primary-strong);
+}
+
+.update-version-arrow {
+  margin-top: 20px;
+  color: var(--on-surface-muted);
+  font-size: 18px;
+}
+
+.update-module__desc {
+  margin: 0;
+  color: var(--on-surface-muted);
+  font-size: 13px;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+}
+
+.update-module__actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 10px;
+  margin-top: auto;
+  padding-top: 14px;
+  border-top: 1px solid color-mix(in srgb, var(--outline) 52%, transparent);
+}
+
+.update-module__actions > :first-child:not(:only-child) {
+  margin-right: auto;
+}
+
+.update-module__progress {
+  display: grid;
+  gap: 7px;
+  padding-top: 13px;
+  border-top: 1px solid color-mix(in srgb, var(--outline) 48%, transparent);
+  font-variant-numeric: tabular-nums;
+}
+
+.update-module__progress-head,
+.update-module__progress-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  color: var(--on-surface-muted);
+  font-size: 12px;
+}
+
+.update-module__progress-head span:first-child {
+  color: var(--on-surface);
+  font-weight: 600;
+}
+
+.update-module__core-progress {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding-top: 13px;
+  border-top: 1px solid color-mix(in srgb, var(--outline) 48%, transparent);
+  color: var(--on-surface-muted);
+  font-size: 12px;
+}
+
+.update-module__alert {
+  margin: 0;
+}
+
+.updates-page .update-prefs-card {
+  gap: 10px;
+  padding: 16px 20px;
+  border-radius: 16px;
+}
+
+.update-prefs-list {
+  display: grid;
+}
+
+.update-pref-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 20px;
+  padding: 10px 0;
+  min-width: 0;
+}
+
+.update-pref-row:first-child {
+  padding-top: 4px;
+}
+
+.update-pref-row:last-child {
+  padding-bottom: 0;
+}
+
+.update-pref-row + .update-pref-row {
+  border-top: 1px solid color-mix(in srgb, var(--outline) 45%, transparent);
+}
+
+.update-pref-row__copy {
+  display: grid;
+  gap: 3px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.update-pref-row__copy strong {
+  color: var(--on-surface);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.update-pref-row__copy p {
+  margin: 0;
+  color: var(--on-surface-muted);
+  font-size: 12px;
+  line-height: 1.55;
+  max-width: 62ch;
+}
+
+.update-pref-row__error {
+  color: var(--danger) !important;
+}
+
+.update-pref-row__control {
+  flex: 0 0 208px;
+}
+
+.update-pref-select {
+  width: 100%;
+}
+
+.update-pref-row__actions {
+  flex: 0 0 auto;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.update-integrity-details {
+  margin-top: 4px;
+  font-size: 12px;
+  color: var(--on-surface-muted);
+}
+
+.update-integrity-details summary {
+  cursor: pointer;
+}
+
+@container updates (max-width: 520px) {
+  .update-summary-bar,
+  .update-pref-row {
     flex-direction: column;
-  }
-
-  .update-panel__tags {
-    justify-content: flex-start;
-  }
-
-  .update-panel__version-flow {
-    grid-template-columns: minmax(0, 1fr);
-  }
-
-  .update-panel__compact-row,
-  .update-panel__controls {
     align-items: stretch;
-    flex-direction: column;
   }
 
-  .update-panel__version-arrow {
-    justify-self: center;
-    transform: rotate(90deg);
-  }
-
-  .update-panel__channel {
-    grid-template-columns: auto minmax(0, 1fr);
-  }
-
-  .update-panel__preferences { display: grid; gap: 10px; }
-
-  .update-panel__channel .app-select {
+  .update-summary-bar__check,
+  .update-pref-row__control {
     width: 100%;
+    flex: none;
   }
 
-  .update-panel__actions {
-    justify-content: stretch;
-  }
-
-  .update-panel__actions .n-button {
-    width: 100%;
-  }
+  .updates-page .update-module-card { min-height: 0; }
 }
 
 .about-detail-grid {
@@ -3794,6 +4131,31 @@ onMounted(async () => {
 .about-link-item__open {
   color: var(--on-surface-muted);
   opacity: 0.7;
+}
+
+.runtime-update-link {
+  display: inline-flex;
+  align-items: center;
+  justify-self: start;
+  gap: 2px;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: #1766c5;
+  font: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+:global(.dark-theme .runtime-update-link) {
+  color: #78baff;
+}
+
+.runtime-update-link:hover,
+.runtime-update-link:focus-visible {
+  text-decoration: underline;
+  text-underline-offset: 3px;
 }
 
 .runtime-hero__icon {

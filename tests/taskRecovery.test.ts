@@ -18,6 +18,7 @@ describe('task recovery actions', () => {
     assert.equal(taskRecoveryAction(failure('MODEL_NOT_FOUND')), 'models')
     assert.equal(taskRecoveryAction(failure('INFERENCE_PARAMS_INVALID')), 'parameters')
     assert.equal(taskRecoveryAction(failure('ROCM_OUT_OF_MEMORY')), 'parameters')
+    assert.equal(taskRecoveryAction(failure('RUNTIME_OUTDATED')), 'updates')
     assert.equal(taskRecoveryAction(failure('WORKER_NATIVE_CRASH')), 'runtime')
     assert.equal(taskRecoveryAction(failure('UNKNOWN')), null)
     assert.equal(taskRecoveryAction({ ...failure('INPUT_NOT_FOUND'), status: 'done' }), null)

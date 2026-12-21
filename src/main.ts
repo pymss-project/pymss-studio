@@ -100,9 +100,6 @@ async function bootstrap() {
   } catch (error: unknown) {
     studioLog.warn('Failed to load build info version', error)
   }
-  if (!updates.restartRequired && appState.buildInfoVersion && updates.hasPendingDeferredVersion(appState.buildInfoVersion)) {
-    updates.status = 'ready'
-  }
   if (isTauriRuntime() && isMainTaskOwner()) {
     await router.isReady()
     await nextTick()
@@ -133,7 +130,8 @@ async function bootstrap() {
         studioLog.warn('Failed to preload model metadata', error)
       })
     }
-    if (appState.runtimeCoreUpdateSupported && runtime.installedEnvironments?.some((env) => env.coreUpdateSupported !== false)) {
+    const externalActive = activeRuntime?.backend === 'external' && appState.externalRuntimeSupported
+    if (appState.runtimeCoreUpdateSupported && (externalActive || runtime.installedEnvironments?.some((env) => env.coreUpdateSupported !== false))) {
       void appState.loadRuntimeCoreVersions().catch((error) => {
         studioLog.warn('Failed to check runtime core versions', error)
       })

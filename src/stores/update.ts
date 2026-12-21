@@ -14,11 +14,9 @@ import i18n from '@/i18n'
 
 const studioLog = createLogger('ui.stores.update')
 
-export type UpdateStatus = 'idle' | 'checking' | 'available' | 'downloading' | 'downloaded' | 'ready' | 'installing' | 'restart-required' | 'failed'
+export type UpdateStatus = 'idle' | 'checking' | 'available' | 'downloading' | 'downloaded' | 'installing' | 'restart-required' | 'failed'
 
 type UpdateStorePayload = {
-  deferredVersion?: string
-  deferredAt?: string
   lastAcceptedVersion?: string
 }
 
@@ -74,8 +72,6 @@ export const useUpdateStore = defineStore('update', () => {
   const error = ref('')
   const lastCheckedAt = ref('')
   const availableUpdate = ref<ManagedUpdate | null>(null)
-  const deferredVersion = ref('')
-  const deferredAt = ref('')
   const lastAcceptedVersion = ref('')
   const downloadDownloadedBytes = ref(0)
   const downloadTotalBytes = ref(0)
@@ -85,6 +81,8 @@ export const useUpdateStore = defineStore('update', () => {
   const restarting = ref(false)
   const installErrorVisible = ref(false)
   const installFailed = ref(false)
+  const failureStage = ref<'download' | 'verification' | 'install' | null>(null)
+  let receivingArchive = false
   const restartRequired = ref(false)
   const initialized = ref(false)
   const autoCheckCompleted = ref(false)
@@ -106,6 +104,10 @@ export const useUpdateStore = defineStore('update', () => {
   const isBusy = computed(() => integrityChecking.value || restartRequired.value || ['checking', 'downloading', 'downloaded', 'installing'].includes(status.value))
   // An update downloads while the application stays in use; a repair replaces it without a pause.
   const isInstallingUpdate = computed(() => restartRequired.value || status.value === 'installing' || (repairing.value && status.value === 'downloading'))
+  const canRetryDownload = computed(() => !repairing.value && hasUpdate.value && status.value === 'failed'
+    && (failureStage.value === 'download' || failureStage.value === 'verification'))
+  const failureTitle = computed(() => i18n.global.t(failureStage.value === 'download' ? 'settings.updateDownloadFailed'
+    : failureStage.value === 'verification' ? 'settings.updateVerificationFailed' : 'settings.updateInstallFailed'))
   const isInstallOverlayVisible = computed(() => isInstallingUpdate.value || installErrorVisible.value)
   const installationBlockedReason = computed(() => {
     const app = useAppStore()
@@ -137,18 +139,9 @@ export const useUpdateStore = defineStore('update', () => {
     availableUpdate.value
     && (availableUpdate.value.autoUpdateSupported === false || availableUpdate.value.requiresManualInstall === true),
   ))
-  const shouldShowDeferred = computed(() => Boolean(
-    availableUpdate.value
-    && deferredVersion.value
-    && deferredVersion.value === availableUpdate.value.version
-    && deferredVersion.value !== lastAcceptedVersion.value,
-  ))
-
   async function persistState() {
     if (!isMainTaskOwner()) return
     const payload: UpdateStorePayload = {
-      deferredVersion: deferredVersion.value || undefined,
-      deferredAt: deferredAt.value || undefined,
       lastAcceptedVersion: lastAcceptedVersion.value || undefined,
     }
     await saveAppStore('update-state', payload)
@@ -168,8 +161,6 @@ export const useUpdateStore = defineStore('update', () => {
           studioLog.warn('Failed to load update state', error)
           payload = null
         }
-        deferredVersion.value = String(payload?.deferredVersion || '')
-        deferredAt.value = String(payload?.deferredAt || '')
         lastAcceptedVersion.value = String(payload?.lastAcceptedVersion || '')
         if (isTauriRuntime()) {
           const nextUnlisten = await listen<UpdateDownloadEvent>('pymss://managed-update-event', (event) => {
@@ -185,6 +176,7 @@ export const useUpdateStore = defineStore('update', () => {
             }
             if (restartRequired.value) return
             if (event.payload.event === 'SourceSelected') {
+              receivingArchive = true
               selectedSource.value = event.payload.data.source
               downloadDownloadedBytes.value = 0
               downloadTotalBytes.value = 0
@@ -224,6 +216,7 @@ export const useUpdateStore = defineStore('update', () => {
               return
             }
             if (event.payload.event === 'Finished') {
+              receivingArchive = false
               if (downloadTotalBytes.value > 0) downloadDownloadedBytes.value = downloadTotalBytes.value
               downloadSpeedBytesPerSecond.value = 0
               appendDownloadLog('Download finished')
@@ -254,10 +247,6 @@ export const useUpdateStore = defineStore('update', () => {
       })
     }
     return initializeInFlight
-  }
-
-  function hasPendingDeferredVersion(version: string) {
-    return Boolean(version && deferredVersion.value === version && version !== lastAcceptedVersion.value)
   }
 
   function resetResult() {
@@ -323,6 +312,7 @@ export const useUpdateStore = defineStore('update', () => {
           if (/mac|darwin/i.test(platform)) void checkIntegrity()
           error.value = ''
           installFailed.value = false
+          failureStage.value = null
           const endpointOverride = settings.developerMode ? settings.updateEndpointOverride.trim() : ''
           const update = await invoke<ManagedUpdate | null>('check_managed_update', {
             channel: settings.updateChannel,
@@ -345,7 +335,7 @@ export const useUpdateStore = defineStore('update', () => {
           updateMessage.value = update.updateMessage || ''
           manualInstallUrl.value = update.manualInstallUrl || ''
           selectedSource.value = update.source
-          status.value = deferredVersion.value === update.version ? 'ready' : 'available'
+          status.value = 'available'
           return update
         } catch (err) {
           if (restartRequired.value) return availableUpdate.value
@@ -460,6 +450,8 @@ export const useUpdateStore = defineStore('update', () => {
     error.value = ''
     installErrorVisible.value = false
     installFailed.value = false
+    failureStage.value = null
+    receivingArchive = false
     installInFlight = true
     windowPreparedForInstall = false
     try {
@@ -480,8 +472,6 @@ export const useUpdateStore = defineStore('update', () => {
       appendDownloadLog('Update package staged; restarting application')
       restartRequired.value = true
       lastAcceptedVersion.value = update!.version
-      deferredVersion.value = ''
-      deferredAt.value = ''
       installErrorVisible.value = false
       installFailed.value = false
       try {
@@ -495,6 +485,10 @@ export const useUpdateStore = defineStore('update', () => {
       return await retryUpdateExit()
     } catch (err) {
       const detail = err instanceof Error ? err.message : String(err)
+      const verificationFailed = /MACOS_UPDATE_SIGNATURE_INVALID:|signature verification failed|invalid signature|signature is invalid/i.test(detail)
+      const downloadFailed = receivingArchive || /UPDATE_DOWNLOAD_(TIMEOUT|REQUEST_FAILED)|update download is incomplete/.test(detail)
+      failureStage.value = verificationFailed ? 'verification' : downloadFailed ? 'download' : 'install'
+      dialogVisible.value = false
       error.value = describeInstallError(detail)
       appendDownloadLog(`Update failed: ${detail}`)
       status.value = 'failed'
@@ -509,6 +503,9 @@ export const useUpdateStore = defineStore('update', () => {
 
   function describeInstallError(detail: string) {
     const summaries = [
+      ['UPDATE_DOWNLOAD_TIMEOUT:', 'settings.updateDownloadTimeout'],
+      ['UPDATE_DOWNLOAD_REQUEST_FAILED:', 'settings.updateDownloadNetworkError'],
+      ['Update signature verification failed:', 'settings.updateInvalidPackage'],
       ['APPLICATION_UPDATE_BUSY:', 'settings.updateTasksBusy'],
       ['APPLICATION_UPDATE_WINDOWS:', 'settings.updateCloseEditors'],
       ['MACOS_UPDATE_SIGNATURE_INVALID:', 'settings.updateMacosSignatureInvalid'],
@@ -548,31 +545,10 @@ export const useUpdateStore = defineStore('update', () => {
     repairing.value = false
   }
 
-  async function deferUntilNextLaunch() {
-    if (restartRequired.value) return false
-    const update = availableUpdate.value
-    if (!update) return false
-    deferredVersion.value = update.version
-    deferredAt.value = new Date().toISOString()
-    if (status.value === 'available') status.value = 'ready'
-    await persistState()
-    return true
-  }
-
   watch(currentVersion, (version) => {
-    if (!version) return
-    if (version === deferredVersion.value) {
-      deferredVersion.value = ''
-      deferredAt.value = ''
-      lastAcceptedVersion.value = version
-      void persistState()
-      return
-    }
-    if (version === lastAcceptedVersion.value) return
-    if (!lastAcceptedVersion.value) {
-      lastAcceptedVersion.value = version
-      void persistState()
-    }
+    if (!version || version === lastAcceptedVersion.value) return
+    lastAcceptedVersion.value = version
+    void persistState().catch(error => studioLog.warn('Failed to save the installed version', error))
   })
 
   function dismiss() {
@@ -609,15 +585,14 @@ export const useUpdateStore = defineStore('update', () => {
     restarting,
     installErrorVisible,
     installFailed,
+    failureStage,
+    failureTitle,
+    canRetryDownload,
     restartRequired,
     availableUpdate,
-    deferredVersion,
-    deferredAt,
     lastAcceptedVersion,
     updateIsPrerelease,
     requiresManualInstall,
-    shouldShowDeferred,
-    hasPendingDeferredVersion,
     hasUpdate,
     isBusy,
     isInstallingUpdate,
@@ -630,7 +605,6 @@ export const useUpdateStore = defineStore('update', () => {
     retryUpdateExit,
     closeForUpdate,
     dismissInstallError,
-    deferUntilNextLaunch,
     dismiss,
   }
 })

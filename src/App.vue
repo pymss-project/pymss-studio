@@ -2,7 +2,7 @@
 import { createLogger } from '@/utils/logger'
 
 import { computed, defineAsyncComponent, nextTick, onMounted, onUnmounted, ref, watch, watchEffect } from 'vue'
-import { useRoute, useRouter } from 'vue-router'
+import { useRoute } from 'vue-router'
 import { darkTheme, zhCN, enUS } from 'naive-ui'
 import TitleBar from '@/components/TitleBar.vue'
 import AppAnnouncements from '@/components/AppAnnouncements.vue'
@@ -26,7 +26,7 @@ import { useWorkflowStore } from '@/stores/workflow'
 import { useToastStore } from '@/stores/toast'
 import { useWorkbenchStore } from '@/stores/workbench'
 import type { WorkflowRuntimeBindings } from '@/workflows/workbench'
-import { activeRuntimeEnvironment, runtimeBackendLabel, runtimeCoreSyncAvailable, runtimeCoreUpdateAvailable as hasRuntimeCoreUpdate } from '@/utils/runtime'
+import { activeRuntimeEnvironment } from '@/utils/runtime'
 import { connectWorkerEvents } from '@/utils/events'
 import { useRenderDiagnosticState } from '@/features/diagnostics/renderState'
 import { usePluginMarketplace } from '@/features/plugin-marketplace/composable'
@@ -43,14 +43,25 @@ watch([() => settings.initialized, () => app.envInfo], ([initialized, env]) => {
 const updates = useUpdateStore()
 const workflow = useWorkflowStore()
 const route = useRoute()
-const router = useRouter()
 const ToolsView = defineAsyncComponent(() => import('@/views/ToolsView.vue'))
 const toolsOpened = ref(false)
 watch(() => route.name, name => {
   if (name === 'tools') toolsOpened.value = true
 }, { immediate: true })
 const { t, locale } = useI18n()
-const updateInstallTitle = computed(() => updates.repairing ? t(updates.status === 'failed' ? 'settings.applicationRepairFailed' : 'settings.applicationRepairProgress') : updates.status === 'restart-required' ? t('settings.updateRestartRequiredTitle') : updates.status === 'failed' ? t('settings.updateInstallFailed') : updates.status === 'installing' ? t('settings.updateInstalling') : t('settings.updateDownloading'))
+const updateInstallTitle = computed(() => {
+  if (updates.repairing) return t(updates.status === 'failed' ? 'settings.applicationRepairFailed' : 'settings.applicationRepairProgress')
+  if (updates.status === 'failed') return updates.failureTitle
+  if (updates.status === 'restart-required') return t('settings.updateRestartRequiredTitle')
+  return t(updates.status === 'installing' ? 'settings.updateInstalling' : 'settings.updateDownloading')
+})
+const updateInstallHint = computed(() => {
+  if (updates.repairing) return t('settings.applicationRepairHint')
+  if (updates.status === 'restart-required') return t('settings.updateRestartRequiredHint')
+  if (updates.status !== 'failed') return t('settings.updateInstallOverlayHint')
+  if (updates.failureStage === 'verification') return t('settings.updateVerificationHint')
+  return t(updates.canRetryDownload ? 'settings.updateDownloadFailedHint' : 'settings.updateInstallFailedHint')
+})
 useRenderDiagnosticState(() => ({
   theme: settings.themeMode, resolvedTheme: themeIsDark.value ? 'dark' : 'light', animations: settings.animationsEnabled, scale: settings.scaleFactor,
   locale: settings.locale, resolvedLocale: locale.value, routePath: route.path,
@@ -59,12 +70,7 @@ useRenderDiagnosticState(() => ({
 const componentLocale = computed(() => ({ ...(locale.value.startsWith('zh') ? zhCN : enUS), Close: { label: t('common.close') } }))
 const bootReady = ref(false)
 const backgroundWarmupsStarted = ref(false)
-const deferredPromptShown = ref(false)
-const manualUpdatePromptShown = ref(false)
-const manualUpdateModalVisible = ref(false)
 const manualUpdateError = ref('')
-const runtimeCorePromptVisible = ref(false)
-const runtimeCorePromptShown = ref(false)
 const workflowEventUnlisteners: UnlistenFn[] = []
 let unmounted = false
 
@@ -103,8 +109,7 @@ const resolvedTheme = computed(() => {
 const showStartupOnboarding = computed(() => bootReady.value && !isStandaloneRoute.value && settings.shouldShowStartupOnboarding)
 const beginnerGuideEnabled = computed(() => bootReady.value && settings.initialized && isMainTaskOwner()
   && !isStandaloneRoute.value && !showStartupOnboarding.value && !updates.dialogVisible
-  && !manualUpdateModalVisible.value && !runtimeCorePromptVisible.value && !updates.isInstallOverlayVisible)
-const manualUpdatePrompt = computed(() => updates.updateMessage || t('settings.updateManualInstallPrompt', { version: updates.latestVersion }))
+  && !updates.isInstallOverlayVisible)
 const activeRuntime = computed(() => activeRuntimeEnvironment(app.runtimeInfo))
 const pluginMarketplace = usePluginMarketplace()
 watch([() => activeRuntime.value?.backend || app.runtimeInfo?.installState?.backend,
@@ -117,29 +122,6 @@ watch([() => activeRuntime.value?.backend || app.runtimeInfo?.installState?.back
     void pluginMarketplace.reloadRuntimeInventory({ includeCatalog: route.path === '/plugins' })
   }
 })
-const runtimeVersionUpdateAvailable = computed(() => hasRuntimeCoreUpdate(
-  activeRuntime.value,
-  app.runtimeCoreVersions,
-  app.runtimeInfo?.manifestVersion,
-))
-const runtimeManifestSyncRequired = computed(() => runtimeCoreSyncAvailable(
-  activeRuntime.value,
-  app.runtimeInfo?.manifestVersion,
-))
-const runtimeCoreUpdateAvailable = computed(() => app.runtimeCoreUpdateSupported && (runtimeVersionUpdateAvailable.value || runtimeManifestSyncRequired.value))
-const runtimeCorePromptBlocked = computed(() => app.runtimeInfoLoading || app.runtimeCoreVersionsLoading
-  || ['preparing', 'prepared', 'updating'].includes(app.runtimeCoreUpdateStatus))
-const runtimeCorePromptContent = computed(() => t(
-  runtimeManifestSyncRequired.value
-    ? 'settings.runtimeCoreStartupSyncPrompt'
-    : 'settings.runtimeCoreStartupPrompt',
-  {
-    backend: runtimeBackendLabel(activeRuntime.value?.backend || t('settings.envNotChecked')),
-    pymss: activeRuntime.value?.pymssVersion || activeRuntime.value?.packageVersions?.pymss || t('settings.runtimeCoreVersionUnknown'),
-    latest: app.runtimeCoreVersions?.packages?.pymss?.latestVersion || t('settings.runtimeCoreVersionUnknown'),
-  },
-))
-
 function formatBytes(bytes: number) {
   if (!Number.isFinite(bytes) || bytes < 0) return '—'
   if (bytes < 1024) return `${Math.round(bytes)} B`
@@ -209,20 +191,16 @@ async function reconnectWorkerEvents() {
   })
 }
 
-function showDeferredUpdatePrompt() {
-  if (deferredPromptShown.value) return
-  if (!updates.shouldShowDeferred || !updates.latestVersion) return
-  if (updates.requiresManualInstall) return
-  deferredPromptShown.value = true
-  updates.dialogVisible = true
-}
-
-function showManualUpdatePrompt() {
-  if (manualUpdatePromptShown.value || !bootReady.value) return
-  if (!updates.requiresManualInstall || !updates.latestVersion) return
-  manualUpdatePromptShown.value = true
+async function retryUpdateDownload() {
   manualUpdateError.value = ''
-  manualUpdateModalVisible.value = true
+  try {
+    const download = updates.downloadAndInstall()
+    updates.dialogVisible = true
+    await download
+  } catch (error) {
+    updates.dialogVisible = false
+    if (!updates.error) manualUpdateError.value = error instanceof Error ? error.message : String(error)
+  }
 }
 
 async function openManualUpdate(repair = false) {
@@ -232,26 +210,9 @@ async function openManualUpdate(repair = false) {
   manualUpdateError.value = ''
   try {
     await open(url)
-    manualUpdateModalVisible.value = false
   } catch (error) {
     manualUpdateError.value = error instanceof Error ? error.message : String(error)
   }
-}
-
-function showRuntimeCorePrompt() {
-  if (!app.runtimeCoreUpdateSupported || runtimeCorePromptBlocked.value || !runtimeCoreUpdateAvailable.value || isStandaloneRoute.value) {
-    runtimeCorePromptVisible.value = false
-    return
-  }
-  if (runtimeCorePromptShown.value || !bootReady.value || showStartupOnboarding.value || beginnerGuide.visible
-    || !settings.beginnerGuideInvitationSeen) return
-  runtimeCorePromptShown.value = true
-  runtimeCorePromptVisible.value = true
-}
-
-function openRuntimeSettings() {
-  runtimeCorePromptVisible.value = false
-  void router.push({ path: '/settings', query: { section: 'runtime' } })
 }
 
 async function listenForMainWorkflowEvent<T>(event: string, handler: EventCallback<T>) {
@@ -336,18 +297,6 @@ watch([bootReady, showStartupOnboarding], () => {
   startBackgroundWarmups()
 }, { immediate: true })
 
-watch([bootReady, () => updates.shouldShowDeferred, () => updates.latestVersion], () => {
-  if (bootReady.value) showDeferredUpdatePrompt()
-}, { immediate: true })
-
-watch([bootReady, () => updates.requiresManualInstall, () => updates.latestVersion], () => {
-  showManualUpdatePrompt()
-}, { immediate: true })
-
-watch([bootReady, showStartupOnboarding, isStandaloneRoute, runtimeCoreUpdateAvailable, runtimeCorePromptBlocked, () => beginnerGuide.visible], () => {
-  showRuntimeCorePrompt()
-}, { immediate: true })
-
 const themeOverrides = computed(() => {
   void isDark.value
   return getThemeOverrides(settings.themeMode, settings.themeAccent)
@@ -408,37 +357,6 @@ const themeOverrides = computed(() => {
           <ViewportRecoveryOverlay :enabled="bootReady && !isStandaloneRoute" />
         </div>
         <UpdateDialog v-if="isMainTaskOwner()" />
-        <n-modal v-model:show="manualUpdateModalVisible" preset="dialog" type="warning" :mask-closable="false" :closable="false">
-          <template #header>
-            {{ t('settings.updateManualInstallTitle') }}
-          </template>
-          <div>{{ manualUpdatePrompt }}</div>
-          <n-alert v-if="manualUpdateError" type="error" :bordered="false" style="margin-top: 12px">
-            {{ manualUpdateError }}
-          </n-alert>
-          <template #action>
-            <n-button secondary @click="manualUpdateModalVisible = false">
-              {{ t('common.close') }}
-            </n-button>
-            <n-button type="primary" @click="openManualUpdate()">
-              {{ t('settings.updateOpenGitHub') }}
-            </n-button>
-          </template>
-        </n-modal>
-        <n-modal v-model:show="runtimeCorePromptVisible" preset="dialog" type="warning" :mask-closable="false" :closable="false">
-          <template #header>
-            {{ t('settings.runtimeCoreStartupTitle') }}
-          </template>
-          <div>{{ runtimeCorePromptContent }}</div>
-          <template #action>
-            <n-button secondary @click="runtimeCorePromptVisible = false">
-              {{ t('settings.runtimeCoreStartupLater') }}
-            </n-button>
-            <n-button type="warning" @click="openRuntimeSettings">
-              {{ t('settings.runtimeCoreStartupOpenSettings') }}
-            </n-button>
-          </template>
-        </n-modal>
         <n-modal
           :show="updates.isInstallOverlayVisible"
           preset="card"
@@ -453,15 +371,17 @@ const themeOverrides = computed(() => {
               <strong>
                 {{ updateInstallTitle }}
               </strong>
-              <span>{{ updates.repairing ? t('settings.applicationRepairHint') : updates.status === 'restart-required' ? t('settings.updateRestartRequiredHint') : updates.status === 'failed' ? t('settings.updateInstallFailedHint') : t('settings.updateInstallOverlayHint') }}</span>
+              <span>{{ updateInstallHint }}</span>
             </div>
             <n-progress :aria-label="updateInstallTitle" :aria-valuetext="`${updates.downloadProgressPercent}% · ${updateInstallTitle}`"
               v-if="updates.status !== 'failed' && updates.status !== 'restart-required'"
               type="line"
-              :percentage="updates.downloadProgressPercent"
-              :processing="updates.status === 'downloading'"
-              :show-indicator="updates.downloadTotalBytes > 0"
-              status="success"
+              :height="7"
+              :border-radius="999"
+              :percentage="updates.status === 'installing' ? 100 : updates.downloadProgressPercent"
+              :processing="updates.status === 'downloading' || updates.status === 'installing'"
+              :show-indicator="updates.status === 'downloading' && updates.downloadTotalBytes > 0"
+              :status="updates.status === 'installing' ? 'default' : 'success'"
             />
             <div v-if="updates.status === 'downloading'" class="update-install-panel__stats">
               <span>{{ t('settings.updateDownloadProgress', { percent: updates.downloadProgressPercent }) }}</span>
@@ -492,7 +412,12 @@ const themeOverrides = computed(() => {
             </section>
             <div v-if="updates.status === 'failed'" class="update-install-panel__actions">
               <n-button secondary @click="updates.dismissInstallError()">{{ t('common.close') }}</n-button>
-              <n-button type="primary" @click="openManualUpdate(updates.repairing)">{{ t('settings.updateOpenGitHub') }}</n-button>
+              <n-button :type="updates.canRetryDownload ? 'default' : 'primary'" @click="openManualUpdate(updates.repairing)">
+                {{ t('settings.updateOpenGitHub') }}
+              </n-button>
+              <n-button v-if="updates.canRetryDownload" type="primary" :disabled="updates.isBusy" @click="retryUpdateDownload">
+                {{ t('settings.updateRetryDownload') }}
+              </n-button>
             </div>
             <div v-else-if="updates.status === 'restart-required'" class="update-install-panel__actions">
               <n-button secondary @click="updates.closeForUpdate()">{{ t('settings.updateCloseApplication') }}</n-button>
@@ -576,8 +501,9 @@ const themeOverrides = computed(() => {
 
 :global(.update-install-modal) {
   /* Keep the progress dialog compact on desktop while fitting narrow windows. */
-  width: clamp(320px, 44vw, 520px);
+  width: clamp(320px, 44vw, 500px);
   max-width: calc(100vw - 24px);
+  border-radius: 16px;
   box-sizing: border-box;
 }
 
@@ -685,6 +611,7 @@ const themeOverrides = computed(() => {
 
 .update-install-panel__actions {
   display: flex;
+  gap: 8px;
   flex-wrap: wrap;
   justify-content: flex-end;
 }

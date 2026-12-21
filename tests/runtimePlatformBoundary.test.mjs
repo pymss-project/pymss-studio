@@ -3,8 +3,9 @@ import { readFileSync } from 'node:fs'
 import test from 'node:test'
 import vm from 'node:vm'
 import ts from 'typescript'
-import { ref, watch } from 'vue'
-import { detectRuntimePlatform, runtimeInstallOptionsFromPlan } from '../src/utils/runtime.ts'
+import { useUpdateAvailability } from '../src/composables/useUpdateAvailability.ts'
+import { reactive, ref, watch } from 'vue'
+import { detectRuntimePlatform, runtimeInstallOptionsFromPlan, runtimeManifestStatus } from '../src/utils/runtime.ts'
 import { runtimeErrorSummary, runtimeOperationError } from '../src/utils/runtimeErrors.ts'
 
 function componentScript(file) {
@@ -119,20 +120,19 @@ test('manual upgrade opens its release even when an earlier repair failed', asyn
   const url = 'https://github.com/pymss-project/pymss-studio/releases/tag/v0.0.17'
   const scope = {
     updates: { repairing: true, manualInstallUrl: url }, app: { buildInfoVersion: '0.0.16' },
-    manualUpdateError: { value: 'previous failure' }, manualUpdateModalVisible: { value: true },
+    manualUpdateError: { value: 'previous failure' },
     open: async value => opened.push(value),
   }
   await componentFunction('../src/App.vue', 'openManualUpdate', scope)()
   assert.deepEqual(opened, [url])
   assert.equal(scope.manualUpdateError.value, '')
-  assert.equal(scope.manualUpdateModalVisible.value, false)
 })
 
 test('repair failure opens the current release instead of an offered upgrade', async () => {
   const opened = []
   const scope = {
     updates: { repairing: true, manualInstallUrl: 'https://github.com/pymss-project/pymss-studio/releases/tag/v0.0.17' },
-    app: { buildInfoVersion: '0.0.16' }, manualUpdateError: { value: '' }, manualUpdateModalVisible: { value: false },
+    app: { buildInfoVersion: '0.0.16' }, manualUpdateError: { value: '' },
     open: async value => opened.push(value),
   }
   await componentFunction('../src/App.vue', 'openManualUpdate', scope)(true)
@@ -211,13 +211,6 @@ for (const platform of ['darwin', 'linux', 'win32']) {
   }
 }
 
-test('unsupported platforms skip core update prompts', () => {
-  const actions = []
-  const scope = { app: { runtimeCoreUpdateSupported: false, updateRuntimeCore: async () => actions.push('update') }, runtimeCorePromptVisible: { value: false } }
-  componentFunction('../src/App.vue', 'showRuntimeCorePrompt', scope)()
-  assert.deepEqual(actions, [])
-})
-
 test('runtime version discovery is ready without a separate pymss-core release', () => {
   for (const loading of [false, true]) {
     const ready = componentComputed('../src/views/SettingsView.vue', 'runtimeCoreVersionCheckReady', {
@@ -233,86 +226,161 @@ test('runtime version discovery is ready without a separate pymss-core release',
   }), false)
 })
 
-test('startup update prompts announce pymss without promising an independent core upgrade', () => {
-  const prompt = componentComputed('../src/App.vue', 'runtimeCorePromptContent', {
-    runtimeManifestSyncRequired: { value: false },
-    activeRuntime: { value: { backend: 'cuda', pymssVersion: '2.3.4', pymssCoreVersion: '0.1.14' } },
-    app: { runtimeCoreVersions: { packages: {
-      pymss: { latestVersion: '2.3.5' }, 'pymss-core': { latestVersion: '0.1.15' },
-    } } },
-    runtimeBackendLabel: value => value,
-    t: (key, values) => ({ key, values }),
+function updateState(backend = 'cpu') {
+  const env = reactive({ backend, pythonPath: '/python', manifestVersion: '2', pymssVersion: '2.3.4' })
+  const app = reactive({
+    runtimeCoreUpdateSupported: true,
+    runtimeInfo: { installedBackend: backend, installedEnvironments: [env], manifestVersion: '2' },
+    runtimeCoreVersions: { packages: { pymss: { currentVersion: '2.3.4', latestVersion: '2.3.5', updateAvailable: true } } },
   })
-  assert.equal(prompt.key, 'settings.runtimeCoreStartupPrompt')
-  assert.equal(prompt.values.pymss, '2.3.4')
-  assert.equal(prompt.values.latest, '2.3.5')
-  assert.equal('coreLatest' in prompt.values, false)
-  for (const locale of ['en', 'zh-CN']) {
-    const messages = JSON.parse(readFileSync(new URL(`../src/i18n/${locale}.json`, import.meta.url), 'utf8'))
-    assert.equal(messages.settings.runtimeCoreStartupPrompt.includes('{coreLatest}'), false)
-    assert.equal(messages.settings.runtimeCoreUpdateAvailable.includes('{core}'), false)
-  }
-})
-
-for (const backend of ['mlx', 'cpu']) {
-  test(`${backend} startup requests confirmation and never starts a core synchronization`, () => {
-    const actions = []
-    const scope = {
-      app: { runtimeManagementSupported: false, runtimeCoreUpdateSupported: true, updateRuntimeCore: async (...args) => actions.push(args) },
-      runtimeCorePromptShown: { value: false },
-      bootReady: { value: true },
-      showStartupOnboarding: { value: false },
-      isStandaloneRoute: { value: false },
-      runtimeManifestSyncRequired: { value: true },
-      runtimeCoreUpdateAvailable: { value: true },
-      runtimeCorePromptBlocked: { value: false },
-      activeRuntime: { value: { backend, pythonPath: '/runtime/bin/python3' } },
-      runtimeCorePromptVisible: { value: false },
-      beginnerGuide: { visible: false },
-      settings: { beginnerGuideInvitationSeen: true },
-    }
-    componentFunction('../src/App.vue', 'showRuntimeCorePrompt', scope)()
-    assert.equal(actions.length, 0)
-    assert.equal(scope.runtimeCorePromptVisible.value, true)
-  })
+  const updates = reactive({ hasUpdate: false, restartRequired: false })
+  return { app, env, updates, availability: useUpdateAvailability(app, updates) }
 }
 
-test('runtime update prompts wait until the beginner guide is dismissed', () => {
-  for (const [visible, invitationSeen] of [[true, true], [false, false]]) {
-    const scope = {
-      app: { runtimeCoreUpdateSupported: true },
-      runtimeCorePromptShown: { value: false }, runtimeCorePromptVisible: { value: false },
-      runtimeCorePromptBlocked: { value: false }, runtimeCoreUpdateAvailable: { value: true },
-      bootReady: { value: true }, showStartupOnboarding: { value: false }, isStandaloneRoute: { value: false },
-      beginnerGuide: { visible }, settings: { beginnerGuideInvitationSeen: invitationSeen },
-    }
-    componentFunction('../src/App.vue', 'showRuntimeCorePrompt', scope)()
-    assert.equal(scope.runtimeCorePromptVisible.value, false)
-    assert.equal(scope.runtimeCorePromptShown.value, false)
+test('the overview requires a successful check of both installed versions', () => {
+  const { app, env, updates, availability } = updateState()
+  const scope = {
+    app, updates, availability, runtimeManifestStatus, updateSupported: ref(true), checkingUpdates: ref(false),
+    runtimeDetecting: ref(false), runtimeCoreUpdating: ref(false), externalRuntimeInstalling: ref(false),
+    t: key => key,
+  }
+  const summary = () => {
+    scope.coreStatus = ref(componentComputed(settingsFile, 'coreStatus', scope))
+    return componentComputed(settingsFile, 'updateOverview', scope)
+  }
+  updates.status = 'idle'
+  updates.lastCheckedAt = '2026-12-21'
+  app.runtimeCoreVersions = { packages: { pymss: { error: 'network timeout', latestVersion: null } } }
+  assert.equal(summary().title, 'settings.updateCheckFailed')
+  assert.equal(summary().tone, 'error')
+  app.runtimeCoreVersions = { packages: { pymss: { currentVersion: '2.3.4', latestVersion: '2.3.4', updateAvailable: false } } }
+  assert.equal(summary().title, 'settings.updateAllCurrent')
+  updates.lastCheckedAt = ''
+  assert.notEqual(summary().title, 'settings.updateAllCurrent')
+  updates.lastCheckedAt = '2026-12-21'
+  env.coreUpdateSupported = false
+  assert.notEqual(summary().title, 'settings.updateAllCurrent')
+  app.runtimeInfo.installedEnvironments = []
+  assert.notEqual(summary().title, 'settings.updateAllCurrent')
+  assert.notEqual(summary().tone, 'success')
+})
+
+test('the sidebar and overview distinguish dependency sync from a new core version', () => {
+  const { app, env, updates, availability } = updateState()
+  const scope = {
+    updates, availability, app, checkingUpdates: ref(false), runtimeDetecting: ref(false),
+    runtimeCoreUpdating: ref(false), externalRuntimeInstalling: ref(false), t: key => key,
+  }
+  updates.hasUpdate = true
+  env.manifestVersion = '1'
+  for (const [status, version, key] of [
+    ['available', false, 'settings.softwareAndSyncHint'],
+    ['downloaded', false, 'settings.updateSummaryReadyAndSync'],
+    ['available', true, 'settings.bothUpdatesHint'],
+    ['downloaded', true, 'settings.updateSummaryReadyAndCore'],
+  ]) {
+    updates.status = status
+    app.runtimeCoreVersions.packages.pymss.updateAvailable = version
+    assert.equal(availability.value.count, 2)
+    assert.equal(componentComputed('../src/components/SideNav.vue', 'updateHint', scope), key)
+    assert.equal(componentComputed(settingsFile, 'updateOverview', scope).title, key)
   }
 })
 
-test('runtime notices wait for updates and reads, and close once the installed core is current', () => {
-  for (const status of ['preparing', 'prepared', 'updating']) {
-    const blocked = componentComputed('../src/App.vue', 'runtimeCorePromptBlocked', {
-      app: { runtimeCoreUpdateStatus: status, runtimeInfoLoading: false, runtimeCoreVersionsLoading: false },
-    })
-    assert.equal(blocked, true)
+test('a staged download allows a core-only refresh without replacing the software package', () => {
+  const calls = []
+  const scope = {
+    app: { runtimeCoreVersionsLoading: false }, updates: { isBusy: true, status: 'downloaded' },
+    availability: ref({ supported: true }), runtimeBusy: ref(false), updateChecking: ref(false),
+    updateSupported: ref(true), checkForUpdates: () => calls.push('software'),
+    refreshRuntimeCoreVersions: fresh => calls.push(fresh ? 'core' : 'cached'),
   }
-  for (const loading of ['runtimeInfoLoading', 'runtimeCoreVersionsLoading']) {
-    assert.equal(componentComputed('../src/App.vue', 'runtimeCorePromptBlocked', {
-      app: { runtimeCoreUpdateStatus: 'success', [loading]: true },
-    }), true)
+  const run = componentFunction(settingsFile, 'checkAllUpdates', scope)
+  const check = () => {
+    scope.checkTargets = ref(componentComputed(settingsFile, 'checkTargets', scope))
+    run()
+    return calls.splice(0)
   }
-  for (const [blocked, available] of [[true, true], [false, false]]) {
-    const scope = {
-      app: { runtimeCoreUpdateSupported: true },
-      runtimeCorePromptShown: { value: true }, runtimeCorePromptVisible: { value: true },
-      runtimeCorePromptBlocked: { value: blocked }, runtimeCoreUpdateAvailable: { value: available },
-      bootReady: { value: true }, showStartupOnboarding: { value: false }, isStandaloneRoute: { value: false },
-    }
-    componentFunction('../src/App.vue', 'showRuntimeCorePrompt', scope)()
-    assert.equal(scope.runtimeCorePromptVisible.value, false)
+  assert.deepEqual(check(), ['core'])
+  scope.runtimeBusy.value = true
+  assert.deepEqual(check(), [])
+  scope.updates = { isBusy: false, status: 'idle' }
+  assert.deepEqual(check(), ['software'])
+  scope.runtimeBusy.value = false
+  assert.deepEqual(check(), ['software', 'core'])
+})
+
+test('one notice per category, including simultaneous dependency sync and version update', () => {
+  const { env, updates, availability } = updateState()
+  assert.equal(availability.value.count, 1)
+  env.manifestVersion = '1'
+  assert.equal(availability.value.sync, true)
+  updates.hasUpdate = true
+  assert.equal(availability.value.count, 2)
+  env.pymssVersion = '2.3.5'
+  assert.equal(availability.value.version, false)
+  assert.equal(availability.value.count, 2)
+  env.manifestVersion = '2'
+  assert.equal(availability.value.count, 1)
+  updates.restartRequired = true
+  assert.equal(availability.value.count, 0)
+})
+
+test('only a supported active environment can trigger a core notice', () => {
+  const { app, env, availability } = updateState()
+  app.runtimeCoreUpdateSupported = false
+  assert.equal(availability.value.count, 0)
+  app.runtimeCoreUpdateSupported = true
+  env.coreUpdateSupported = false
+  assert.equal(availability.value.count, 0)
+  env.coreUpdateSupported = true
+  app.runtimeInfo.installState = { pythonPath: '/different' }
+  assert.equal(availability.value.count, 0)
+})
+
+test('dependency sync remains discoverable offline without starting an operation', () => {
+  const { app, env, availability } = updateState('mlx')
+  app.runtimeCoreVersions = null
+  assert.equal(availability.value.count, 0)
+  env.pymssGraphAvailable = false
+  assert.equal(availability.value.count, 1)
+  assert.equal(availability.value.version, false)
+})
+
+test('registered environments use their own update support', () => {
+  const { app, env, availability } = updateState('external')
+  env.coreUpdateSupported = false
+  assert.equal(availability.value.count, 0)
+  app.externalRuntimeSupported = true
+  assert.equal(availability.value.count, 1)
+})
+
+test('manual update details identify the required action and open the supplied release URL', async () => {
+  const file = '../src/components/UpdateDialog.vue'
+  const opened = []
+  const scope = {
+    updates: { requiresManualInstall: true, manualInstallUrl: 'https://example.com/releases/v0.1.7' },
+    downloaded: ref(false), downloading: ref(false), error: ref(''), t: key => key,
+    open: async url => opened.push(url),
+  }
+  assert.equal(componentComputed(file, 'title', scope), 'settings.updateManualInstallTitle')
+  await componentFunction(file, 'openReleasePage', scope)()
+  assert.deepEqual(opened, [scope.updates.manualInstallUrl])
+  scope.updates.requiresManualInstall = false
+  assert.equal(componentComputed(file, 'title', scope), 'settings.updateAvailable')
+})
+
+test('update discovery stays silent and the side navigation targets the update section', () => {
+  const shell = componentScript('../src/App.vue').statements
+    .filter(node => !ts.isFunctionDeclaration(node) || node.name?.text !== 'retryUpdateDownload')
+    .map(node => node.getText()).join(' ')
+  assert.doesNotMatch(shell, /updates\.dialogVisible\s*=\s*true|runtimeCorePromptVisible|manualUpdateModalVisible/)
+  const nav = readFileSync(new URL('../src/components/SideNav.vue', import.meta.url), 'utf8')
+  assert.match(nav, /path: '\/settings', query: \{ section: 'updates' \}/)
+  for (const locale of ['en', 'zh-CN']) {
+    const messages = JSON.parse(readFileSync(new URL(`../src/i18n/${locale}.json`, import.meta.url), 'utf8'))
+    assert.ok(messages.settings.coreUnchanged.includes('{version}'))
+    assert.ok(messages.settings.coreDependencyCount.includes('{count}'))
   }
 })
 
@@ -331,7 +399,7 @@ for (const confirmed of [false, true]) {
       runtimeBusy: { value: false }, runtimeMirror: { value: 'auto' }, currentLocale: { value: 'zh-CN' },
       runtimeCoreActionPending: { value: false },
       t: (key, values) => `${key}:${JSON.stringify(values || {})}`,
-      confirmRuntimeAction: async (_title, content) => { assert.match(content, /2\.2\.0rc1/); return confirmed },
+      confirmRuntimeAction: async (_title, content) => { assert.equal(content, plan); return confirmed },
       message: { error: error => assert.fail(error) },
     }
     await componentFunction('../src/views/SettingsView.vue', 'runRuntimeCoreOperation', scope)({ backend: 'mlx' }, 'update')
@@ -370,7 +438,7 @@ test('every confirmation dismissal settles the pending runtime operation', async
   for (const event of ['onMaskClick', 'onEsc', 'onClose', 'onNegativeClick', 'onPositiveClick']) {
     let options
     const confirm = componentFunction('../src/views/SettingsView.vue', 'confirmRuntimeAction', {
-      dialog: { warning: value => { options = value } }, t: key => key,
+      dialog: { create: value => { options = value } }, t: key => key,
     })
     const result = confirm('Update core', 'Version plan', 'Confirm')
     assert.equal(typeof options[event], 'function', `${event} must settle the confirmation`)

@@ -1367,6 +1367,26 @@ test('late start failure cannot replace an earlier worker error or the next core
   app.$dispose()
 })
 
+test('a failed core request replaces stale results and a channel refresh clears the failure', async () => {
+  const app = appStore(async (command, args) => {
+    assert.equal(command, 'runtime_core_versions')
+    if (args.payload.channel === 'stable') throw new Error('IPC unavailable')
+    return { channel: 'prerelease', packages: { pymss: { currentVersion: '2.5.1', latestVersion: '2.6.0', updateAvailable: true } } }
+  })
+  const settings = useSettingsStore()
+  app.runtimeInfo = { platform: 'win32', pymssVersion: '2.5.1' }
+  app.runtimeCoreVersions = { packages: { pymss: { currentVersion: '2.5.1', latestVersion: '2.5.1', updateAvailable: false } } }
+  await assert.rejects(app.loadRuntimeCoreVersions(), /IPC unavailable/)
+  assert.match(app.runtimeCoreVersions.packages.pymss.error, /IPC unavailable/)
+  settings.updateChannel = 'prerelease'
+  await nextTick()
+  await app.ensureRuntimeCoreVersions()
+  assert.equal(app.runtimeCoreVersions.packages.pymss.error, undefined)
+  assert.equal(app.runtimeCoreVersions.packages.pymss.updateAvailable, true)
+  app.$dispose()
+  settings.$dispose()
+})
+
 test('channel changes invalidate discovery and late replies cannot overwrite the new channel', async () => {
   const stable = deferred()
   const preview = deferred()

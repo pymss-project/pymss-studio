@@ -1,6 +1,6 @@
 import type { SeparationTask } from '../../stores/task'
 
-export type TaskRecoveryAction = 'runtime' | 'parameters' | 'models' | 'input'
+export type TaskRecoveryAction = 'updates' | 'runtime' | 'parameters' | 'models' | 'input'
 
 export function taskRecoveryAction(task: Pick<SeparationTask, 'status' | 'errorCode' | 'runConfig'>): TaskRecoveryAction | null {
   if (task.status !== 'failed') return null
@@ -9,7 +9,8 @@ export function taskRecoveryAction(task: Pick<SeparationTask, 'status' | 'errorC
   if (['MODEL_NOT_FOUND', 'MODEL_DOWNLOAD_FAILED'].includes(code)) return 'models'
   // Parameters belong to a single model. Workflow runs, including ensembles, fall through to the runtime.
   if (['ROCM_OUT_OF_MEMORY', 'INFERENCE_PARAMS_INVALID'].includes(code) && task.runConfig?.runMode !== 'workflow') return 'parameters'
-  if (['RUNTIME_OUTDATED', 'DEVICE_CONFIG_INVALID', 'WORKER_NATIVE_CRASH', 'ROCM_CONTEXT_LOST',
+  if (code === 'RUNTIME_OUTDATED') return 'updates'
+  if (['DEVICE_CONFIG_INVALID', 'WORKER_NATIVE_CRASH', 'ROCM_CONTEXT_LOST',
     'ROCM_OUT_OF_MEMORY', 'ROCM_TARGET_MISSING', 'ROCM_RUNTIME_INCOMPATIBLE', 'ROCM_NATIVE_CHECK_FAILED'].includes(code)) return 'runtime'
   return null
 }

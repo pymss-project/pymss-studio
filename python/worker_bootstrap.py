@@ -846,7 +846,8 @@ def _verify_runtime_audio(
         text=True,
         encoding="utf-8",
         errors="replace",
-        timeout=60,
+        # Cold core imports plus audio decoding can exceed a minute on slower machines.
+        timeout=180 if core_api else 60,
         env={**_probe_environment(overlay_path, python_path=python_path, environment=environment), "PYTHONDONTWRITEBYTECODE": "1"},
     )
     if completed.returncode:

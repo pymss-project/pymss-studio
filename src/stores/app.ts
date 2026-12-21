@@ -735,6 +735,13 @@ export const useAppStore = defineStore('app', () => {
       } })
       if (request === runtimeVersionsRequest && channel === settings.updateChannel) runtimeCoreVersions.value = result
       return result
+    } catch (error) {
+      // Report IPC failures through the same package result as worker lookup failures.
+      if (request === runtimeVersionsRequest && channel === settings.updateChannel) {
+        const message = error instanceof Error ? error.message : String(error)
+        runtimeCoreVersions.value = { channel, packages: { pymss: { latestVersion: null, error: message } } }
+      }
+      throw error
     } finally {
       runtimeVersionsWaiting -= 1
       runtimeCoreVersionsLoading.value = runtimeVersionsWaiting > 0

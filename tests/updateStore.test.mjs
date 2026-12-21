@@ -37,6 +37,7 @@ afterEach(() => {
   Reflect.deleteProperty(globalThis, 'localStorage')
 })
 
+const { saveAppStore } = await vite.ssrLoadModule('/src/utils/appStore.ts')
 const { useUpdateStore } = await vite.ssrLoadModule('/src/stores/update.ts')
 const { registerWindowCloseGuard, runWindowCloseGuards } = await vite.ssrLoadModule('/src/utils/windowCloseGuards.ts')
 const { settings } = await vite.ssrLoadModule('/src/stores/settings.ts')
@@ -179,26 +180,9 @@ test('browser update preferences written by 0.0.16 load without a rewrite', asyn
   const storage = browserStorage()
   const store = newStore()
   await store.initialize()
-  assert.equal(store.deferredVersion, persisted016.deferredVersion)
-  assert.equal(store.deferredAt, persisted016.deferredAt)
   assert.equal(store.lastAcceptedVersion, persisted016.lastAcceptedVersion)
-  assert.equal(store.hasPendingDeferredVersion('0.0.17'), true)
-  assert.equal(store.hasPendingDeferredVersion('0.0.16'), false)
+  assert.equal(store.dialogVisible, false)
   assert.deepEqual(storage.writes, [])
-
-  store.availableUpdate = { ...offeredUpdate, version: '0.0.18' }
-  await store.deferUntilNextLaunch()
-  assert.deepEqual(storage.writes.map(item => item.key), ['pymss-studio:update-state'])
-  const saved = JSON.parse(storage.values.get('pymss-studio:update-state'))
-  assert.deepEqual(Object.keys(saved).sort(), Object.keys(persisted016).sort())
-  assert.equal(saved.deferredVersion, '0.0.18')
-  assert.equal(saved.lastAcceptedVersion, '0.0.16')
-  assert.equal(Number.isNaN(Date.parse(saved.deferredAt)), false)
-
-  const restarted = newStore()
-  await restarted.initialize()
-  assert.equal(restarted.deferredVersion, '0.0.18')
-  assert.equal(restarted.deferredAt, saved.deferredAt)
 })
 
 test('damaged optional browser update preferences are not rewritten during initialization', async () => {
@@ -206,8 +190,6 @@ test('damaged optional browser update preferences are not rewritten during initi
     const storage = browserStorage(raw)
     const store = newStore()
     await store.initialize()
-    assert.equal(store.deferredVersion, '')
-    assert.equal(store.deferredAt, '')
     assert.equal(store.lastAcceptedVersion, '')
     assert.equal(storage.values.get('pymss-studio:update-state'), raw)
     assert.deepEqual(storage.writes, [])
@@ -223,7 +205,7 @@ test('unavailable browser storage does not prevent update initialization', async
   await store.initialize()
   assert.equal(read.mock.callCount(), 1)
   assert.equal(store.status, 'idle')
-  assert.equal(store.deferredVersion, '')
+  assert.equal(store.lastAcceptedVersion, '')
 })
 
 test('a backend read failure leaves the stored data untouched and still registers progress events', async (t) => {
@@ -235,7 +217,7 @@ test('a backend read failure leaves the stored data untouched and still register
   await Promise.all([store.initialize(), store.initialize()])
   await store.initialize()
   assert.equal(store.status, 'idle')
-  assert.equal(store.deferredVersion, '')
+  assert.equal(store.lastAcceptedVersion, '')
   assert.deepEqual(storage.commands, ['load_app_store', 'write_frontend_log', 'plugin:event|listen', 'get_managed_update_state'])
   assert.deepEqual(storage.writes, [])
   assert.deepEqual(local.writes, [])
@@ -244,7 +226,7 @@ test('a backend read failure leaves the stored data untouched and still register
   assert.match(warning.mock.calls[0].arguments[1], /Store read failed/)
 })
 
-test('a backend without update-state keeps the existing local key and three-field payload', async () => {
+test('a backend without update-state keeps the existing local key for accepted versions', async () => {
   const local = browserStorage()
   const missingStore = 'worker error: unknown app store: update-state'
   const storage = desktopStorage({
@@ -253,46 +235,31 @@ test('a backend without update-state keeps the existing local key and three-fiel
   })
   const store = newStore()
   await store.initialize()
-  assert.equal(store.deferredVersion, persisted016.deferredVersion)
-  assert.equal(store.deferredAt, persisted016.deferredAt)
   assert.equal(store.lastAcceptedVersion, persisted016.lastAcceptedVersion)
   assert.deepEqual(local.writes, [])
   assert.equal(storage.commands.includes('plugin:event|listen'), true)
-
-  store.availableUpdate = { ...offeredUpdate, version: '0.0.18' }
-  await store.deferUntilNextLaunch()
+  store.currentVersion = '0.0.18'
+  await nextTick()
+  await new Promise(resolve => setImmediate(resolve))
   assert.deepEqual(storage.writes, [])
   assert.deepEqual(local.writes.map(item => item.key), ['pymss-studio:update-state'])
-  const saved = JSON.parse(local.values.get('pymss-studio:update-state'))
-  assert.deepEqual(saved, {
-    deferredVersion: '0.0.18', deferredAt: store.deferredAt, lastAcceptedVersion: '0.0.16',
-  })
+  assert.deepEqual(JSON.parse(local.values.get('pymss-studio:update-state')), { lastAcceptedVersion: '0.0.18' })
   const restarted = newStore()
   await restarted.initialize()
-  assert.equal(restarted.deferredVersion, saved.deferredVersion)
-  assert.equal(restarted.deferredAt, saved.deferredAt)
-  assert.equal(restarted.lastAcceptedVersion, saved.lastAcceptedVersion)
+  assert.equal(restarted.lastAcceptedVersion, '0.0.18')
 })
 
 test('consecutive browser saves keep their own snapshots and omit empty optional fields', async () => {
   const storage = browserStorage('{}')
-  const store = newStore()
-  await store.initialize()
-  store.availableUpdate = { ...offeredUpdate, version: '0.0.18' }
-  const first = store.deferUntilNextLaunch()
-  const firstDate = store.deferredAt
-  store.availableUpdate = { ...offeredUpdate, version: '0.0.19' }
-  const second = store.deferUntilNextLaunch()
-  const secondDate = store.deferredAt
-  await Promise.all([first, second])
-  assert.deepEqual(storage.writes.map(item => item.key), [
-    'pymss-studio:update-state', 'pymss-studio:update-state',
-  ])
+  const payload = { lastAcceptedVersion: '0.0.18', deferredVersion: undefined }
+  const first = saveAppStore('update-state', payload)
+  payload.lastAcceptedVersion = '0.0.19'
+  await Promise.all([first, saveAppStore('update-state', payload)])
   assert.deepEqual(storage.writes.map(item => JSON.parse(item.value)), [
-    { deferredVersion: '0.0.18', deferredAt: firstDate },
-    { deferredVersion: '0.0.19', deferredAt: secondDate },
+    { lastAcceptedVersion: '0.0.18' },
+    { lastAcceptedVersion: '0.0.19' },
   ])
-  assert.equal(JSON.parse(storage.values.get('pymss-studio:update-state')).deferredVersion, '0.0.19')
+  assert.equal(JSON.parse(storage.values.get('pymss-studio:update-state')).lastAcceptedVersion, '0.0.19')
 })
 
 test('desktop saves remain ordered while an earlier write is pending', { timeout: 3000 }, async () => {
@@ -308,23 +275,19 @@ test('desktop saves remain ordered while an earlier write is pending', { timeout
       await gate
     }
   } })
-  const store = newStore()
-  await store.initialize()
-  store.availableUpdate = { ...offeredUpdate, version: '0.0.18' }
-  const first = store.deferUntilNextLaunch()
+  const first = saveAppStore('update-state', { lastAcceptedVersion: '0.0.18' })
   await started
-  store.availableUpdate = { ...offeredUpdate, version: '0.0.19' }
-  const second = store.deferUntilNextLaunch()
+  const second = saveAppStore('update-state', { lastAcceptedVersion: '0.0.19' })
   try {
     await new Promise(resolve => setImmediate(resolve))
-    assert.deepEqual(snapshots.map(item => item.deferredVersion), ['0.0.18'])
+    assert.deepEqual(snapshots.map(item => item.lastAcceptedVersion), ['0.0.18'])
   } finally {
     releaseFirst()
     await Promise.all([first, second])
   }
-  assert.deepEqual(storage.writes.map(item => item.deferredVersion), ['0.0.18', '0.0.19'])
+  assert.deepEqual(storage.writes.map(item => item.lastAcceptedVersion), ['0.0.18', '0.0.19'])
   assert.deepEqual(storage.payload(), {
-    deferredVersion: '0.0.19', deferredAt: store.deferredAt, lastAcceptedVersion: '0.0.16',
+    lastAcceptedVersion: '0.0.19',
   })
 })
 
@@ -334,38 +297,28 @@ test('a failed native save does not write to local storage or block the next sav
   const storage = desktopStorage({ onSave: () => {
     if (++attempts === 1) throw new Error('Store write failed')
   } })
-  const store = newStore()
-  await store.initialize()
-  store.availableUpdate = offeredUpdate
-  await assert.rejects(store.deferUntilNextLaunch(), /Store write failed/)
+  await assert.rejects(saveAppStore('update-state', { lastAcceptedVersion: '0.0.17' }), /Store write failed/)
   assert.deepEqual(storage.payload(), persisted016)
   assert.deepEqual(storage.writes, [])
   assert.deepEqual(local.writes, [])
-  store.availableUpdate = { ...offeredUpdate, version: '0.0.18' }
-  await store.deferUntilNextLaunch()
-  assert.equal(storage.payload().deferredVersion, '0.0.18')
+  await saveAppStore('update-state', { lastAcceptedVersion: '0.0.18' })
+  assert.equal(storage.payload().lastAcceptedVersion, '0.0.18')
   assert.equal(storage.writes.length, 1)
   assert.deepEqual(local.writes, [])
 })
 
-test('desktop update preferences retain the same store key and payload across restart', async () => {
+test('legacy reminders stay silent and do not change a release into a downloaded update', async () => {
   const storage = desktopStorage()
-  const store = newStore()
-  await store.initialize()
+  for (let launch = 0; launch < 2; launch++) {
+    const store = newStore()
+    await store.initialize()
+    await store.checkForUpdates()
+    assert.equal(store.status, 'available')
+    assert.equal(store.hasUpdate, true)
+    assert.equal(store.dialogVisible, false)
+  }
   assert.deepEqual(storage.writes, [])
-  assert.equal(store.hasPendingDeferredVersion('0.0.17'), true)
-  await store.checkForUpdates(true)
-  assert.equal(store.status, 'ready')
-  assert.equal(store.shouldShowDeferred, true)
-  await store.deferUntilNextLaunch()
-  assert.equal(storage.writes.length, 1)
-  assert.deepEqual(Object.keys(storage.payload()).sort(), Object.keys(persisted016).sort())
-  assert.equal(storage.payload().lastAcceptedVersion, '0.0.16')
-
-  const restarted = newStore()
-  await restarted.initialize()
-  assert.equal(restarted.deferredAt, storage.payload().deferredAt)
-  assert.equal(restarted.hasPendingDeferredVersion('0.0.17'), true)
+  assert.deepEqual(storage.payload(), persisted016)
 })
 
 test('recognizing the installed deferred version preserves the accepted-version transition', async () => {
@@ -376,8 +329,7 @@ test('recognizing the installed deferred version preserves the accepted-version 
   await nextTick()
   await new Promise(resolve => setImmediate(resolve))
   assert.deepEqual(storage.payload(), { lastAcceptedVersion: '0.0.17' })
-  assert.equal(store.hasPendingDeferredVersion('0.0.17'), false)
-  assert.equal(store.deferredAt, '')
+  assert.equal(store.lastAcceptedVersion, '0.0.17')
 })
 
 test('a check without a release does not erase deferred preferences', async () => {
@@ -548,6 +500,47 @@ for (const code of ['UPDATE_CHECK_INCOMPLETE', 'UPDATE_DISTRIBUTION_UNSUPPORTED'
   })
 }
 
+for (const [detail, stage] of [
+  ['UPDATE_DOWNLOAD_TIMEOUT: connection timed out', 'download'],
+  ['Update signature verification failed: invalid signature', 'verification'],
+  ['APPLICATION_UPDATE_BUSY: active worker', 'install'],
+]) {
+  test(`a ${stage} failure offers only the appropriate recovery action`, async () => {
+    const storage = desktopStorage({ installError: new Error(detail) })
+    const store = newStore()
+    await store.initialize()
+    await store.checkForUpdates(true)
+    store.dialogVisible = true
+    await assert.rejects(store.downloadAndInstall())
+    assert.equal(store.failureStage, stage)
+    assert.equal(store.canRetryDownload, stage !== 'install')
+    assert.equal(store.dialogVisible, false)
+    assert.equal(storage.commands.filter(command => command === 'start_managed_update').length, 1)
+  })
+}
+
+test('a manual retry starts a fresh download and clears the previous error', async () => {
+  let attempts = 0
+  const storage = desktopStorage({ installRequest: () => {
+    storage.emit({ event: 'SourceSelected', data: { source: 'github' } })
+    if (++attempts === 1) throw new Error('connection closed')
+    storage.emit({ event: 'Finished' })
+    throw new Error('unable to stage application')
+  } })
+  const store = newStore()
+  await store.initialize()
+  await store.checkForUpdates(true)
+  await assert.rejects(store.downloadAndInstall(), /connection closed/)
+  assert.equal(store.canRetryDownload, true)
+  const second = store.downloadAndInstall()
+  assert.equal(store.installErrorVisible, false)
+  assert.equal(store.error, '')
+  await assert.rejects(second, /unable to stage/)
+  assert.equal(attempts, 2)
+  assert.equal(store.failureStage, 'install')
+  assert.equal(store.canRetryDownload, false)
+})
+
 test('macOS update signature failures show a localized summary and retain the diagnostic in the log', async () => {
   const detail = 'worker error: MACOS_UPDATE_SIGNATURE_INVALID: a sealed resource is missing or invalid\nfile modified: Contents/Resources/version'
   const storage = desktopStorage({ update: { ...offeredUpdate, distribution: 'macosApp' }, installError: new Error(detail) })
@@ -592,7 +585,6 @@ test('staged exit failures keep a blocking state and retry without restaging', a
   await runWindowCloseGuards()
   store.dismissInstallError()
   store.dismiss()
-  assert.equal(await store.deferUntilNextLaunch(), false)
   await store.checkForUpdates(true)
   assert.equal(store.isInstallOverlayVisible, true)
   assert.equal(store.status, 'restart-required')
@@ -799,11 +791,12 @@ test('a failed installation releases what was closed for the restart', async () 
   assert.equal(store.isInstallOverlayVisible, true)
 })
 
-test('postponing a downloaded update keeps it ready and reminds at the next launch', async () => {
+test('closing a downloaded update keeps it ready without writing a reminder', async () => {
   const { storage, store, installation, resolveInstall } = await downloadedUpdate()
-  await store.deferUntilNextLaunch()
+  store.dialogVisible = true
+  store.dialogVisible = false
   assert.equal(store.status, 'downloaded')
-  assert.equal(storage.payload().deferredVersion, offeredUpdate.version)
+  assert.deepEqual(storage.writes, [])
   resolveInstall(null)
   await installation
 })

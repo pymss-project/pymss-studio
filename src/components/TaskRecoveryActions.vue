@@ -11,6 +11,7 @@ const { t } = useI18n()
 const router = useRouter()
 const actions = computed(() => taskRecoveryActions(props.tasks))
 const labels = {
+  updates: { hint: 'taskRecovery.updatesHint', action: 'taskRecovery.updatesAction' },
   runtime: { hint: 'taskRecovery.runtimeHint', action: 'taskRecovery.runtimeAction' },
   parameters: { hint: 'taskRecovery.parametersHint', action: 'taskRecovery.parametersAction' },
   models: { hint: 'taskRecovery.modelsHint', action: 'taskRecovery.modelsAction' },
@@ -19,7 +20,7 @@ const labels = {
 
 function openRecovery(action: TaskRecoveryAction, task: SeparationTask) {
   if (action === 'input') emit('select-input')
-  else if (action === 'runtime') void router.push({ path: '/settings', query: { section: 'runtime' } })
+  else if (action === 'runtime' || action === 'updates') void router.push({ path: '/settings', query: { section: action } })
   else if (action === 'parameters') void router.push({ path: '/models', query: { parameters: task.model } })
   else void router.push('/models')
 }

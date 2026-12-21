@@ -41,6 +41,7 @@ class RuntimeAudioProbeTests(unittest.TestCase):
         with mock.patch.object(worker_bootstrap.subprocess, "run", return_value=mock.Mock(returncode=0)) as run:
             worker_bootstrap._verify_runtime_audio(Path(sys.executable), Path("staging"), core_api=True)
         self.assertIn("--check-core", run.call_args.args[0])
+        self.assertEqual(run.call_args.kwargs["timeout"], 180)
 
     def test_audio_decode_and_resampling_keep_both_channels(self) -> None:
         completed = subprocess.run(
@@ -96,6 +97,8 @@ verify_audio_runtime()
         with mock.patch.object(worker_bootstrap.subprocess, "run", return_value=mock.Mock(returncode=0)) as run:
             worker_bootstrap._verify_runtime_audio(Path(sys.executable), Path("staging"))
         command = run.call_args.args[0]
+        self.assertNotIn("--check-core", command)
+        self.assertEqual(run.call_args.kwargs["timeout"], 60)
         self.assertEqual(command[0], str(worker_bootstrap._runtime_command_path(Path(sys.executable))))
         self.assertEqual(Path(command[1]).name, "runtime_audio_probe.py")
         environment = run.call_args.kwargs["env"]
