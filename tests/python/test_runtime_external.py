@@ -366,6 +366,48 @@ class RegisteredRuntimeTests(unittest.TestCase):
         self.assertNotIn("environment", entry)
         self.assertEqual(entry["accelerators"][0]["backend"], "npu")
 
+    def test_device_probe_timeout_distinguishes_initial_check_from_install_verification(self):
+        for verifying, code in [(False, "EXTERNAL_RUNTIME_PROBE_TIMEOUT"), (True, "EXTERNAL_RUNTIME_VERIFY_TIMEOUT")]:
+            with self.subTest(verifying=verifying), mock.patch.object(
+                subprocess, "run", side_effect=subprocess.TimeoutExpired("device probe", 180)
+            ) as run, self.assertRaises(external.ExternalRuntimeError) as caught:
+                external._run_probe(self.python, {}, self.overlay, verifying=verifying)
+            self.assertEqual(run.call_args.kwargs["timeout"], 180)
+            self.assertEqual(caught.exception.code, code)
+
+    def test_install_verification_timeout_keeps_previous_registration_and_omits_script(self):
+        previous = self.register()
+        self.activate()
+        active = self.active_file.read_bytes()
+        output = io.StringIO()
+        probe = {"pythonVersion": "3.12", "torchBackend": "cpu", "torchVersion": "2.7.1",
+                 "pipAvailable": True, "packageVersions": {}}
+
+        def pip(command, **kwargs):
+            if "--report" in command:
+                Path(command[command.index("--report") + 1]).write_text("{}", encoding="utf-8")
+            return mock.Mock(stdout=io.StringIO(), wait=lambda: 0)
+
+        with (
+            mock.patch.object(external, "_inspect", return_value=({}, probe, "")),
+            mock.patch.object(external, "_index_arguments", return_value=[]),
+            mock.patch.object(worker_bootstrap, "_resolved_overlay_requirements", return_value=["pymss"]),
+            mock.patch.object(subprocess, "Popen", side_effect=pip),
+            mock.patch.object(subprocess, "check_output", side_effect=subprocess.TimeoutExpired(
+                ["python", "-c", "private probe script"], 180)),
+            redirect_stdout(output),
+        ):
+            self.assertEqual(external._install_external_runtime({"pythonPath": sys.executable}), 1)
+        failure = events(output)[-1]["payload"]
+        self.assertEqual(failure["code"], "EXTERNAL_RUNTIME_VERIFY_TIMEOUT")
+        log = Path(failure["logPath"]).read_text(encoding="utf-8")
+        self.assertIn("180", log)
+        self.assertNotIn("private probe script", log + output.getvalue())
+        self.assertEqual(self.active_file.read_bytes(), active)
+        self.assertEqual(json.loads(external.registration_path(self.envs).read_text(encoding="utf-8")), previous)
+        self.assertTrue(self.overlay.is_dir())
+        self.assertFalse(list(external.overlay_root(self.envs).glob(".*.staging")))
+
     def test_activation_probes_the_overlay_with_the_recorded_environment(self):
         record = self.register()
         probed = {"pythonVersion": "3.11.9", "torchVersion": "2.4.0", "torchBackend": "cpu",

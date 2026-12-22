@@ -53,8 +53,6 @@ _CAPTURE_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 _INIT_TIMEOUT_SECONDS = 60
 # Together with the first pass and the interpreter probe this stays within the caller's time limit.
 _CLEAN_INIT_TIMEOUT_SECONDS = 20
-# Vendor extensions initialise their driver on import, which can take well over a minute.
-_PROBE_TIMEOUT_SECONDS = 180
 _OUTPUT_LIMIT = 2000
 
 
@@ -483,7 +481,8 @@ def _issues(probe: dict[str, Any]) -> list[str]:
     return issues
 
 
-def _run_probe(python_path: Path, environment: dict[str, Any], overlay: Path | None = None) -> dict[str, Any]:
+def _run_probe(python_path: Path, environment: dict[str, Any], overlay: Path | None = None,
+               *, verifying: bool = False) -> dict[str, Any]:
     bootstrap = _bootstrap()
     from worker_runtime_profiles import BASE_ACCELERATOR_PACKAGES, BASE_ACCELERATOR_PREFIXES
 
@@ -498,12 +497,13 @@ def _run_probe(python_path: Path, environment: dict[str, Any], overlay: Path | N
     try:
         completed = subprocess.run(
             [str(python_path), str(Path(__file__).with_name("runtime_external_probe.py")), json.dumps(request)],
-            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=_PROBE_TIMEOUT_SECONDS,
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=bootstrap.RUNTIME_PROBE_TIMEOUT_SECONDS,
             env=bootstrap._probe_environment(overlay, python_path=python_path, environment=environment),
         )
     except subprocess.TimeoutExpired as error:
         raise ExternalRuntimeError(
-            "EXTERNAL_RUNTIME_PROBE_TIMEOUT", "The environment did not respond within 180 seconds.",
+            "EXTERNAL_RUNTIME_VERIFY_TIMEOUT" if verifying else "EXTERNAL_RUNTIME_PROBE_TIMEOUT",
+            f"Device detection timed out after {error.timeout} seconds.",
         ) from error
     except OSError as error:
         raise ExternalRuntimeError("EXTERNAL_RUNTIME_PYTHON_NOT_EXECUTABLE", f"The interpreter could not be started: {error}") from error
@@ -741,7 +741,7 @@ def _install_external_runtime(payload: dict[str, Any]) -> int:
         verify_accelerator_versions(frozen, bootstrap._probed_accelerator_versions(probed))
         bootstrap._verify_runtime_audio(python_path, site_packages, core_api=True, environment=environment)
         # Device names are reported more precisely once pymss-core is importable.
-        verified = _run_probe(python_path, environment, site_packages)
+        verified = _run_probe(python_path, environment, site_packages, verifying=True)
 
         stage("activate")
         final_generation = overlays / generation
@@ -793,6 +793,11 @@ def _install_external_runtime(payload: dict[str, Any]) -> int:
             "logPath": str(log_path),
         }, task_id=task_id)
         return 0
+    except subprocess.TimeoutExpired as error:
+        message = f"Runtime verification timed out after {error.timeout} seconds."
+        append_log("error", message)
+        return emit_error("EXTERNAL_RUNTIME_VERIFY_TIMEOUT", message, task_id=task_id, recoverable=True,
+                          extra={"logPath": str(log_path)})
     except ExternalRuntimeError as error:
         append_log("error", str(error))
         return emit_error(error.code, str(error), error.detail, task_id=task_id, recoverable=True, extra={"logPath": str(log_path)})

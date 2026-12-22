@@ -2,6 +2,7 @@ import builtins
 import copy
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -12,7 +13,7 @@ if __package__:
     from . import _bootstrap as _worker_test_bootstrap
     from .test_worker_bootstrap import MANIFEST, probe_result
 else:
-    import _bootstrap as _worker_test_bootstrap
+    import _bootstrap as _worker_test_bootstrap  # noqa: F401
     from test_worker_bootstrap import MANIFEST, probe_result
 
 import worker_bootstrap
@@ -89,6 +90,64 @@ class RuntimeProbeReuseTests(unittest.TestCase):
         self.metadata.assert_called_once_with(self.paths["cpu"], ["pymss", "pymss-core"])
         self.assertEqual(next(item for item in result["installedEnvironments"] if item["backend"] == "cuda")["health"], "ready")
         self.assertFalse(self.cache_path("cuda").exists())
+
+    def test_timeout_skips_rediscovery_only_for_this_interpreter_and_refresh(self):
+        self.cache_path("cuda").unlink()
+        self.active["pymssVersion"] = "2.6.0"
+        self.probe.side_effect = [subprocess.TimeoutExpired("probe", 180), probe_result("cuda")]
+        result = self.refresh()
+        self.probe.assert_called_once_with(self.paths["cuda"], [])
+        self.assertEqual(result["liveProbeError"]["code"], "PYTHON_PROBE_TIMEOUT")
+        self.metadata.assert_called_once_with(self.paths["cpu"], ["pymss", "pymss-core"])
+        active = next(item for item in result["installedEnvironments"] if item["backend"] == "cuda")
+        self.assertEqual(active["pythonPath"], str(self.paths["cuda"]))
+        self.assertEqual(active["pymssVersion"], "2.6.0")
+        self.assertTrue(active["probeTimedOut"])
+        self.assertEqual(active["health"], "broken")
+        recovered = self.refresh()
+        self.assertTrue(recovered["ready"])
+        self.assertFalse(any(item.get("probeTimedOut") for item in recovered["installedEnvironments"]))
+        self.assertEqual(self.probe.call_count, 2)
+
+    def test_timeout_without_cache_is_not_an_interrupted_install(self):
+        self.cache_path("cpu").unlink()
+        self.probe.side_effect = [probe_result("cuda"), subprocess.TimeoutExpired("probe", 180),
+                                  subprocess.TimeoutExpired("probe", 180), OSError("invalid interpreter")]
+        result = self.refresh()
+        idle = next(item for item in result["installedEnvironments"] if item["backend"] == "cpu")
+        self.assertTrue(idle["probeTimedOut"])
+        self.assertEqual(idle["health"], "broken")
+        self.assertEqual(worker_bootstrap._incomplete_env_backends(MANIFEST), [])
+        self.assertFalse(self.cache_path("cpu").exists())
+        self.assertEqual(worker_bootstrap._incomplete_env_backends(MANIFEST), ["cpu"])
+        self.write.assert_not_called()
+
+    def test_timeout_keeps_cached_entry_broken_without_repairing_or_restarting_python(self):
+        path = self.cache_path("cuda")
+        state = json.loads(path.read_text(encoding="utf-8"))
+        state.update(stateVersion=1, torchBackend="cpu")
+        path.write_text(json.dumps(state), encoding="utf-8")
+        self.probe.side_effect = subprocess.TimeoutExpired("probe", 180)
+        result = self.refresh()
+        self.probe.assert_called_once_with(self.paths["cuda"], [])
+        self.metadata.assert_called_once_with(self.paths["cpu"], ["pymss", "pymss-core"])
+        active = next(item for item in result["installedEnvironments"] if item["backend"] == "cuda")
+        self.assertEqual(active["health"], "broken")
+        self.assertEqual(active["customField"], state["customField"])
+
+    def test_bundled_bootstrap_timeout_does_not_repeat_the_import(self):
+        bundled = self.root / "bundled-envs"
+        bundled.mkdir()
+        self.state.return_value = {"backend": "cuda", "pythonPath": sys.executable}
+        (bundled / "active-runtime.json").write_text(json.dumps(self.state.return_value), encoding="utf-8")
+        self.probe.side_effect = subprocess.TimeoutExpired("probe", 180)
+        with mock.patch.object(worker_bootstrap, "RUNTIME_ENVS_DIR", self.root / "empty"), \
+                mock.patch.object(worker_bootstrap, "BUNDLED_RUNTIME_ENVS_DIR", bundled), \
+                mock.patch.object(worker_bootstrap, "_bundled_bootstrap_python", return_value=Path(sys.executable)):
+            result = self.refresh()
+        self.probe.assert_called_once_with(Path(sys.executable), [])
+        self.assertFalse(result["ready"])
+        self.assertTrue(result["installedEnvironments"][0]["probeTimedOut"])
 
     def test_old_cache_repair_uses_the_active_probe_and_keeps_read_only_storage_unchanged(self):
         path = self.cache_path("cuda")

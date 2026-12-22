@@ -412,16 +412,18 @@ fn query_timeout(command: &str) -> Option<std::time::Duration> {
         }
         // ROCm overview checks include a bounded import probe and a separate
         // supervised GPU kernel check; allow both to return structured failures.
-        "runtime_info" => 180,
-        "runtime_env_sizes" => 180,
-        "runtime_install_plan" => 90,
+        "runtime_info" => 300,
+        // An incomplete environment can require a full Python probe before disk usage is measured.
+        "runtime_env_sizes" => 180 + 180,
+        // Legacy ROCm plans and recovery may also run the 180-second Python probe.
+        "runtime_install_plan" => 210,
         "audio_metadata" => 90,
         "runtime_hardware_inventory" => 90,
         "runtime_gpu_probe_report" => 15,
         // An initialization script and a vendor extension import are bounded separately.
         "probe_external_runtime" => 270,
         "discover_external_runtimes" => 15,
-        "recover_runtime" => 120,
+        "recover_runtime" => 240,
         _ => return None,
     };
     Some(std::time::Duration::from_secs(seconds))
@@ -2340,6 +2342,14 @@ mod tests {
             "type": "runtime_gpu_probe_stage", "taskId": "probe-1", "payload": { "stage": "stft" }
         })).unwrap();
         assert_eq!(super::worker_stage(&probe_stage, "fallback"), Some(("probe-1".into(), "stft".into())));
+    }
+
+    #[test]
+    fn runtime_queries_allow_python_probe_to_report_its_own_timeout() {
+        for (command, probe_seconds) in [("runtime_info", 180 + 60), ("runtime_install_plan", 180), ("recover_runtime", 180)] {
+            assert!(super::query_timeout(command).unwrap().as_secs() > probe_seconds, "{command}");
+        }
+        assert!(super::query_timeout("runtime_env_sizes").unwrap().as_secs() >= 180 + 180);
     }
 
     #[test]

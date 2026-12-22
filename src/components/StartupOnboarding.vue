@@ -120,12 +120,14 @@ const runtimeGpuProgress = computed(() => ['inventory', 'mode', 'check'].include
   ? t(`settings.runtimeGpuStage_${app.runtimeGpuProbeStage}`) : app.runtimeGpuProbeStage || t('settings.runtimeGpuChecking'))
 const runtimeError = computed(() => runtimeActionError.value || app.runtimeInfoError)
 const runtimeStatusKey = computed(() => runtimeBusy.value ? 'onboarding.runtimeChecking'
+  : selectedRuntime.value?.probeTimedOut ? 'settings.runtimeProbeTimedOut'
   : selectedRuntimeBroken.value ? 'settings.runtimeHealthBroken'
   : selectedRocmActive.value ? `settings.runtimeGpuStatus_${selectedGpuStatus.value}`
     : selectedBackendReady.value ? 'onboarding.runtimeReady'
     : selectedBackendInstalled.value ? 'onboarding.runtimeNeedsActivation'
       : app.runtimeManagementSupported ? 'onboarding.runtimeNeedsInstall' : 'onboarding.runtimeUnavailable')
 const runtimeRecommendationKey = computed(() => {
+  if (selectedRuntime.value?.probeTimedOut) return 'settings.runtimeProbeTimedOutHint'
   if (selectedRuntimeBroken.value) return 'settings.runtimeHealthBrokenHint'
   if (runtimePlatform.value.isMac) return 'onboarding.runtimeMacHint'
   if (selectedRocmActive.value) return selectedGpuStatus.value === 'unavailable' ? 'settings.runtimeRocmActivationFailed' : 'onboarding.runtimeGpuHint'

@@ -98,7 +98,7 @@ verify_audio_runtime()
             worker_bootstrap._verify_runtime_audio(Path(sys.executable), Path("staging"))
         command = run.call_args.args[0]
         self.assertNotIn("--check-core", command)
-        self.assertEqual(run.call_args.kwargs["timeout"], 60)
+        self.assertEqual(run.call_args.kwargs["timeout"], 180)
         self.assertEqual(command[0], str(worker_bootstrap._runtime_command_path(Path(sys.executable))))
         self.assertEqual(Path(command[1]).name, "runtime_audio_probe.py")
         environment = run.call_args.kwargs["env"]

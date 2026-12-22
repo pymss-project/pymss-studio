@@ -44,13 +44,14 @@ class WindowsPlatformQueryTests(unittest.TestCase):
             self.assertEqual(worker_models.cmd_env_info(), 0)
         self.assertTrue(emit.call_args.args[1]["platform"].startswith("Windows-"))
 
-    def test_runtime_probe_has_a_deadline(self):
-        expired = subprocess.TimeoutExpired("runtime probe", 60)
+    def test_runtime_probe_allows_cold_imports_and_omits_inline_script_from_errors(self):
+        expired = subprocess.TimeoutExpired(["python", "-c", "private probe script"], 180)
         with mock.patch.object(worker_bootstrap.subprocess, "check_output", side_effect=expired) as probe:
-            with self.assertRaises(subprocess.TimeoutExpired):
+            with self.assertRaises(subprocess.TimeoutExpired) as caught:
                 worker_bootstrap._probe_python_runtime(Path(sys.executable))
-        self.assertGreater(probe.call_args.kwargs["timeout"], 0)
-        self.assertLessEqual(probe.call_args.kwargs["timeout"], 60)
+        self.assertEqual(probe.call_args.kwargs["timeout"], 180)
+        self.assertNotIn("private probe script", str(caught.exception))
+        self.assertEqual(worker_bootstrap._runtime_probe_failure(caught.exception)["code"], "PYTHON_PROBE_TIMEOUT")
 
     def test_operation_metadata_fingerprint_does_not_query_wmi(self):
         runtime = SimpleNamespace(packages_dir=Path("missing-packages"), backend="cpu", identity="unchanged")

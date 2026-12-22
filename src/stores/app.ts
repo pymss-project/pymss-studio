@@ -182,6 +182,7 @@ export type InstalledRuntime = RuntimeProfileState & {
   backend?: RuntimeBackend | string
   source?: 'managed' | 'bundled' | string
   health?: 'ready' | 'degraded' | 'broken' | 'unknown' | string
+  probeTimedOut?: boolean
   manifestVersion?: string
   installedAt?: string
   pythonVersion?: string

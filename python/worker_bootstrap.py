@@ -59,6 +59,8 @@ from worker_runtime_profiles import (
 
 MANIFEST_PATH = Path(__file__).with_name("runtime-manifest.json")
 RUNTIME_PROBE_MARKER = "__PYMSS_RUNTIME_PROBE__"
+# Cold PyTorch imports and first-time audio initialization can each exceed a minute.
+RUNTIME_PROBE_TIMEOUT_SECONDS = 180
 
 
 def _default_runtime_envs_dir() -> Path:
@@ -510,7 +512,7 @@ def _repaired_env_state(
 
 
 def _read_installed_env_state(
-    backend: str, *, repair: bool = True, probed: dict[str, Any] | None = None,
+    backend: str, *, repair: bool = True, probed: dict[str, Any] | None = None, allow_probe: bool = True,
 ) -> dict[str, Any] | None:
     path = _env_state_path(backend)
     try:
@@ -519,7 +521,7 @@ def _read_installed_env_state(
         return None
     if not isinstance(state, dict):
         return None
-    if int(state.get("stateVersion") or 1) < ENV_STATE_VERSION and not _state_matches_backend(backend, state):
+    if allow_probe and int(state.get("stateVersion") or 1) < ENV_STATE_VERSION and not _state_matches_backend(backend, state):
         state = _repaired_env_state(backend, state, persist=repair, probed=probed)
     state.pop("source", None)
     return state
@@ -557,6 +559,7 @@ def _discover_runtime_state(
     *,
     persist: bool,
     probed: dict[str, Any] | None = None,
+    report_timeout: bool = False,
 ) -> dict[str, Any] | None:
     """Rebuild the per-environment record from the interpreter when its cache is absent.
 
@@ -567,6 +570,10 @@ def _discover_runtime_state(
     try:
         if probed is None:
             probed = _probe_python_runtime(python_path, _backend_extra_names(manifest, backend))
+    except subprocess.TimeoutExpired:
+        # Inventory needs to distinguish an unverified interpreter from an incomplete install.
+        # Never persist this temporary status or pass it to installation and recovery.
+        return {"probeTimedOut": True} if report_timeout else None
     except Exception:
         return None
     if not _runtime_probe_is_ready(backend, probed, manifest):
@@ -747,7 +754,7 @@ def _incomplete_env_backends(manifest: dict[str, Any], *, repair: bool = True) -
         state = _read_installed_env_state(backend, repair=repair)
         if state and str(state.get("backend") or "").strip().lower() in {"", backend}:
             continue
-        if _discover_runtime_state(backend, python_path, manifest, persist=repair) is None:
+        if _discover_runtime_state(backend, python_path, manifest, persist=repair, report_timeout=True) is None:
             incomplete.append(backend)
     return incomplete
 
@@ -846,8 +853,7 @@ def _verify_runtime_audio(
         text=True,
         encoding="utf-8",
         errors="replace",
-        # Cold core imports plus audio decoding can exceed a minute on slower machines.
-        timeout=180 if core_api else 60,
+        timeout=RUNTIME_PROBE_TIMEOUT_SECONDS,
         env={**_probe_environment(overlay_path, python_path=python_path, environment=environment), "PYTHONDONTWRITEBYTECODE": "1"},
     )
     if completed.returncode:
@@ -927,15 +933,20 @@ print(chr(10) + %RESULT_MARKER% + json.dumps(result, ensure_ascii=False), flush=
    .replace("%ACCELERATOR_NAMES%", repr(json.dumps(BASE_ACCELERATOR_PACKAGES))) \
    .replace("%ACCELERATOR_PREFIXES%", repr(json.dumps(BASE_ACCELERATOR_PREFIXES))) \
    .replace("%RESULT_MARKER%", repr(RUNTIME_PROBE_MARKER))
-    output = subprocess.check_output(
-        [str(python_path), "-c", script],
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        stderr=subprocess.PIPE,
-        env=_probe_environment(overlay_path, python_path=python_path, environment=environment),
-        timeout=60,
-    )
+    try:
+        output = subprocess.check_output(
+            [str(python_path), "-c", script],
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            stderr=subprocess.PIPE,
+            env=_probe_environment(overlay_path, python_path=python_path, environment=environment),
+            timeout=RUNTIME_PROBE_TIMEOUT_SECONDS,
+        )
+    except (subprocess.TimeoutExpired, subprocess.CalledProcessError) as error:
+        # Keep the exception type and exit status without logging the entire inline script.
+        error.cmd = "Python runtime probe"
+        raise
     # SDK initialization can print warnings even when Torch imports correctly.
     # Only our framed response is authoritative; retain clean JSON compatibility.
     responses = [line[len(RUNTIME_PROBE_MARKER):] for line in output.splitlines()
@@ -1004,8 +1015,12 @@ print(json.dumps(result, ensure_ascii=False))
 def _installed_envs(
     manifest: dict[str, Any], *, repair: bool = True,
     active_python: Path | None = None, active_probe: dict[str, Any] | None = None,
-    active_state: dict[str, Any] | None = None,
+    active_state: dict[str, Any] | None = None, timed_out_python: Path | None = None,
 ) -> list[dict[str, Any]]:
+    # A timeout is authoritative for this refresh only. Keep cached entries for display.
+    def timed_out(python_path: Path) -> bool:
+        return timed_out_python is not None and _same_path(python_path, timed_out_python)
+
     def live_probe_for(python_path: Path, names: list[str]) -> dict[str, Any] | None:
         # A request may ask about a different backend than the active one. Reuse only
         # facts from this interpreter that cover every package required by the caller.
@@ -1023,6 +1038,8 @@ def _installed_envs(
         return None
 
     def core_versions(python_path: Path, state: dict[str, Any] | None = None) -> dict[str, str | None]:
+        if timed_out(python_path) or (state and state.get("probeTimedOut")):
+            return {}
         names = ["pymss", "pymss-core"]
         probed = live_probe_for(python_path, names)
         if probed is not None:
@@ -1052,11 +1069,11 @@ def _installed_envs(
                 active_probe = None
         python_path = _env_python_path(backend)
         probed = live_probe_for(python_path, _manifest_requirement_names(manifest, backend))
-        state = _read_installed_env_state(backend, repair=repair, probed=probed)
+        state = _read_installed_env_state(backend, repair=repair, probed=probed, allow_probe=not timed_out(python_path))
         if state and str(state.get("backend") or "").strip().lower() not in {"", backend}:
             state = None
-        if python_path.is_file() and state is None:
-            state = _discover_runtime_state(backend, python_path, manifest, persist=repair, probed=probed)
+        if python_path.is_file() and state is None and not timed_out(python_path):
+            state = _discover_runtime_state(backend, python_path, manifest, persist=repair, probed=probed, report_timeout=True)
         if state and python_path.is_file():
             package_versions = core_versions(python_path, state)
             items.append({
@@ -1080,6 +1097,7 @@ def _installed_envs(
         bundled_state
         and bundled_state.get("source") == "bundled"
         and bundled_python
+        and not timed_out(bundled_python)
         and bundled_backend in manifest.get("backends", {})
         and bundled_backend not in seen_backends
     ):
@@ -1135,8 +1153,10 @@ def _installed_envs(
             if isinstance(state, dict) and str(state.get("backend") or "").strip().lower() not in {"", backend}:
                 state = None
             if not isinstance(state, dict):
+                if timed_out(bundled_python):
+                    continue
                 probed = live_probe_for(bundled_python, _manifest_requirement_names(manifest, backend))
-                state = _discover_runtime_state(backend, bundled_python, manifest, persist=False, probed=probed)
+                state = _discover_runtime_state(backend, bundled_python, manifest, persist=False, probed=probed, report_timeout=True)
             if not state:
                 continue
             effective_state = {
@@ -1202,6 +1222,7 @@ def _envs_with_live_active(
     active_state: dict[str, Any] | None = None,
     *,
     repair: bool = True,
+    timed_out_python: Path | None = None,
 ) -> list[dict[str, Any]]:
     """Installed environments, with the active one's torch facts taken from the live probe.
 
@@ -1216,6 +1237,7 @@ def _envs_with_live_active(
         active_python=active_python,
         active_probe=active_probe,
         active_state=active_state,
+        timed_out_python=timed_out_python,
     )
     if not active_probe or not active_python:
         return environments
@@ -2077,6 +2099,8 @@ def _runtime_health(backend: str, state: dict[str, Any] | None, manifest: dict[s
     """Classify a cached environment without spawning another interpreter."""
     if not isinstance(state, dict):
         return "unknown"
+    if state.get("probeTimedOut"):
+        return "broken"
     packages = state.get("packages")
     if not isinstance(packages, dict):
         return "unknown"
@@ -2233,6 +2257,7 @@ def _runtime_info_payload(payload: dict[str, Any], *, repair: bool = True) -> di
     torch_backend = "missing"
     accelerator_available = False
     live_probe_error: dict[str, str] | None = None
+    timed_out_python: Path | None = None
     active_probe: dict[str, Any] | None = None
     activation_validation: dict[str, Any] = {"status": "notRun"}
     active_python = _runtime_command_path(Path(str(install_state.get("pythonPath")))) if install_state and install_state.get("pythonPath") else None
@@ -2257,6 +2282,8 @@ def _runtime_info_payload(payload: dict[str, Any], *, repair: bool = True) -> di
             accelerator_available = bool(probed.get("acceleratorAvailable"))
         except Exception as exc:
             live_probe_error = _runtime_probe_failure(exc)
+            if isinstance(exc, subprocess.TimeoutExpired):
+                timed_out_python = active_python
             package_versions = install_state.get("packageVersions")
             pymss_version = install_state.get("pymssVersion")
             pymss_core_version = install_state.get("pymssCoreVersion")
@@ -2275,6 +2302,8 @@ def _runtime_info_payload(payload: dict[str, Any], *, repair: bool = True) -> di
             accelerator_available = bool(probed.get("acceleratorAvailable"))
         except Exception as exc:
             live_probe_error = _runtime_probe_failure(exc)
+            if isinstance(exc, subprocess.TimeoutExpired):
+                timed_out_python = Path(sys.executable)
     if live_probe_error is None and torch_backend.startswith("error:"):
         live_probe_error = _torch_probe_failure(torch_backend)
     if live_probe_error:
@@ -2312,10 +2341,16 @@ def _runtime_info_payload(payload: dict[str, Any], *, repair: bool = True) -> di
         active_probe,
         active_state=install_state,
         repair=repair,
+        timed_out_python=timed_out_python,
     )
     if live_probe_error and active_python:
+        # The active pointer can survive an overwrite that removed the per-environment cache.
+        if timed_out_python and not any(_same_path(item.get("pythonPath"), active_python) for item in environments):
+            environments.append(dict(install_state))
         for entry in environments:
             if _same_path(entry.get("pythonPath"), active_python):
+                if timed_out_python:
+                    entry.update({"probeTimedOut": True, "coreUpdateSupported": False})
                 entry.update({
                     "health": "broken", "torchBackend": torch_backend,
                     "acceleratorAvailable": False, "pymssGraphAvailable": None,
