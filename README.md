@@ -312,10 +312,13 @@ The project defaults to its configured remote repository, including during deskt
 | `pnpm tauri build` | Desktop build; runs the frontend build first. A complete inference runtime must be prepared separately. |
 | `pnpm test` / `pnpm test:frontend` | Frontend logic tests. |
 | `pnpm test:python` | Python Worker module tests. |
+| `pnpm test:python:files tests/python/test_runtime_external.py` | Run one or more Python test files by path. |
+| `pnpm test:python:fast` / `pnpm test:python:packaging` | Run regular tests or the offline installation tests that create virtual environments. |
+| `python tests/manual/run_ui_smoke.py select` | With `pnpm dev` running, use Playwright to check selectors. The other groups are `accessibility` and `rocm`. |
 | `pnpm test:rust` | Rust backend tests. |
 | `pnpm test:all` | Run the three layers sequentially after preparing their dependencies. |
 
-For documentation changes, verify content and links. Frontend changes should run relevant tests and `pnpm build`; Worker/backend changes should run the corresponding layer's tests. CI uses Node.js 22, Python 3.12, and Rust stable. Pushes and pull requests run frontend, backend, and native plugin checks according to the files changed. Manual runs, build or release configuration changes, and unknown change scopes run all checks.
+CI uses Node.js 22, Python 3.12, and Rust stable. Pushes and pull requests select checks based on the changed files. Test-only changes run the affected tests where possible. Manual and weekly runs, global build configuration changes, and unknown scopes run all checks. Stable releases and prereleases require a successful full CI run before publication.
 
 <details>
 <summary>Python Worker debugging and environment variables</summary>

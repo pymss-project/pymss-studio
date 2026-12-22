@@ -112,6 +112,13 @@ jobs:
           path: python/runtime-manifest.json
           if-no-files-found: error
 
+  full-ci:
+    needs: preflight
+    if: needs.preflight.outputs.publish == 'true'
+    uses: ./.github/workflows/ci.yml
+    with:
+      full: true
+
   windows:
     name: Windows packages
     needs: preflight
@@ -151,10 +158,10 @@ jobs:
     name: Publish GitHub Release
     if: >-
       always() && needs.preflight.result == 'success' &&
-      needs.preflight.outputs.publish == 'true' &&
+      needs.preflight.outputs.publish == 'true' && needs.full-ci.result == 'success' &&
       !contains(needs.*.result, 'failure') &&
       !contains(needs.*.result, 'cancelled')
-    needs: [preflight, windows, macos, linux]
+    needs: [preflight, full-ci, windows, macos, linux]
     # Release bodies and the shared updater channel must be published serially.
     concurrency:
       group: pymss-studio-release-publish

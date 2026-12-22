@@ -14,7 +14,7 @@ import en from '/src/i18n/en.json'
 import '/src/styles/global.scss'
 
 const options = [{ label: 'Alpha', value: 'a' }, { label: 'Beta', value: 'b' }, { label: 'Unavailable', value: 'x', disabled: true }, { label: 'Gamma', value: 'c' }]
-const state = reactive({ theme: 'light', simple: 'a', search: 'a', multiple: [], multiReadOnly: [], controlledOpen: false, typed: 0, large: 0, largeSearch: 0, reject: null, rejectSearch: null, disabled: false, loading: false, exportOpen: false, searchModal: false, floatingOpen: false, floatingSelect: 'a', floatingSelectOpen: false, outsideClicks: 0, format: 'wav', wav: 'PCM_16', flac: 'PCM_16', rate: 'auto', options })
+const state = reactive({ theme: 'light', simple: 'a', search: 'a', multiple: [], multiReadOnly: [], controlledOpen: false, typed: 0, large: 0, largeSearch: 0, reject: null, rejectSearch: null, disabled: false, loading: false, exportOpen: false, searchModal: false, floatingOpen: false, floatingSelect: 'a', floatingSelectOpen: false, outsideClicks: 0, formats: ['wav'], wav: 'PCM_16', flac: 'PCM_16', rate: 'auto', options })
 const stop = event => event.stopPropagation()
 let instance
 const shortcuts = reactive({})
@@ -60,8 +60,8 @@ const app = createApp({ render: () => h(NConfigProvider, { theme: state.theme ==
     h('button', { id: 'floating-outside', style: 'position:absolute;right:24px;bottom:24px', onClick: () => state.outsideClicks++ }, 'Outside the popup'),
   ]) }),
   h('button', { id: 'open-export', onClick: () => state.exportOpen = true }, 'Export settings'),
-  h(EditorExportDialog, { show: state.exportOpen, sessionName: 'Session', duration: 12, trackCount: 3, exporting: state.disabled, exportCancelling: false, exportProgress: 0, exportProgressText: '', format: state.format, wavBitDepth: state.wav, flacBitDepth: state.flac, sampleRate: state.rate, peakProtection: true, fileName: 'mix', exportDir: 'C:/Output', exportDirResolving: false,
-    'onUpdate:show': value => state.exportOpen = value, 'onUpdate:format': value => state.format = value, 'onUpdate:wav-bit-depth': value => state.wav = value, 'onUpdate:flac-bit-depth': value => state.flac = value, 'onUpdate:sample-rate': value => state.rate = value }),
+  h(EditorExportDialog, { show: state.exportOpen, sessionName: 'Session', duration: 12, mixedTrackCount: 3, trackCount: 3, exporting: state.disabled, exportCancelling: false, exportProgress: 0, exportProgressText: '', formats: state.formats, mp3BitRate: '320k', m4aBitRate: '256k', wavBitDepth: state.wav, flacBitDepth: state.flac, sampleRate: state.rate, peakProtection: true, fileName: 'mix', exportDir: 'C:/Output', exportDirResolving: false,
+    'onUpdate:show': value => state.exportOpen = value, 'onUpdate:formats': value => state.formats = value, 'onUpdate:wav-bit-depth': value => state.wav = value, 'onUpdate:flac-bit-depth': value => state.flac = value, 'onUpdate:sample-rate': value => state.rate = value }),
 ]) }) }) }) })
 app.use(pinia)
 app.use(createI18n({ legacy: false, locale: 'en', messages: { en } }))

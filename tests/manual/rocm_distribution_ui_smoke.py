@@ -1,6 +1,5 @@
 """Verify ROCm distribution selection with deterministic IPC and no native installation."""
 import argparse
-import ast
 import json
 from pathlib import Path
 
@@ -11,8 +10,7 @@ parser.add_argument('--url', default='http://127.0.0.1:1457')
 parser.add_argument('--output-dir', type=Path, default=Path('.cache/rocm-distribution-ui-smoke'))
 args = parser.parse_args()
 args.output_dir.mkdir(parents=True, exist_ok=True)
-source = Path(__file__).with_name('rocm_runtime_ui_smoke.py').read_text(encoding='utf-8')
-bootstrap = next(ast.literal_eval(node.value) for node in ast.parse(source).body if isinstance(node, ast.Assign) and any(isinstance(target, ast.Name) and target.id == 'BOOTSTRAP' for target in node.targets))
+BOOTSTRAP = Path(__file__).with_name('rocm_bootstrap.js').read_text(encoding='utf-8')
 INVENTORY = r"""() => {
   __base.profileId='multi';__base.profileRevision=2;__base.installedTargets=['gfx1100'];
   __runtime.installState=structuredClone(__base);__runtime.installedEnvironments=[structuredClone(__base)];
@@ -52,7 +50,7 @@ with sync_playwright() as playwright:
             page.on('pageerror', lambda error: errors.append(str(error)))
             page.add_init_script("localStorage.setItem('pymss-studio:app-settings',JSON.stringify("+json.dumps({'startupOnboardingSeen': True, 'beginnerGuideInvitationSeen': True, 'beginnerGuideProgress': {'status': 'skipped', 'step': 0}, 'locale': locale, 'themeMode': 'dark', 'animationsEnabled': False})+"))")
             page.goto(args.url.rstrip('/')+'/index.html', wait_until='networkidle')
-            page.evaluate(bootstrap)
+            page.evaluate(BOOTSTRAP)
             page.evaluate(INVENTORY)
             page.evaluate("__router.push({name:'settings',query:{section:'runtime',backend:'rocm'}})")
             card = page.locator('[data-runtime-backend="rocm"]').first

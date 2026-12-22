@@ -354,9 +354,10 @@ with sync_playwright() as playwright:
         assert description_id
         expected_description = '高级画布暂不支持通过读屏软件编辑节点和连线。需要键盘编辑时，请在工作流库新建简易工作流。'
         expect(canvas).to_have_accessible_description(expected_description)
-        page.get_by_text('键盘与读屏说明', exact=True).focus()
-        page.keyboard.press('Enter')
-        expect(page.locator('[id="' + description_id + '"]')).to_be_visible()
+        page.get_by_role('button', name='键盘与读屏说明', exact=True).press('Enter')
+        help_text = page.locator('.canvas-help-popover')
+        expect(help_text).to_be_visible()
+        expect(help_text).to_have_text(expected_description)
         checks.append('advanced canvas exposes its support limitation and simple-editor guidance as an accessible description')
 
         page.evaluate("workflowA11y.state.mode='bindings'")

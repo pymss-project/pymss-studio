@@ -5,6 +5,13 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
+  schedule:
+    - cron: '17 19 * * 6' # Sunday 03:17 in China
+  workflow_call:
+    inputs:
+      full:
+        type: boolean
+        default: true
 
 permissions:
   contents: read
@@ -21,7 +28,17 @@ jobs:
     timeout-minutes: 3
     outputs:
       frontend: ${{ steps.select.outputs.frontend }}
-      backend: ${{ steps.select.outputs.backend }}
+      graph: ${{ steps.select.outputs.graph }}
+      python: ${{ steps.select.outputs.python }}
+      rust: ${{ steps.select.outputs.rust }}
+      linux: ${{ steps.select.outputs.linux }}
+      macos: ${{ steps.select.outputs.macos }}
+      cleanup: ${{ steps.select.outputs.cleanup }}
+      posix_tests: ${{ steps.select.outputs.posix_tests }}
+      posix_cases: ${{ steps.select.outputs.posix_cases }}
+      python_tests: ${{ steps.select.outputs.python_tests }}
+      probe_only: ${{ steps.select.outputs.probe_only }}
+      frontend_tests: ${{ steps.select.outputs.frontend_tests }}
       native: ${{ steps.select.outputs.native }}
       runtime: ${{ steps.select.outputs.runtime }}
     steps:
@@ -29,13 +46,13 @@ jobs:
       - name: Select checks for changed files
         id: select
         env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+          BASE_SHA: ${{ !inputs.full && (github.event.pull_request.base.sha || github.event.before) || '' }}
         run: python3 scripts/ci-test-scope.py
 
   worker-process-cleanup:
     name: Worker process cleanup (${{ matrix.os }})
     needs: scope
-    if: ${{ !cancelled() && needs.scope.outputs.backend != 'false' }}
+    if: ${{ !cancelled() && needs.scope.outputs.cleanup != 'false' }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 10
     strategy:
@@ -60,7 +77,7 @@ jobs:
   runtime-safety:
     name: Runtime safety (${{ matrix.os }})
     needs: scope
-    if: ${{ !cancelled() && needs.scope.outputs.backend != 'false' }}
+    if: ${{ !cancelled() && (needs.scope.outputs.posix_tests != '' || needs.scope.outputs.posix_cases != '') }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 10
     strategy:
@@ -72,22 +89,30 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - name: Verify runtime plans, activation recovery, and offline package updates
-        run: python -m unittest discover -s tests/python -t tests -p "test_runtime_core_*.py"
-      - name: Verify runtime pruning and preparation probes
+      - name: Check Unix signal handling and interpreter symlinks
+        if: needs.scope.outputs.posix_cases != ''
+        working-directory: tests
+        shell: bash
+        env:
+          TEST_CASES: ${{ needs.scope.outputs.posix_cases }}
         run: |
-          python -m unittest discover -s tests/python -t tests -p "test_runtime_pruning.py"
-          python -m unittest discover -s tests/python -t tests -p "test_prepare_runtime_probe.py"
-          python -m unittest discover -s tests/python -t tests -p "test_pymss_plugin_api.py"
-          python -m unittest discover -s tests/python -t tests -p "test_release_core_resolution.py"
-          python -m unittest discover -s tests/python -t tests -p "test_release_plan.py"
-      - name: Verify optional components preserve the fixed runtime
-        run: python -m unittest discover -s tests/python -t tests -p "test_worker_optional_packages.py"
+          read -ra cases <<< "$TEST_CASES"
+          python -m unittest "${cases[@]}"
+      - name: Run selected POSIX runtime checks
+        if: needs.scope.outputs.posix_tests != ''
+        shell: bash
+        env:
+          TEST_FILES: ${{ needs.scope.outputs.posix_tests }}
+        run: |
+          read -ra files <<< "$TEST_FILES"
+          for file in "${files[@]}"; do
+            python scripts/run-python-tests.py "$file"
+          done
 
   linux-native:
     name: Linux native runtime and backend
     needs: scope
-    if: ${{ !cancelled() && needs.scope.outputs.backend != 'false' }}
+    if: ${{ !cancelled() && needs.scope.outputs.linux != 'false' }}
     runs-on: ubuntu-22.04
     timeout-minutes: 30
     steps:
@@ -117,7 +142,7 @@ jobs:
   macos-updater:
     name: macOS updater
     needs: scope
-    if: ${{ !cancelled() && needs.scope.outputs.backend != 'false' }}
+    if: ${{ !cancelled() && needs.scope.outputs.macos != 'false' }}
     runs-on: macos-latest
     timeout-minutes: 20
     steps:
@@ -142,44 +167,36 @@ jobs:
           cargo test --manifest-path src-tauri/Cargo.toml plugin_views
           cargo test --manifest-path src-tauri/Cargo.toml python::worker
 
-  validate:
+  windows-tests:
     needs: scope
-    if: ${{ !cancelled() && (needs.scope.outputs.frontend != 'false' || needs.scope.outputs.backend != 'false') }}
+    if: ${{ !cancelled() && (needs.scope.outputs.frontend != 'false' || needs.scope.outputs.python != 'false') }}
     runs-on: windows-latest
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
-
-      # The Python suite also invokes the Tauri CLI to verify the plugin build entry point.
-      - uses: pnpm/action-setup@v4
-        with:
-          version: 10.33.2
-
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: pnpm
-
       - uses: actions/setup-python@v5
-        if: needs.scope.outputs.backend != 'false'
+        if: needs.scope.outputs.python != 'false' || needs.scope.outputs.graph == 'true'
         with:
           python-version: '3.12'
           cache: pip
           cache-dependency-path: python/requirements-ci.txt
-
-      - uses: dtolnay/rust-toolchain@stable
-        if: needs.scope.outputs.backend != 'false'
-
-      - uses: Swatinem/rust-cache@v2
-        if: needs.scope.outputs.backend != 'false'
+      # The Python suite verifies the Tauri CLI plugin build entry point.
+      - uses: pnpm/action-setup@v4
+        if: needs.scope.outputs.probe_only != 'true'
         with:
-          workspaces: src-tauri
+          version: 10.33.2
+
+      - uses: actions/setup-node@v4
+        if: needs.scope.outputs.probe_only != 'true'
+        with:
+          node-version: 22
+          cache: pnpm
 
       - name: Install Node dependencies
+        if: needs.scope.outputs.probe_only != 'true'
         run: pnpm install --frozen-lockfile
-
       - name: Install Python test dependencies
-        if: needs.scope.outputs.backend != 'false'
+        if: needs.scope.outputs.graph == 'true' || (needs.scope.outputs.python != 'false' && needs.scope.outputs.probe_only != 'true')
         shell: bash
         run: |
           python -m pip install --disable-pip-version-check --upgrade pip
@@ -189,30 +206,65 @@ jobs:
           python -m pip install --disable-pip-version-check --prefer-binary \
             -r python/requirements-ci.txt
 
+      # Workflow round trips need pymss.graph in the same job as the frontend tests.
+      - name: Verify the workflow parser is available
+        if: needs.scope.outputs.graph == 'true'
+        run: python -c "import pymss.graph"
       - name: Run frontend tests
         if: needs.scope.outputs.frontend != 'false'
-        run: pnpm test:frontend
-
-      - name: Run Python and Rust tests
-        if: needs.scope.outputs.backend != 'false'
         shell: bash
+        env:
+          TEST_FILES: ${{ needs.scope.outputs.frontend_tests }}
         run: |
-          python -X utf8 scripts/prepare-preinstalled-plugins.py --release
-          # Runtime packaging modules build real virtual environments; run them only for runtime changes.
-          if [ "${{ needs.scope.outputs.runtime }}" = "false" ]; then
+          if [[ -n "$TEST_FILES" ]]; then
+            read -ra files <<< "$TEST_FILES"
+            node --test "${files[@]}"
+          else
+            pnpm test:frontend
+          fi
+      - name: Build frontend
+        if: needs.scope.outputs.frontend != 'false' && needs.scope.outputs.frontend_tests == ''
+        run: pnpm build
+
+      - name: Run Python tests
+        if: needs.scope.outputs.python != 'false'
+        shell: bash
+        env:
+          TEST_FILES: ${{ needs.scope.outputs.python_tests }}
+          RUNTIME: ${{ needs.scope.outputs.runtime }}
+          PROBE_ONLY: ${{ needs.scope.outputs.probe_only }}
+        run: |
+          if [[ "$PROBE_ONLY" != 'true' ]]; then
+            python -X utf8 scripts/prepare-preinstalled-plugins.py --release
+          fi
+          if [[ -n "$TEST_FILES" ]]; then
+            read -ra files <<< "$TEST_FILES"
+            python scripts/run-python-tests.py "${files[@]}"
+          elif [[ "$RUNTIME" == 'false' ]]; then
             python scripts/run-python-tests.py --skip-runtime-packaging
           else
             python scripts/run-python-tests.py
           fi
+
+  rust-tests:
+    needs: scope
+    if: ${{ !cancelled() && needs.scope.outputs.rust != 'false' }}
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+      - name: Check and test Tauri backend
+        run: |
+          python -X utf8 scripts/prepare-preinstalled-plugins.py --release
+          cargo check --manifest-path src-tauri/Cargo.toml
           cargo test --manifest-path src-tauri/Cargo.toml
-
-      - name: Build frontend
-        if: needs.scope.outputs.frontend != 'false'
-        run: pnpm build
-
-      - name: Check Tauri backend
-        if: needs.scope.outputs.backend != 'false'
-        run: cargo check --manifest-path src-tauri/Cargo.toml
 
   native:
     name: Native host (${{ matrix.os }})
@@ -272,3 +324,13 @@ jobs:
         run: 'cargo test --locked --manifest-path src-tauri/Cargo.toml --features native-plugins commands::plugin_host::'
       - name: Verify guarded application quit requests
         run: cargo test --locked --manifest-path src-tauri/Cargo.toml --features native-plugins app_quit::tests
+
+  # Keep a single required check for branches that already require validate.
+  validate:
+    needs: [scope, windows-tests, rust-tests, runtime-safety, worker-process-cleanup, linux-native, macos-updater, native]
+    if: always()
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Check selected job results
+        if: needs.scope.result != 'success' || contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')
+        run: exit 1

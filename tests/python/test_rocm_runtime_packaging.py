@@ -19,7 +19,7 @@ ROOT = Path(__file__).resolve().parents[2]
 PREPARE = ROOT / "scripts/prepare-python-runtime.ps1"
 
 
-class RocmRuntimePackagingTests(unittest.TestCase):
+class _RocmPackagingCase(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.powershell = shutil.which("powershell") or shutil.which("pwsh")
@@ -41,6 +41,8 @@ class RocmRuntimePackagingTests(unittest.TestCase):
         return subprocess.run([self.powershell, "-NoProfile", "-File", str(script)],
                               capture_output=True, text=True, encoding="utf-8", errors="replace")
 
+
+class RocmRuntimePackagingTests(_RocmPackagingCase):
     def test_preparation_legacy_plan_uses_the_existing_profile_resolver(self):
         result = self._powershell(
             f"$Python = '{sys.executable}'\n"
@@ -101,6 +103,8 @@ class RocmRuntimePackagingTests(unittest.TestCase):
         self.assertTrue(state["packages"]["json"])
         self.assertTrue(state["packages"]["pathlib"])
 
+
+class OfflineRocmPackagingTests(_RocmPackagingCase):
     def _wheel(self, name, version, requires=()):
         package = name.replace("-", "_")
         info = f"{package}-{version}.dist-info"

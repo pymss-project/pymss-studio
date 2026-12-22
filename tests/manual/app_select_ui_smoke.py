@@ -267,12 +267,19 @@ with sync_playwright() as p:
         rate.click()
         page.get_by_role('option', name='48000 Hz', exact=True).click()
         assert value('rate') == 48000 and type(value('rate')) is int
-        page.evaluate("selectFixture.state.format = 'flac'")
+        wav_format = modal.get_by_role('checkbox', name='WAV', exact=True)
+        flac_format = modal.get_by_role('checkbox', name='FLAC', exact=True)
+        flac_format.click()
+        assert value('formats') == ['wav', 'flac']
+        wav_format.click()
+        expect(depth).to_be_hidden()
         flac = modal.get_by_role('combobox', name='FLAC bit depth', exact=True)
         flac.click()
         page.get_by_role('option', name='PCM_24', exact=True).click()
         assert value('flac') == 'PCM_24'
-        page.evaluate("selectFixture.state.format = 'wav'")
+        wav_format.click()
+        flac_format.click()
+        assert value('formats') == ['wav']
         depth = modal.get_by_role('combobox', name='WAV bit depth', exact=True)
         expect(depth).to_have_text('FLOAT')
         results.append('actual export sample rate remains numeric and format-specific bit depths persist')

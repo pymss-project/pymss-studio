@@ -1,8 +1,4 @@
-"""Run the Python test suite, optionally without the runtime packaging modules.
-
-The runtime packaging modules create virtual environments and run real pip installs, which
-takes several minutes. CI runs them only when runtime code changes (see ci-test-scope.py).
-"""
+"""Run all Python tests, selected test files, or just the fast/offline-install cases."""
 
 from __future__ import annotations
 
@@ -14,53 +10,61 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 TESTS_DIR = ROOT / "tests"
 
-RUNTIME_PACKAGING_MODULES = frozenset({
+# Match complete modules, classes or methods. Keep cheap checks in mixed files in the fast suite.
+PACKAGING_TESTS = (
     "test_runtime_core_pip",
-    "test_rocm_runtime_packaging",
-    "test_runtime_artifacts",
-    "test_worker_optional_packages",
-})
+    "test_runtime_accelerator_pip",
+    "test_worker_optional_packages.OfflineOptionalPackageTests",
+    "test_runtime_artifacts.RuntimeArtifactTests.test_real_offline_pip_installs_only_selected_hashed_wheels",
+    "test_rocm_runtime_packaging.OfflineRocmPackagingTests",
+)
 
 
-def _first_test_id(suite: unittest.TestSuite | unittest.TestCase) -> str:
-    if isinstance(suite, unittest.TestCase):
-        return suite.id()
-    for item in suite:
-        found = _first_test_id(item)
-        if found:
-            return found
-    return ""
+def is_packaging(test_id: str) -> bool:
+    name = test_id.removeprefix("python.")
+    return any(name == key or name.startswith(key + ".") for key in PACKAGING_TESTS)
 
 
-def _module_name(test_id: str) -> str:
-    # Discovered ids are "python.<module>.<Class>.<test>"; import failures are reported as
-    # "unittest.loader._FailedTest.python.<module>".
-    parts = test_id.split(".")
-    return parts[parts.index("python") + 1] if "python" in parts[:-1] else ""
+def cases(suite):
+    for test in suite:
+        if isinstance(test, unittest.TestSuite):
+            yield from cases(test)
+        else:
+            yield test
 
 
-def build_suite(skip_runtime_packaging: bool) -> unittest.TestSuite:
-    discovered = unittest.defaultTestLoader.discover(
-        str(TESTS_DIR / "python"), pattern="test_*.py", top_level_dir=str(TESTS_DIR),
-    )
-    if not skip_runtime_packaging:
-        return discovered
+def build_suite(files: list[str], *, mode: str = "all") -> unittest.TestSuite:
+    loader = unittest.TestLoader()
+    if files or mode == "packaging":
+        if str(TESTS_DIR) not in sys.path:
+            sys.path.insert(0, str(TESTS_DIR))
+        modules = [Path(file).stem for file in files] or sorted({key.split(".")[0] for key in PACKAGING_TESTS})
+        suite = loader.loadTestsFromNames(["python." + module for module in modules])
+    else:
+        suite = loader.discover(str(TESTS_DIR / "python"), pattern="test_*.py", top_level_dir=str(TESTS_DIR))
+    if mode == "all":
+        return suite
     return unittest.TestSuite(
-        module for module in discovered
-        if _module_name(_first_test_id(module)) not in RUNTIME_PACKAGING_MODULES
+        test for test in cases(suite)
+        if test.id().startswith("unittest.loader._FailedTest.") or is_packaging(test.id()) == (mode == "packaging")
     )
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument(
-        "--skip-runtime-packaging", action="store_true",
-        help="exclude the modules that build virtual environments and run pip",
-    )
+    parser = argparse.ArgumentParser(description=__doc__)
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--skip-runtime-packaging", dest="mode", action="store_const", const="fast")
+    group.add_argument("--only-runtime-packaging", dest="mode", action="store_const", const="packaging")
+    parser.add_argument("files", nargs="*", help="test files such as tests/python/test_runtime_external.py")
     args = parser.parse_args()
-    if args.skip_runtime_packaging:
-        print("Skipping runtime packaging modules:", ", ".join(sorted(RUNTIME_PACKAGING_MODULES)))
-    result = unittest.TextTestRunner(verbosity=1).run(build_suite(args.skip_runtime_packaging))
+    for file in args.files:
+        path = Path(file).resolve()
+        if path.parent != TESTS_DIR / "python" or not path.match("test_*.py") or not path.is_file():
+            parser.error(f"Not a Python test file: {file}")
+    suite = build_suite(args.files, mode=args.mode or "all")
+    if not suite.countTestCases():
+        parser.error("No tests selected")
+    result = unittest.TextTestRunner(verbosity=1).run(suite)
     return 0 if result.wasSuccessful() else 1
 
 

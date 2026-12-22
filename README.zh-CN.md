@@ -312,10 +312,13 @@ pnpm tauri dev
 | `pnpm tauri build` | 桌面构建，会先执行前端构建；完整推理运行时需另行准备。 |
 | `pnpm test` / `pnpm test:frontend` | 前端逻辑测试。 |
 | `pnpm test:python` | Python Worker 模块测试。 |
+| `pnpm test:python:files tests/python/test_runtime_external.py` | 运行指定的 Python 测试文件，可传入多个路径。 |
+| `pnpm test:python:fast` / `pnpm test:python:packaging` | 分别运行常规测试和需要创建虚拟环境并离线安装依赖的测试。 |
+| `python tests/manual/run_ui_smoke.py select` | 启动 `pnpm dev` 后，用 Playwright 运行选择器检查。另有 `accessibility` 和 `rocm` 两组。 |
 | `pnpm test:rust` | Rust 后端测试。 |
 | `pnpm test:all` | 依次执行三层测试；需先准备各层依赖。 |
 
-只修改文档时检查内容和链接即可；前端修改应运行相应测试与 `pnpm build`，Worker 或后端修改应执行对应层测试。CI 使用 Node.js 22、Python 3.12 和 Rust stable。推送和 PR 按变更范围运行前端、后端和原生插件检查；手动运行 CI、涉及构建与发布配置，或无法确定变更范围时执行全量检查。
+CI 使用 Node.js 22、Python 3.12 和 Rust stable。推送和 PR 按变更范围选择检查。只修改测试文件时，优先运行相关用例。手动运行 CI、每周定时检查、涉及全局构建配置或无法确定影响范围时执行全量检查。正式版和预发布版须通过完整 CI 才能发布。
 
 <details>
 <summary>Python Worker 调试与环境变量</summary>

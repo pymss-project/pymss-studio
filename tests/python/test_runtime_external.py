@@ -299,10 +299,12 @@ class RegisteredRuntimeTests(unittest.TestCase):
             python.chmod(0o755)
             (directory / "python310._pth").write_text("python310.zip")
             with self.subTest(filename=filename), mock.patch.object(external.sys, "platform", "win32"):
-                self.assertEqual(external._candidate_python(str(python)), python)
+                # Windows runners may expose TEMP through an 8.3 directory alias.
+                expected = directory.resolve() / filename
+                self.assertEqual(external._candidate_python(str(python)), expected)
                 with mock.patch.object(external, "_windows_python_paths", return_value=[directory / "python.exe"]):
                     found = external._discover_windows_runtimes()
-                self.assertEqual([Path(item["pythonPath"]) for item in found], [python])
+                self.assertEqual([Path(item["pythonPath"]) for item in found], [expected])
 
     def test_windows_discovery_skips_inaccessible_directories(self):
         denied = self.root / "restricted" / "python.exe"
@@ -322,7 +324,7 @@ class RegisteredRuntimeTests(unittest.TestCase):
             mock.patch.object(Path, "is_file", check_file),
         ):
             found = external._discover_windows_runtimes()
-        self.assertEqual([Path(item["pythonPath"]) for item in found], [available])
+        self.assertEqual([Path(item["pythonPath"]) for item in found], [available.resolve()])
 
     def test_windows_discovery_omits_default_shims_but_allows_manual_selection(self):
         shim = self.root / "shims" / "python.exe"
@@ -331,7 +333,7 @@ class RegisteredRuntimeTests(unittest.TestCase):
         shim.chmod(0o755)
         with mock.patch.object(external, "_windows_python_paths", return_value=[shim]):
             self.assertEqual(external._discover_windows_runtimes(), [])
-        self.assertEqual(external._candidate_python(str(shim)), shim)
+        self.assertEqual(external._candidate_python(str(shim)), shim.resolve())
 
     def test_windows_probe_rejects_forwarded_interpreter_before_registration(self):
         selected = self.root / "shims" / "python.exe"

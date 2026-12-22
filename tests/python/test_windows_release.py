@@ -81,6 +81,10 @@ class WindowsReleaseTests(unittest.TestCase):
             self.assertIn(f"runtime-envs/{variant}/Scripts/python.exe", verify["run"])
             self.assertIn("scripts/resolve-release-core.py python/runtime-manifest.json --verify", verify["run"])
         publisher = jobs["github-release"]
+        self.assertEqual(jobs["full-ci"]["uses"], "./.github/workflows/ci.yml")
+        self.assertTrue(jobs["full-ci"]["with"]["full"])
+        self.assertIn("full-ci", publisher["needs"])
+        self.assertIn("needs.full-ci.result == 'success'", publisher["if"])
         self.assertIn("preflight", publisher["needs"])
         self.assertIn("needs.preflight.outputs.publish == 'true'", publisher["if"])
         self.assertIn("needs.preflight.result == 'success'", publisher["if"])
