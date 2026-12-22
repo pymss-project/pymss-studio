@@ -256,6 +256,16 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+          cache: pip
+          cache-dependency-path: python/requirements-ci.txt
+      # The parent-cleanup test launches the real plugin renderer. Its imports need
+      # audio libraries, but not Torch or the separation engine.
+      - name: Prepare Python audio helper for Rust tests
+        shell: bash
+        run: |
+          python -m pip install --disable-pip-version-check --only-binary=:all: --no-deps \
+            -r python/requirements-ci.txt 'av>=14,<15' 'lazy-loader>=0.4' 'packaging>=24'
+          python -c "from pymss.plugins.kit import render_output"
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
@@ -333,4 +343,12 @@ jobs:
     steps:
       - name: Check selected job results
         if: needs.scope.result != 'success' || contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')
-        run: exit 1
+        env:
+          JOB_RESULTS: ${{ toJSON(needs) }}
+        shell: python
+        run: |
+          import json, os
+          for name, job in json.loads(os.environ["JOB_RESULTS"]).items():
+              if job["result"] in ("failure", "cancelled"):
+                  print(f'::error::{name} reported {job["result"]}. See its job log for details.')
+          raise SystemExit(1)

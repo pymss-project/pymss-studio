@@ -354,7 +354,7 @@ mod tests {
         let mut command = Command::new(if cfg!(windows) { "python" } else { "python3" });
         command.args(["-c", "from pathlib import Path\nimport sys,time\nfrom pymss.plugins.kit import render_output\ndef render(path):\n path.write_bytes(b'partial')\n print('ready',flush=True)\n time.sleep(60)\nrender_output(Path(sys.argv[1])/'final.wav',render)"])
             .arg(&output)
-            .stdout(Stdio::piped()).stderr(Stdio::piped());
+            .stdout(Stdio::piped()).stderr(Stdio::inherit());
         scope.configure(&mut command);
         let mut child = command.spawn().unwrap();
         scope.attach(child.id()).unwrap();
@@ -363,8 +363,8 @@ mod tests {
         let _ = child.kill();
         let _ = child.wait();
         scope.finish();
-        assert!(read.is_ok());
-        assert_eq!(line.trim(), "ready");
+        read.expect("read the Python renderer's readiness signal");
+        assert_eq!(line.trim(), "ready", "Python renderer did not signal readiness; see stderr");
         assert!(!scope.record.exists());
         assert_eq!(fs::read_dir(&output).unwrap().count(), 0);
     }

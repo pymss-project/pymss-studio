@@ -132,6 +132,16 @@ class CiTestScopeTests(unittest.TestCase):
         with mock.patch.object(scope.subprocess, "run", side_effect=OSError("unavailable")):
             self.assertIsNone(scope.changed_files("pull_request", "1" * 40))
 
+    def test_windows_rust_job_checks_the_python_audio_helper_before_cargo(self):
+        import yaml
+        config = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8"))
+        steps = config["jobs"]["rust-tests"]["steps"]
+        commands = "\n".join(step.get("run", "") for step in steps)
+        check = "from pymss.plugins.kit import render_output"
+        self.assertIn(check, commands)
+        self.assertLess(commands.index("python/requirements-ci.txt"), commands.index(check))
+        self.assertLess(commands.index(check), commands.index("cargo test"))
+
     def test_workflow_exposes_all_scopes_and_requires_selected_checks(self):
         import yaml
         config = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8"))
