@@ -1531,6 +1531,7 @@
       "errors": {
         "PYTHON_REQUIRED": "Specify the path of the Python interpreter.",
         "PYTHON_EXE_REQUIRED": "Select python.exe, python3.exe or a versioned interpreter such as python3.12.exe.",
+        "REDIRECTED": "The selected program started a different Python interpreter. Select the interpreter shown in the technical details directly.",
         "ISOLATED": "This interpreter cannot load Studio’s separate dependency directory. Choose another Python environment.",
         "PYTHON_INVALID": "Specify the absolute path of the interpreter.",
         "PYTHON_NOT_FOUND": "The interpreter file was not found.",

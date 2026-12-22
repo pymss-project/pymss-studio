@@ -55,6 +55,8 @@ export type UpdateLogEntry = {
   message: string
 }
 
+const metadataCheckFailure = /UPDATE_CHECK_INCOMPLETE|UPDATE_METADATA_UNAVAILABLE|UPDATE_HTTP_NOT_FOUND|UPDATE_CHECK_TIMEOUT|UPDATE_REQUEST_FAILED/
+
 function isPrereleaseVersion(version: string) {
   return /^\d+\.\d+\.\d+-/.test(version.trim())
 }
@@ -342,7 +344,7 @@ export const useUpdateStore = defineStore('update', () => {
           const detail = err instanceof Error ? err.message : String(err)
           const hint = detail.includes('UPDATE_DISTRIBUTION_UNSUPPORTED')
             ? i18n.global.t('settings.updateDistributionUnsupported')
-            : /UPDATE_CHECK_INCOMPLETE|UPDATE_METADATA_UNAVAILABLE|UPDATE_HTTP_NOT_FOUND|UPDATE_CHECK_TIMEOUT/.test(detail)
+            : metadataCheckFailure.test(detail)
               ? i18n.global.t('settings.updateCheckIncomplete') : ''
           error.value = hint ? `${hint}\n${detail}` : detail
           status.value = 'failed'
@@ -486,10 +488,12 @@ export const useUpdateStore = defineStore('update', () => {
     } catch (err) {
       const detail = err instanceof Error ? err.message : String(err)
       const verificationFailed = /MACOS_UPDATE_SIGNATURE_INVALID:|signature verification failed|invalid signature|signature is invalid/i.test(detail)
-      const downloadFailed = receivingArchive || /UPDATE_DOWNLOAD_(TIMEOUT|REQUEST_FAILED)|update download is incomplete/.test(detail)
+      // The updater rechecks release metadata before selecting an archive source.
+      const checkFailed = !repair && metadataCheckFailure.test(detail)
+      const downloadFailed = checkFailed || receivingArchive || /UPDATE_DOWNLOAD_(TIMEOUT|REQUEST_FAILED)|update download is incomplete/.test(detail)
       failureStage.value = verificationFailed ? 'verification' : downloadFailed ? 'download' : 'install'
       dialogVisible.value = false
-      error.value = describeInstallError(detail)
+      error.value = checkFailed ? String(i18n.global.t('settings.updateCheckIncomplete')) : describeInstallError(detail)
       appendDownloadLog(`Update failed: ${detail}`)
       status.value = 'failed'
       installErrorVisible.value = true

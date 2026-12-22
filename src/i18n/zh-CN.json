@@ -1531,6 +1531,7 @@
       "errors": {
         "PYTHON_REQUIRED": "请填写 Python 解释器路径。",
         "PYTHON_EXE_REQUIRED": "请选择 python.exe、python3.exe 或带版本号的解释器（如 python3.12.exe）。",
+        "REDIRECTED": "所选程序启动了另一个 Python 解释器。请根据技术详情中的路径直接选择该解释器。",
         "ISOLATED": "此解释器无法加载 Studio 的独立依赖目录，请更换 Python 环境。",
         "PYTHON_INVALID": "请填写解释器的绝对路径。",
         "PYTHON_NOT_FOUND": "找不到该解释器文件。",

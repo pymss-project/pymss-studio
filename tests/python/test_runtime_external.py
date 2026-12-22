@@ -307,6 +307,7 @@ class RegisteredRuntimeTests(unittest.TestCase):
     def test_windows_discovery_skips_inaccessible_directories(self):
         denied = self.root / "restricted" / "python.exe"
         available = self.root / "python.exe"
+        (self.root / "Lib").mkdir()
         available.touch()
         available.chmod(0o755)
         is_file = Path.is_file
@@ -322,6 +323,26 @@ class RegisteredRuntimeTests(unittest.TestCase):
         ):
             found = external._discover_windows_runtimes()
         self.assertEqual([Path(item["pythonPath"]) for item in found], [available])
+
+    def test_windows_discovery_omits_default_shims_but_allows_manual_selection(self):
+        shim = self.root / "shims" / "python.exe"
+        shim.parent.mkdir()
+        shim.touch()
+        shim.chmod(0o755)
+        with mock.patch.object(external, "_windows_python_paths", return_value=[shim]):
+            self.assertEqual(external._discover_windows_runtimes(), [])
+        self.assertEqual(external._candidate_python(str(shim)), shim)
+
+    def test_windows_probe_rejects_forwarded_interpreter_before_registration(self):
+        selected = self.root / "shims" / "python.exe"
+        actual = self.root / "Python312" / "python.exe"
+        response = {"packageVersions": {}, "executable": str(actual)}
+        completed = mock.Mock(returncode=0, stdout=external.PROBE_MARKER + json.dumps(response))
+        with mock.patch.object(external.sys, "platform", "win32"), mock.patch.object(subprocess, "run", return_value=completed):
+            with self.assertRaises(external.ExternalRuntimeError) as caught:
+                external._run_probe(selected, {})
+            self.assertEqual(caught.exception.code, "EXTERNAL_RUNTIME_REDIRECTED")
+            self.assertEqual(external._run_probe(actual, {})["executable"], str(actual))
 
     def test_windows_discovery_prefers_the_default_executable_and_skips_path_shims(self):
         prefix = self.root / "env"

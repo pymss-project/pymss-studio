@@ -385,6 +385,9 @@ def _windows_candidate_info(python: Path) -> dict[str, Any] | None:
             if match:
                 version = f"3.{match[1]}"
                 break
+    # A PATH shim can be named python.exe without belonging to a Python installation.
+    if kind == "Python" and not version and not (root / "Lib").is_dir():
+        return None
     if version and _version_tuple(version) < MINIMUM_PYTHON:
         return None
     return {
@@ -518,6 +521,11 @@ def _run_probe(python_path: Path, environment: dict[str, Any], overlay: Path | N
         raise ExternalRuntimeError("EXTERNAL_RUNTIME_ISOLATED", "The interpreter ignores Studio's dependency search path.")
     if not isinstance(result, dict) or not isinstance(result.get("packageVersions"), dict):
         raise ExternalRuntimeError("EXTERNAL_RUNTIME_PROBE_FAILED", "The interpreter returned an incomplete description.")
+    if sys.platform == "win32" and not bootstrap._same_path(python_path, result.get("executable")):
+        raise ExternalRuntimeError(
+            "EXTERNAL_RUNTIME_REDIRECTED", "The selected program started a different Python interpreter.",
+            result.get("executable"),
+        )
     return result
 
 

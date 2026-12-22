@@ -500,12 +500,17 @@ for (const code of ['UPDATE_CHECK_INCOMPLETE', 'UPDATE_DISTRIBUTION_UNSUPPORTED'
   })
 }
 
-for (const [detail, stage] of [
+for (const [detail, stage, summary] of [
+  ['UPDATE_CHECK_INCOMPLETE: UPDATE_REQUEST_FAILED: offline', 'download', 'settings.updateCheckIncomplete'],
+  ['UPDATE_CHECK_TIMEOUT: timed out', 'download', 'settings.updateCheckIncomplete'],
+  ['UPDATE_REQUEST_FAILED: connection closed', 'download', 'settings.updateCheckIncomplete'],
+  ['UPDATE_METADATA_UNAVAILABLE: missing release', 'download', 'settings.updateCheckIncomplete'],
+  ['UPDATE_HTTP_NOT_FOUND: missing metadata', 'download', 'settings.updateCheckIncomplete'],
   ['UPDATE_DOWNLOAD_TIMEOUT: connection timed out', 'download'],
   ['Update signature verification failed: invalid signature', 'verification'],
   ['APPLICATION_UPDATE_BUSY: active worker', 'install'],
 ]) {
-  test(`a ${stage} failure offers only the appropriate recovery action`, async () => {
+  test(`${detail} offers only the appropriate recovery action`, async () => {
     const storage = desktopStorage({ installError: new Error(detail) })
     const store = newStore()
     await store.initialize()
@@ -513,6 +518,7 @@ for (const [detail, stage] of [
     store.dialogVisible = true
     await assert.rejects(store.downloadAndInstall())
     assert.equal(store.failureStage, stage)
+    if (summary) assert.equal(store.error, summary)
     assert.equal(store.canRetryDownload, stage !== 'install')
     assert.equal(store.dialogVisible, false)
     assert.equal(storage.commands.filter(command => command === 'start_managed_update').length, 1)

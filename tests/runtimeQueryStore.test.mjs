@@ -72,6 +72,34 @@ function appStore(invoke) {
 
 const pause = () => new Promise(resolve => setTimeout(resolve, 1))
 
+test('core operation errors stay with the active environment until its backend or interpreter changes', async () => {
+  let info = { installedBackend: 'cuda', installState: { pythonPath: 'D:/CUDA/python.exe' } }
+  const app = appStore(async () => info)
+  await app.checkRuntimeInfo()
+  for (const next of [
+    { installedBackend: 'cuda', installState: { pythonPath: 'D:/other/python.exe' } },
+    { installedBackend: 'external', installState: { pythonPath: 'D:/other/python.exe' } },
+  ]) {
+    app.runtimeCoreUpdateStatus = 'error'
+    app.runtimeCoreUpdateError = { code: 'RUNTIME_CORE_UPDATE_FAILED', message: 'failed' }
+    app.runtimeCoreUpdateMessage = 'failed'
+    app.runtimeCoreUpdateStage = 'verify'
+    info = { ...info, installState: { pythonPath: info.installState.pythonPath.toLowerCase() } }
+    await app.checkRuntimeInfo()
+    assert.equal(app.runtimeCoreUpdateStatus, 'error')
+    info = next
+    await app.checkRuntimeInfo()
+    assert.equal(app.runtimeCoreUpdateStatus, 'idle')
+    assert.equal(app.runtimeCoreUpdateError, null)
+    assert.equal(app.runtimeCoreUpdateMessage, '')
+    assert.equal(app.runtimeCoreUpdateStage, '')
+  }
+  app.runtimeCoreUpdateStatus = 'updating'
+  info = { installedBackend: 'cpu', installState: { pythonPath: 'D:/cpu/python.exe' } }
+  await app.checkRuntimeInfo()
+  assert.equal(app.runtimeCoreUpdateStatus, 'updating')
+})
+
 test('Settings Promise.all serializes runtime info and size probes in the actual store', async () => {
   let active = 0
   let maxActive = 0

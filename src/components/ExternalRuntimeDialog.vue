@@ -35,6 +35,11 @@ const app = useAppStore()
 const STEP_SELECT = 0
 const STEP_CHECK = 1
 const STEP_INSTALL = 2
+const stepLabels = computed(() => [
+  t('settings.externalRuntime.stepSelect'),
+  t('settings.externalRuntime.stepCheck'),
+  t('settings.externalRuntime.stepInstall'),
+])
 const STAGES = ['probe', 'resolve', 'install', 'verify', 'activate'] as const
 
 const step = ref(STEP_SELECT)
@@ -379,8 +384,8 @@ const installLogPath = computed(() => {
 
       <ol class="ert-steps">
         <li
-          v-for="(key, index) in ['stepSelect', 'stepCheck', 'stepInstall']"
-          :key="key"
+          v-for="(label, index) in stepLabels"
+          :key="index"
           :aria-current="step === index ? 'step' : undefined"
           :class="{ 'is-done': index < step }"
         >
@@ -388,7 +393,7 @@ const installLogPath = computed(() => {
             <n-icon v-if="index < step" :component="CheckmarkOutline" size="14" />
             <template v-else>{{ index + 1 }}</template>
           </span>
-          {{ t(`settings.externalRuntime.${key}`) }}
+          {{ label }}
         </li>
       </ol>
 

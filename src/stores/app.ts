@@ -4,7 +4,7 @@ import { defineStore } from 'pinia'
 import { computed, ref, watch } from 'vue'
 import { invoke } from '@tauri-apps/api/core'
 import { createRuntimeQueryQueue, createRuntimeReadCache } from '@/utils/runtimeQueries'
-import { activeRuntimeEnvironment, rocmStableDeviceIds, runtimeToActivate, supportsRuntimeCoreUpdate, supportsRuntimeManagement } from '@/utils/runtime'
+import { activeRuntimeEnvironment, rocmStableDeviceIds, runtimePathKey, runtimeToActivate, supportsRuntimeCoreUpdate, supportsRuntimeManagement } from '@/utils/runtime'
 import { acceleratorSummary, availableAccelerators } from '@/utils/accelerators'
 import { runtimeOperationError, type RuntimeOperationError } from '@/utils/runtimeErrors'
 import { isTauriRuntime } from '@/utils/appStore'
@@ -342,6 +342,16 @@ export const useAppStore = defineStore('app', () => {
   const runtimeCoreUpdateError = ref<RuntimeOperationError | null>(null)
   const runtimeCoreUpdateMode = ref<RuntimeCoreMode>('update')
   const runtimeCoreUpdateStage = ref('')
+  watch([
+    () => runtimeInfo.value?.installedBackend || runtimeInfo.value?.installState?.backend,
+    () => runtimePathKey(runtimeInfo.value?.installState?.pythonPath),
+  ], () => {
+    if (!['error', 'success', 'cancelled'].includes(runtimeCoreUpdateStatus.value)) return
+    runtimeCoreUpdateStatus.value = 'idle'
+    runtimeCoreUpdateError.value = null
+    runtimeCoreUpdateMessage.value = ''
+    runtimeCoreUpdateStage.value = ''
+  })
   const corePlanWaiters = new Map<string, { resolve: (plan: RuntimeCorePlan) => void; reject: (error: Error) => void }>()
   let preparedRuntimeCorePlanId: string | null = null
   const externalRuntimeTaskId = ref<string | null>(null)

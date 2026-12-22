@@ -67,7 +67,7 @@ export function runtimeBackendLabel(backend: RuntimeBackend | string | null | un
   return isKnownRuntimeBackend(key) ? RUNTIME_BACKEND_LABELS[key] : key.toUpperCase()
 }
 
-function runtimePathKey(path: string | null | undefined) {
+export function runtimePathKey(path: string | null | undefined) {
   let value = String(path || '').trim()
   if (!value) return ''
   if (/^\\\\\?\\UNC\\/i.test(value)) value = `\\\\${value.slice(8)}`
