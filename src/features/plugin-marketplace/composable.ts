@@ -1,4 +1,4 @@
-import { computed, ref } from 'vue'
+import { computed, ref, shallowRef } from 'vue'
 import { invoke } from '@tauri-apps/api/core'
 import { listen, type UnlistenFn } from '@tauri-apps/api/event'
 import { registerWindowCloseGuard } from '@/utils/windowCloseGuards'
@@ -159,7 +159,8 @@ const recoveringBinding = ref(false)
 const busy = computed(() => batchBusy.value || taskBusy.value || recoveringBinding.value)
 const exclusiveBusy = computed(() => batchBusy.value || recoveringBinding.value || activities.value.some(task => running(task) && task.action !== 'install'))
 let batchCompletion: Promise<void> | undefined
-const logRecords = ref<LogRecord[]>([])
+// Log entries are immutable. Appends and retention replace the array.
+const logRecords = shallowRef<LogRecord[]>([])
 const logs = computed(() => logRecords.value.map(record => record.message))
 const activity = computed(() => activities.value.at(-1) || null)
 let sequence = 0

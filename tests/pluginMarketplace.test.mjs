@@ -3,6 +3,17 @@ import test, { after } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { createServer } from 'vite'
 import { selectPluginUpdates } from '../src/features/plugin-marketplace/updates.ts'
+import { pluginLogName } from '../src/features/plugin-marketplace/presentation.ts'
+
+test('plugin log labels omit source directories and repository parameters', () => {
+  assert.equal(pluginLogName('pymss.convert'), 'pymss.convert')
+  assert.equal(pluginLogName('D:\\Users\\Example\\本地插件\\'), '本地插件')
+  assert.equal(pluginLogName('\\\\server\\share\\tools\\convert'), 'convert')
+  assert.equal(pluginLogName('/home/example/plugins/my plugin/'), 'my plugin')
+  assert.equal(pluginLogName('https://example.org/team/tools.git?ref=dev#plugins/convert'), 'convert')
+  assert.equal(pluginLogName('https://example.org/team/tools.git?ref=dev'), 'tools.git')
+  assert.equal(pluginLogName(''), '')
+})
 
 const vite = await createServer({
   configFile: false,

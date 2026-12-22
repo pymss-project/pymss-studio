@@ -51,7 +51,7 @@ function guardLogKeys(event: KeyboardEvent) {
       <span v-if="!compact" class="log-line-number">{{ lineNumber(group) }}</span>
       <span v-if="!compact" class="log-line-level">{{ group.record.level?.toUpperCase() || t('debug.logUnclassified') }}</span>
       <div class="log-line-text">
-        <time v-if="group.record.timestamp" class="log-line-time" :datetime="group.record.timestamp">{{ logClock(group.record.timestamp) + ' ' }}</time><span>{{ group.message }}</span>
+        <time v-if="group.record.timestamp" class="log-line-time" :datetime="group.record.timestamp">{{ logClock(group.record.timestamp) + ' ' }}</time><slot name="prefix" :record="group.record" /><span>{{ group.message }}</span>
         <template v-for="(record, index) in group.records" :key="index">
           <pre v-if="record.detail" class="log-line-exception">{{ record.detail }}</pre>
         </template>

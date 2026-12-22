@@ -15,6 +15,16 @@ export type PluginLocale = {
 }
 export type PluginLocales = Record<string, PluginLocale>
 
+/** Source installs use the submitted path or repository URL as their task name. */
+export function pluginLogName(value: string): string {
+  let path = value.trim()
+  if (/^[a-z][\w+.-]*:\/\//i.test(path)) {
+    const [repository, subpath] = path.split('#', 2)
+    path = (subpath || repository.replace(/^[^:]+:\/\/[^/]*/, '')).split('?')[0]
+  }
+  return path.split(/[\\/]/).filter(Boolean).at(-1) || ''
+}
+
 export function normalizePluginCategory(value: unknown): PluginCategory | null {
   return pluginCategories.includes(value as PluginCategory) ? value as PluginCategory : null
 }

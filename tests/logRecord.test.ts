@@ -11,6 +11,14 @@ const sample = {
   location: { file: 'separator.py', line: 42 },
 }
 
+test('log clocks preserve local 24-hour time and millisecond precision', () => {
+  const midnight = new Date(2026, 0, 15, 0, 2, 3, 4)
+  assert.equal(logClock(midnight.toISOString()), '00:02:03.004')
+  assert.equal(logClock(new Date(2026, 0, 15, 19, 4, 5, 67).toISOString()), '19:04:05.067')
+  assert.equal(logClock('invalid'), 'invalid')
+  assert.equal(logClock(''), '')
+})
+
 test('structured severity and provenance survive JSONL without message keyword inference', () => {
   const record = normalizeLogRecord(JSON.stringify(sample))
   assert.equal(record.id, sample.id)

@@ -44,7 +44,7 @@ export function groupLogTracebacks(records: readonly LogRecord[]): LogRecordGrou
     const chain = tracebackChain.test(text.trimEnd())
     const summary = !/^\s/.test(record.message) && tracebackSummary.test(text)
     const fragment = isFragment(record)
-    const scope = scopeKey(record)
+    const scope: string = fragment && (active || starts || frame) ? scopeKey(record) : ''
     const continues = active && fragment && active.scope === scope && (
       starts ? active.chaining || (!active.hasFrames && !active.complete)
         : chain || !text.trim() || (!active.complete && (frame || /^[~^]+\s*$/.test(text) || /^\s/.test(record.message) || summary))

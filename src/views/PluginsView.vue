@@ -175,7 +175,7 @@ function activePluginTask(plugin: InstalledPlugin) {
   const task = pluginActivity(plugin.name)
   return task?.status === 'running' || task?.status === 'cancelling' ? task : undefined
 }
-function openPluginLogs(id = activeTasks.value.at(-1)?.id || activity.value?.id) {
+function openPluginLogs(id?: string) {
   logTaskId.value = id
   showLogs.value = true
 }
