@@ -306,6 +306,8 @@ jobs:
       - name: Generate managed update metadata
         if: needs.windows.result == 'success' || needs.macos.result == 'success' || needs.linux.result == 'success'
         run: python3 scripts/generate-update-metadata.py
+      - name: Select public packages and generate their checksums
+        run: python3 scripts/release-assets.py public artifacts release-public --version "$RELEASE_VERSION" --merge-published
       - name: Prepare reviewed release notes
         id: release_notes
         shell: bash
@@ -313,10 +315,8 @@ jobs:
           RELEASE_NOTES_OUTPUT: ${{ runner.temp }}/pymss-release-notes.md
           GH_TOKEN: ${{ github.token }}
         run: |
-          python3 scripts/generate-release-notes.py --include-published --allow-missing-summary --output "$RELEASE_NOTES_OUTPUT"
+          python3 scripts/generate-release-notes.py --include-published --checksums release-public/SHA256SUMS --allow-missing-summary --output "$RELEASE_NOTES_OUTPUT"
           echo "body_path=$RELEASE_NOTES_OUTPUT" >> "$GITHUB_OUTPUT"
-      - name: Select public packages and generate their checksums
-        run: python3 scripts/release-assets.py public artifacts release-public --version "$RELEASE_VERSION" --merge-published
       - name: Stage artifacts for mirror uploads
         id: stage_mirrors
         if: ${{ env.HF_TOKEN != '' || env.MODELSCOPE_API_TOKEN != '' }}

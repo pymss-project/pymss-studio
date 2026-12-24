@@ -34,6 +34,24 @@ class ReleaseNotesTests(unittest.TestCase):
         self.assertIn("https://www.modelscope.cn/models/pymss-project/pymss-studio-releases/resolve/master/1.2.3/" + name, rendered)
         self.assertNotIn("releases/download/v1.2.3/" + name, rendered)
         self.assertIn("No split downloads", rendered)
+        self.assertIn("https://github.com/pymss-project/pymss-studio/releases/download/v1.2.3/SHA256SUMS", rendered)
+        self.assertIn("Get-FileHash", rendered)
+
+    def test_previously_uploaded_package_cannot_silently_become_mirror_only(self):
+        name = "Pymss-Studio-1.2.3-windows-x64-rocm.7z"
+        (self.artifacts / name).write_bytes(b"a" * 1024)
+        with mock.patch.object(NOTES, "GITHUB_ASSET_LIMIT", 1024), self.assertRaisesRegex(ValueError, "new release version"):
+            NOTES.render_release_notes(self.artifacts, self.notes, "v1.2.3", published_assets={name})
+
+    def test_partial_release_requires_independent_checksums_for_old_downloads(self):
+        name = "Pymss-Studio-1.2.3-windows-x64-rocm.7z"
+        metadata = {"mirror-packages": {"names": [name]}}
+        with self.assertRaisesRegex(ValueError, "rebuild"):
+            NOTES.render_release_notes(self.artifacts, self.notes, "v1.2.3", published_metadata=metadata,
+                                       verified_packages=set())
+        rendered = NOTES.render_release_notes(self.artifacts, self.notes, "v1.2.3", published_metadata=metadata,
+                                              verified_packages={name})
+        self.assertIn(name, rendered)
 
     def test_download_instructions_are_generated_even_without_reviewed_notes(self):
         (self.notes / "1.2.3.md").unlink()

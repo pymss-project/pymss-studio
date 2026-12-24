@@ -184,8 +184,6 @@ def public_assets(source: Path, output: Path, version: str, *,
     validate_sizes(chosen)
     for path in all_packages:
         if path not in chosen:
-            if path.name in (previous_public or {}):
-                raise ValueError(f"A previously published GitHub package now exceeds its size limit: {path.name}. Publish a new release version.")
             print(f"Mirror-only package: {path.name} ({path.stat().st_size} bytes)")
     # Leave the complete inputs intact: updater metadata and signatures still
     # belong in the mirror version directory, even though GitHub stays concise.
@@ -204,8 +202,13 @@ def public_assets(source: Path, output: Path, version: str, *,
     for path in mirror_files:
         with path.open("rb") as data:
             digests[path.name] = hashlib.file_digest(data, "sha256").hexdigest()
-    public_digests = {**(previous_public or {}), **{path.name: digests[path.name] for path in output.iterdir()}}
+    # GitHub attests to all packages, including those too large to attach.
+    # Never import historical digests from the mirrors into this manifest.
+    public_digests = {**(previous_public or {}), **{path.name: digests[path.name] for path in all_packages}}
     mirror_digests = merge_mirror_checksums(digests, previous_mirrors or [])
+    for name in public_digests.keys() & mirror_digests.keys():
+        if public_digests[name] != mirror_digests[name]:
+            raise ValueError(f"Published mirrors disagree with GitHub for {name}; rebuild its platform before publishing")
     write_checksums(public_digests, output / "SHA256SUMS")
     write_checksums(mirror_digests, source / "SHA256SUMS")
     validate_sizes(list(output.iterdir()))

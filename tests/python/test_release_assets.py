@@ -86,7 +86,8 @@ class ReleaseAssetsTests(unittest.TestCase):
 
     def test_partial_republication_preserves_previous_platform_and_mirror_only_checksums(self):
         previous_public = {"Pymss-Studio-1.2.3-windows-x64-cpu.7z": "a" * 64}
-        previous_mirror = {**previous_public, "Pymss-Studio-1.2.3-windows-x64-rocm.7z": "b" * 64}
+        previous_public["Pymss-Studio-1.2.3-windows-x64-rocm.7z"] = "b" * 64
+        previous_mirror = previous_public.copy()
         previous_mirror[ASSETS.MACOS_REPAIR_MANIFEST] = "c" * 64
         self.file("Pymss-Studio-1.2.3-macos-arm64-mlx.dmg")
         self.file(ASSETS.MACOS_REPAIR_MANIFEST, b"new repair metadata")
@@ -95,7 +96,7 @@ class ReleaseAssetsTests(unittest.TestCase):
         public = ASSETS.read_checksums((self.output / "SHA256SUMS").read_bytes())
         mirrored = ASSETS.read_checksums((self.source / "SHA256SUMS").read_bytes())
         self.assertEqual(public["Pymss-Studio-1.2.3-windows-x64-cpu.7z"], "a" * 64)
-        self.assertNotIn("Pymss-Studio-1.2.3-windows-x64-rocm.7z", public)
+        self.assertEqual(public["Pymss-Studio-1.2.3-windows-x64-rocm.7z"], "b" * 64)
         self.assertEqual(mirrored["Pymss-Studio-1.2.3-windows-x64-rocm.7z"], "b" * 64)
         self.assertEqual(mirrored[ASSETS.MACOS_REPAIR_MANIFEST], hashlib.sha256(b"new repair metadata").hexdigest())
 
@@ -107,12 +108,24 @@ class ReleaseAssetsTests(unittest.TestCase):
         self.assertEqual(ASSETS.merge_mirror_checksums({"old.7z": "c" * 64},
                          [{"old.7z": "a" * 64}, {"old.7z": "b" * 64}]), {"old.7z": "c" * 64})
 
-    def test_previously_public_package_cannot_silently_become_mirror_only(self):
-        archive = self.file("Pymss-Studio-1.2.3-windows-x64-rocm.7z", b"a" * 1024)
-        with mock.patch.object(ASSETS, "ASSET_LIMIT", 1024), self.assertRaisesRegex(ValueError, "new release version"):
-            ASSETS.public_assets(self.source, self.output, "1.2.3", previous_public={archive.name: "b" * 64})
-        self.assertFalse(self.output.exists())
-        self.assertFalse((self.source / "SHA256SUMS").exists())
+    def test_mirrors_cannot_supply_or_override_github_checksums(self):
+        self.file("Pymss-Studio-1.2.3-linux-x64.AppImage")
+        trusted = "Pymss-Studio-1.2.3-windows-x64-rocm.7z"
+        untrusted = "Pymss-Studio-1.2.3-windows-x64-cuda.7z"
+        mirror = {trusted: "a" * 64, untrusted: "c" * 64}
+        ASSETS.public_assets(self.source, self.output, "1.2.3", previous_public={trusted: "a" * 64},
+                             previous_mirrors=[mirror, mirror.copy()])
+        public = ASSETS.read_checksums((self.output / "SHA256SUMS").read_bytes())
+        self.assertEqual(public[trusted], "a" * 64)
+        self.assertNotIn(untrusted, public)
+
+    def test_matching_mirrors_cannot_override_a_previous_github_digest(self):
+        self.file("Pymss-Studio-1.2.3-linux-x64.AppImage")
+        name = "Pymss-Studio-1.2.3-windows-x64-rocm.7z"
+        mirror = {name: "b" * 64}
+        with self.assertRaisesRegex(ValueError, "disagree with GitHub"):
+            ASSETS.public_assets(self.source, self.output, "1.2.3", previous_public={name: "a" * 64},
+                                 previous_mirrors=[mirror, mirror.copy()])
 
     def test_checksum_reader_rejects_corrupt_or_conflicting_manifests(self):
         self.assertEqual(ASSETS.read_checksums(b"a" * 64 + b"  package.7z\r\n"), {"package.7z": "a" * 64})
@@ -189,7 +202,8 @@ class ReleaseAssetsTests(unittest.TestCase):
         for package in (exact, large):
             self.assertFalse((self.output / package.name).exists())
             self.assertIn(package.name, (self.source / "SHA256SUMS").read_text())
-            self.assertNotIn(package.name, (self.output / "SHA256SUMS").read_text())
+            public = ASSETS.read_checksums((self.output / "SHA256SUMS").read_bytes())
+            self.assertEqual(public[package.name], hashlib.sha256(package.read_bytes()).hexdigest())
             self.assertEqual(package.stat().st_size, 1024 if package == exact else 1025)
         self.assertFalse(list(self.source.glob("*.001")))
 
@@ -237,6 +251,9 @@ class ReleaseAssetsTests(unittest.TestCase):
         self.assertEqual(publish["with"]["files"], "release-public/*")
         public = next(step for step in steps if step.get("name") == "Select public packages and generate their checksums")
         self.assertIn("--merge-published", public["run"])
+        notes = next(step for step in steps if step.get("id") == "release_notes")
+        self.assertLess(steps.index(public), steps.index(notes))
+        self.assertIn("--checksums release-public/SHA256SUMS", notes["run"])
         updater = steps[-1]
         self.assertEqual(updater["with"]["tag_name"], "updater")
         self.assertEqual(updater["with"]["files"], "artifacts/*-v*-*-update.json")

@@ -356,6 +356,62 @@ fn marker_cleanup_uses_quarantine_if_removing_the_marker_path_fails() {
 }
 
 #[cfg(windows)]
+#[test]
+fn cleanup_removes_only_the_helper_in_a_path_with_spaces_and_special_characters() {
+    let fixture = RecoveryFixture::new();
+    let directory = fixture.root.join("Program Files [更新] & Studio's");
+    let helper = directory.join(format!("{UPDATE_HELPER_PREFIX}-42-123.exe"));
+    let installed = directory.join("Pymss Studio.exe");
+    fixture.write(&helper, b"helper");
+    fixture.write(&installed, b"installed");
+    let mut process = Command::new("cmd.exe").args(["/D", "/C", "exit 0"]).spawn().unwrap();
+    let pid = process.id();
+    process.wait().unwrap();
+    assert!(spawn_helper_cleanup(&installed, pid).unwrap().is_none());
+    let mut cleanup = spawn_helper_cleanup(&helper, pid).unwrap().unwrap();
+    assert!(cleanup.wait().unwrap().success());
+    assert!(!helper.exists());
+    assert_eq!(fs::read(&installed).unwrap(), b"installed");
+}
+
+#[cfg(windows)]
+#[test]
+fn elevated_launcher_accepts_only_updates_and_recovery_for_its_own_installation() {
+    let fixture = RecoveryFixture::new();
+    for mut args in [
+        vec!["--apply-managed-update-elevated".into(), "42".into(), fixture.root.clone().into_os_string(),
+             "pending.zip".into(), "1.2.3".into(), "signature".into()],
+        vec!["--recover-managed-update-elevated".into(), "42".into(), fixture.root.clone().into_os_string(),
+             fixture.backup.clone().into_os_string()],
+    ] {
+        validate_elevated_request(&fixture.root, &args).unwrap();
+        assert!(validate_elevated_request(&fixture.root, &args[..2]).is_err());
+        args[2] = fixture.sandbox.clone().into_os_string();
+        assert!(validate_elevated_request(&fixture.root, &args).is_err());
+        args[2] = fixture.root.clone().into_os_string();
+        args[0] = "--launch-managed-update-elevated".into();
+        assert!(validate_elevated_request(&fixture.root, &args).is_err());
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn pinned_launcher_allows_copying_but_prevents_modification_until_handoff() {
+    let fixture = RecoveryFixture::new();
+    let image = fixture.root.join("Pymss Studio.exe");
+    let pin = pin_update_image(&image).unwrap();
+    assert_eq!(fs::read(&image).unwrap(), b"new-executable");
+    assert!(OpenOptions::new().write(true).open(&image).is_err());
+    assert!(fs::rename(&image, fixture.root.join("previous.exe")).is_err());
+    drop(pin);
+    fs::rename(&image, fixture.root.join("previous.exe")).unwrap();
+    let _running = pin_update_image(&std::env::current_exe().unwrap()).unwrap();
+    let protected = protected_helper_directory().unwrap();
+    assert!(protected.is_dir());
+    assert!(!protected.starts_with(std::env::temp_dir()));
+}
+
+#[cfg(windows)]
 fn deny_delete(path: &Path) -> fs::File {
     use std::os::windows::fs::OpenOptionsExt;
     // Preserve reads and writes; deny deletion/rename without changing ACLs or global state.

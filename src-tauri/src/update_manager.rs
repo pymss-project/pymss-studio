@@ -803,6 +803,18 @@ pub fn run_helper_from_args() -> Option<i32> {
     let mut args = std::env::args_os();
     let _ = args.next();
     let mode = args.next()?.to_string_lossy().to_string();
+    #[cfg(windows)]
+    if mode == "--launch-managed-update-elevated" {
+        // This is the installed executable. It must exit before the detached
+        // helper replaces it, and must never schedule its own deletion.
+        return Some(match launch_protected_helper(&args.collect::<Vec<_>>()) {
+            Ok(()) => 0,
+            Err(error) => {
+                crate::session_log::early("WARN", "update.diagnostic", &format!("Unable to start protected update helper: {error}"));
+                1
+            }
+        });
+    }
     let result = match mode.as_str() {
         "--apply-managed-update" | "--apply-managed-update-elevated" => {
             let pid = parse_pid(args.next())?;
@@ -1071,31 +1083,35 @@ fn stage_update(root: &Path, version: &str, signature: &str, bytes: &[u8]) -> Ap
 }
 
 fn spawn_helper(args: &[std::ffi::OsString], elevated: bool) -> AppResult<()> {
-    let helper = temp_path(UPDATE_HELPER_PREFIX, "exe");
-    let current_exe = std::env::current_exe()?;
-    if let Err(error) = fs::copy(&current_exe, &helper) {
+    if elevated {
+        return spawn_elevated_helper(args);
+    }
+    #[cfg(windows)]
+    if unsafe { windows::Win32::UI::Shell::IsUserAnAdmin() }.as_bool() {
+        return spawn_helper_copy(&protected_helper_directory()?, args);
+    }
+    match spawn_helper_copy(&std::env::temp_dir(), args) {
+        Err(AppError::Io(error)) if is_elevation_required(&error) => {
+            let elevated_args = elevated_helper_args(args).ok_or(error)?;
+            spawn_elevated_helper(&elevated_args)
+        }
+        result => result,
+    }
+}
+
+fn spawn_helper_copy(directory: &Path, args: &[std::ffi::OsString]) -> AppResult<()> {
+    let mut source = fs::File::open(std::env::current_exe()?)?;
+    let stamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
+    let helper = directory.join(format!("{UPDATE_HELPER_PREFIX}-{}-{stamp}.exe", std::process::id()));
+    let mut output = fs::File::create_new(&helper)?;
+    let copied = std::io::copy(&mut source, &mut output);
+    drop(output);
+    let result = copied.and_then(|_| Command::new(&helper).args(args).spawn());
+    if let Err(error) = result {
         let _ = fs::remove_file(&helper);
         return Err(error.into());
     }
-    let result = if elevated {
-        spawn_elevated_helper(&helper, args)
-    } else {
-        match Command::new(&helper).args(args).spawn() {
-            Ok(_) => Ok(()),
-            Err(error) if is_elevation_required(&error) => {
-                if let Some(elevated_args) = elevated_helper_args(args) {
-                    spawn_elevated_helper(&helper, &elevated_args)
-                } else {
-                    Err(error.into())
-                }
-            }
-            Err(error) => Err(error.into()),
-        }
-    };
-    if result.is_err() {
-        let _ = fs::remove_file(helper);
-    }
-    result
+    Ok(())
 }
 
 fn recover_interrupted_update(pid: u32, root: PathBuf, backup: PathBuf, elevated: bool) -> AppResult<()> {
@@ -1179,24 +1195,35 @@ fn append_helper_log(root: &Path, message: &str) {
     }
 }
 
-fn temp_path(prefix: &str, extension: &str) -> PathBuf {
-    let stamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    std::env::temp_dir().join(format!("{prefix}-{}-{stamp}.{extension}", std::process::id()))
-}
-
 #[cfg(windows)]
 fn schedule_helper_cleanup() {
     let Ok(helper) = std::env::current_exe() else {
         return;
     };
-    let escaped = helper.to_string_lossy().replace('"', "\"\"");
-    let _ = Command::new("cmd.exe")
-        .args(["/C", &format!("ping 127.0.0.1 -n 2 > nul & del /F /Q \"{escaped}\"")])
+    if let Err(error) = spawn_helper_cleanup(&helper, std::process::id()) {
+        crate::session_log::early("WARN", "update.diagnostic", &format!("Unable to schedule update helper cleanup: {error}"));
+    }
+}
+
+#[cfg(windows)]
+fn spawn_helper_cleanup(helper: &Path, pid: u32) -> std::io::Result<Option<std::process::Child>> {
+    if !helper.file_name().and_then(|name| name.to_str())
+        .is_some_and(|name| name.starts_with(UPDATE_HELPER_PREFIX) && name.ends_with(".exe"))
+    {
+        return Ok(None);
+    }
+    // The helper may already have exited by the time PowerShell starts.
+    // Pass its path as data so shell metacharacters and wildcards stay literal.
+    let timeout = MANAGED_UPDATE_PROCESS_WAIT_TIMEOUT.as_secs();
+    Command::new("powershell.exe")
+        .env("PYMSS_UPDATE_HELPER", helper)
+        .args(["-NoProfile", "-NonInteractive", "-Command", &format!(
+            "Wait-Process -Id {pid} -Timeout {timeout} -ErrorAction SilentlyContinue; \
+             [System.IO.File]::Delete($env:PYMSS_UPDATE_HELPER)"
+        )])
         .creation_flags(CREATE_NO_WINDOW)
-        .spawn();
+        .spawn()
+        .map(Some)
 }
 
 #[cfg(not(windows))]
@@ -1797,34 +1824,112 @@ fn app_root_is_writable(root: &Path) -> bool {
 }
 
 #[cfg(windows)]
-fn spawn_elevated_helper(helper: &Path, args: &[std::ffi::OsString]) -> AppResult<()> {
-    let arguments = args
-        .iter()
-        .map(|arg| quote_windows_arg(arg))
-        .collect::<Vec<_>>()
-        .join(" ");
-    let mut command = Command::new("powershell.exe");
-    command
-        .args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-Command",
-            &format!(
-                "$ErrorActionPreference = 'Stop'; $process = Start-Process -FilePath {} -ArgumentList {} -Verb RunAs -PassThru; if ($null -eq $process) {{ exit 1 }}",
-                quote_windows_arg(helper.as_os_str()),
-                quote_powershell_arg(&arguments),
-            ),
-        ])
-        .creation_flags(CREATE_NO_WINDOW);
-    let status = command.status()?;
-    if !status.success() {
-        return Err(AppError::Worker("Administrator permission is required to update this application directory".into()));
+fn protected_helper_directory() -> AppResult<PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+    use windows::Win32::System::Com::CoTaskMemFree;
+    use windows::Win32::UI::Shell::{SHGetKnownFolderPath, FOLDERID_ProgramFiles, KF_FLAG_DEFAULT};
+
+    // Use the system's protected folder even for custom and portable installs.
+    // The shell allocates this path with the COM allocator.
+    unsafe {
+        let raw = SHGetKnownFolderPath(&FOLDERID_ProgramFiles, KF_FLAG_DEFAULT, None)
+            .map_err(|error| AppError::Worker(format!("Unable to locate Program Files: {error}")))?;
+        let path = PathBuf::from(std::ffi::OsString::from_wide(raw.as_wide()));
+        CoTaskMemFree(Some(raw.0.cast()));
+        Ok(path)
+    }
+}
+
+#[cfg(windows)]
+fn launch_protected_helper(args: &[std::ffi::OsString]) -> AppResult<()> {
+    let root = current_app_root()?;
+    validate_elevated_request(&root, args)?;
+    spawn_helper_copy(&protected_helper_directory()?, args)
+}
+
+#[cfg(windows)]
+fn validate_elevated_request(root: &Path, args: &[std::ffi::OsString]) -> AppResult<()> {
+    let valid_mode = matches!(
+        (args.first().and_then(|mode| mode.to_str()), args.len()),
+        (Some("--apply-managed-update-elevated"), 6) | (Some("--recover-managed-update-elevated"), 4)
+    );
+    if !valid_mode || Path::new(&args[2]) != root || distribution_at(root).is_none() {
+        return Err(AppError::Worker("Invalid elevated update request for this installation".into()));
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn pin_update_image(executable: &Path) -> std::io::Result<fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
+    OpenOptions::new().read(true).share_mode(FILE_SHARE_READ).open(executable)
+}
+
+#[cfg(windows)]
+fn spawn_elevated_helper(args: &[std::ffi::OsString]) -> AppResult<()> {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use windows::core::{w, HSTRING, PCWSTR};
+    use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
+    use windows::Win32::UI::Shell::{
+        ShellExecuteExW, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW,
+    };
+    use windows_sys::Win32::Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT};
+    use windows_sys::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject};
+
+    // Only the running installation is eligible for RunAs. Pin it against
+    // writes and renames until the elevated launcher has started its copy.
+    let executable = std::env::current_exe()?;
+    let _image = pin_update_image(&executable)?;
+    let file = HSTRING::from(executable.as_os_str());
+    let directory = HSTRING::from(protected_helper_directory()?.as_os_str());
+    let arguments = args.iter().map(|arg| quote_windows_arg(arg)).collect::<Vec<_>>().join(" ");
+    let parameters = HSTRING::from(format!("--launch-managed-update-elevated {arguments}"));
+    let mut info = SHELLEXECUTEINFOW {
+        cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_NOASYNC | SEE_MASK_NOCLOSEPROCESS,
+        lpVerb: w!("runas"),
+        lpFile: PCWSTR(file.as_ptr()),
+        lpDirectory: PCWSTR(directory.as_ptr()),
+        lpParameters: PCWSTR(parameters.as_ptr()),
+        ..Default::default()
+    };
+    // The strings live through the synchronous shell call. Balance only our
+    // own COM initialization (the caller may already use a different apartment).
+    let launched = unsafe {
+        let initialized = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
+        let result = ShellExecuteExW(&mut info);
+        if initialized {
+            CoUninitialize();
+        }
+        result
+    };
+    launched.map_err(|error| AppError::Worker(format!(
+        "Administrator permission is required to update this application directory: {error}"
+    )))?;
+    if info.hProcess.is_invalid() {
+        return Err(AppError::Worker("Windows did not start the update launcher".into()));
+    }
+    // Wait only for the launcher. The detached helper waits for this app to exit.
+    let process = unsafe { OwnedHandle::from_raw_handle(info.hProcess.0) };
+    let mut code = 0;
+    let timeout = MANAGED_UPDATE_PROCESS_WAIT_TIMEOUT.as_millis() as u32;
+    match unsafe { WaitForSingleObject(process.as_raw_handle(), timeout) } {
+        WAIT_OBJECT_0 => {}
+        WAIT_TIMEOUT => return Err(AppError::Worker("Timed out starting the protected update helper".into())),
+        _ => return Err(std::io::Error::last_os_error().into()),
+    }
+    if unsafe { GetExitCodeProcess(process.as_raw_handle(), &mut code) } == 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    if code != 0 {
+        return Err(AppError::Worker("Unable to start the protected update helper".into()));
     }
     Ok(())
 }
 
 #[cfg(not(windows))]
-fn spawn_elevated_helper(_helper: &Path, _args: &[std::ffi::OsString]) -> AppResult<()> {
+fn spawn_elevated_helper(_args: &[std::ffi::OsString]) -> AppResult<()> {
     Err(AppError::Worker("This application directory requires elevated update permission".into()))
 }
 

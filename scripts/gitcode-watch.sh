@@ -6,7 +6,6 @@ set -uo pipefail
 
 GH_ORG="pymss-project"
 GC_ORG="pymss-project"
-GC_USER="${GITCODE_USER:-baicai-1145}"
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 MIRROR="$ROOT/.tmp/gitcode-mirror"
 REPOS="$ROOT/repos.txt"
@@ -23,7 +22,7 @@ if [ -z "${GITCODE_TOKEN:-}" ] && [ -f "$HOME/.config/pymss/gitcode.env" ]; then
   . "$HOME/.config/pymss/gitcode.env"
 fi
 [ -z "${GITCODE_TOKEN:-}" ] && { echo "[$(date '+%F %T')] FATAL: no token" >>"$LOG"; exit 1; }
-GC_URL="https://${GC_USER}:${GITCODE_TOKEN}@gitcode.com/${GC_ORG}"
+. "$(dirname "${BASH_SOURCE[0]}")/gitcode-auth.sh" || exit 1
 
 log() { echo "[$(date '+%F %T')] $*" >>"$LOG"; }
 
@@ -66,7 +65,7 @@ sync_one() {
   fi
   mirror_ok "$m" || { log_throttled "bad_$name" "[$name] 镜像不可用，跳过"; return; }
 
-  if timeout 900 git -C "$m" "${GOPTS[@]}" push --quiet --force --prune "${GC_URL}/${name}.git" \
+  if timeout 900 git -C "$m" "${GOPTS[@]}" "${GC_AUTH[@]}" push --quiet --force --prune "${GC_URL}/${name}.git" \
        'refs/heads/*:refs/heads/*' 'refs/tags/*:refs/tags/*' 2>>"$LOG"; then
     log "[$name] 同步完成 $(git -C "$m" rev-parse --short HEAD 2>/dev/null)"
   else

@@ -140,6 +140,7 @@ def render_release_notes(
     repository: str = DEFAULT_REPOSITORY,
     published_assets: set[str] | None = None,
     published_metadata: dict[str, dict] | None = None,
+    verified_packages: set[str] | None = None,
     allow_missing_summary: bool = False,
 ) -> str:
     version = release_version(tag)
@@ -161,10 +162,15 @@ def render_release_notes(
         for suffix, label in formats:
             name = f"Pymss-Studio-{version}-{slug}{suffix}"
             if name in assets:
+                if verified_packages is not None and name not in verified_packages:
+                    raise ValueError(f"Missing GitHub checksum for {name}; rebuild its platform before publishing")
                 path = artifacts / name
                 mirrored = (path.stat().st_size >= GITHUB_ASSET_LIMIT if path.is_file()
                             else name in mirror_only and name not in (published_assets or set()))
                 if mirrored:
+                    # Only the asset list distinguishes a previous upload from a mirror-only checksum.
+                    if name in (published_assets or set()):
+                        raise ValueError(f"A previously uploaded package now exceeds GitHub's size limit: {name}. Publish a new release version.")
                     links.append(label + ": " + " · ".join(
                         f"[{provider}]({root}/{quote(name, safe='')})" for provider, root in mirror_roots))
                 else:
@@ -205,6 +211,8 @@ def render_release_notes(
             "Intel Arc GPUs use the XPU runtime. On Linux, Settings can also use an existing Python environment with PyTorch installed, for devices such as Ascend, Moore Threads, Cambricon, Biren, Enflame, Hygon, Iluvatar and MetaX.", "",
             "达到 2 GiB 的完整包仅在 Hugging Face 和魔搭提供，GitHub 附件不包含这些包，无需下载分卷。",
             "Complete packages of 2 GiB or larger are available on Hugging Face and ModelScope instead of GitHub assets. No split downloads are required.", "",
+            f"安装前请将下载文件的 SHA-256 与 [GitHub 校验清单]({download_root}/SHA256SUMS) 中的同名记录核对。若不一致，请勿运行或解压。Windows 可在 PowerShell 中使用 `Get-FileHash -Algorithm SHA256 -LiteralPath '文件路径'`。",
+            f"Before installation, compare the file's SHA-256 with the matching entry in [SHA256SUMS on GitHub]({download_root}/SHA256SUMS). If it differs, do not run or extract the file. On Windows, use `Get-FileHash -Algorithm SHA256 -LiteralPath 'file path'` in PowerShell.", "",
             f"完整下载 / All downloads: [Hugging Face](https://huggingface.co/pymss-project/pymss-studio-releases/tree/main/{quote(version, safe='')}) · [魔搭 / ModelScope](https://www.modelscope.cn/models/pymss-project/pymss-studio-releases/tree/master/{quote(version, safe='')})", "",
             "首次安装请选择上表中的完整安装包；更新归档和签名文件不用于首次安装。",
             "For a first installation, use a complete package listed above. Update archives and signature files are not installers.",
@@ -232,6 +240,7 @@ if __name__ == "__main__":
     parser.add_argument("--notes-dir", type=Path, default=Path(".github/release-notes"))
     parser.add_argument("--repository", default=os.environ.get("GITHUB_REPOSITORY", DEFAULT_REPOSITORY))
     parser.add_argument("--include-published", action="store_true", help="Merge existing assets and update metadata for this tag")
+    parser.add_argument("--checksums", type=Path, help="Require a GitHub checksum for every linked package")
     parser.add_argument("--allow-missing-summary", action="store_true", help="Generate download instructions when reviewed notes are not available")
     parser.add_argument("--output", type=Path, required=True)
     arguments = parser.parse_args()
@@ -241,9 +250,14 @@ if __name__ == "__main__":
         published_assets, published_metadata = fetch_published_release(
             arguments.artifacts, tag, arguments.repository, os.environ.get("GH_TOKEN", ""),
         )
+    verified_packages = None
+    if arguments.checksums:
+        manifest = arguments.checksums.read_text(encoding="utf-8")
+        verified_packages = set(re.findall(r"^[0-9a-f]{64}  (.+)$", manifest, re.MULTILINE))
     notes = render_release_notes(
         arguments.artifacts, arguments.notes_dir, tag, repository=arguments.repository,
         published_assets=published_assets, published_metadata=published_metadata,
+        verified_packages=verified_packages,
         allow_missing_summary=arguments.allow_missing_summary,
     )
     arguments.output.parent.mkdir(parents=True, exist_ok=True)

@@ -8,7 +8,6 @@ set -uo pipefail
 
 GH_ORG="pymss-project"
 GC_ORG="pymss-project"
-GC_USER="${GITCODE_USER:-baicai-1145}"
 API="https://api.gitcode.com/api/v5"
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 MIRROR="$ROOT/.tmp/gitcode-mirror"
@@ -29,7 +28,7 @@ fi
 [ -z "${GITCODE_TOKEN:-}" ] && { echo "[$(date '+%F %T')] FATAL: GITCODE_TOKEN 未找到" >>"$LOG"; exit 1; }
 
 log() { echo "[$(date '+%F %T')] $*" >>"$LOG"; }
-GC_URL="https://${GC_USER}:${GITCODE_TOKEN}@gitcode.com/${GC_ORG}"
+. "$(dirname "${BASH_SOURCE[0]}")/gitcode-auth.sh" || exit 1
 
 exec 9>"$LOCK"
 flock -n 9 || { log "另一同步实例在运行，本轮跳过"; exit 0; }
@@ -58,19 +57,24 @@ retry() { # retry <次数> <初始退避秒> <命令...>
 mirror_ok() { [ -d "$1" ] && git -C "$1" rev-parse --git-dir >/dev/null 2>&1; }
 clone_m()   { timeout 900 git "${GOPTS[@]}" clone --quiet --mirror "$1" "$2"; }
 fetch_m()   { timeout 900 git -C "$1" "${GOPTS[@]}" remote update --prune; }
-push_m()    { timeout 900 git -C "$1" "${GOPTS[@]}" push --quiet --force --prune "$2" \
+push_m()    { timeout 900 git -C "$1" "${GOPTS[@]}" "${GC_AUTH[@]}" push --quiet --force --prune "$2" \
                 'refs/heads/*:refs/heads/*' 'refs/tags/*:refs/tags/*'; }
 
 names=$(curl -sL --max-time 30 "https://api.github.com/orgs/${GH_ORG}/repos?per_page=100" \
-  | python3 -c "import json,sys; [print(r['name']) for r in json.load(sys.stdin)]")
+  | python3 -c "import json,sys; [print(r['name']) for r in json.load(sys.stdin.buffer)]")
 [ -z "$names" ] && names=$(ls "$MIRROR" 2>/dev/null | sed 's/\.git$//')
 [ -z "$names" ] && { log "FATAL: 无法获取仓库列表"; exit 1; }
 
 fail=0
 for name in $names; do
+  name="${name%$'\r'}"
   m="$MIRROR/${name}.git"
   if mirror_ok "$m"; then
-    retry 3 10 fetch_m "$m" 2>>"$LOG" || log "[$name] fetch 失败（继续用本地镜像推送）"
+    if ! retry 3 10 fetch_m "$m" 2>>"$LOG"; then
+      log "[$name] fetch 失败，本轮跳过"
+      fail=1
+      continue
+    fi
   else
     rm -rf "$m"
     if retry 3 15 clone_m "https://github.com/${GH_ORG}/${name}.git" "$m" 2>>"$LOG"; then
