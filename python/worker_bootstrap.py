@@ -3501,11 +3501,10 @@ def cmd_update_runtime_core(payload: dict[str, Any]) -> int:
 
     def target_core_version(name: str, direct_key: str) -> str:
         actual = str(package_versions.get(name) or state.get(direct_key) or "").strip()
-        requirement_value = manifest.get("common", {}).get(name)
+        requirement = _runtime_requirement(name, manifest["common"][name])
         try:
-            requirement = _runtime_requirement(name, requirement_value)
             installed = actual if requirement.specifier.contains(Version(actual), prereleases=True) else ""
-        except Exception:
+        except ValueError:
             installed = ""
         if repair_dependencies:
             baseline = installed or _manifest_pinned_version(manifest, name)
@@ -3514,11 +3513,18 @@ def cmd_update_runtime_core(payload: dict[str, Any]) -> int:
                 baseline = str(max(lower)) if lower else ""
             if baseline:
                 return baseline
-        latest = _latest_pypi_version(name, channel)
+        latest = payload.get("targetPymssVersion") if mode == "update" else None
+        if not latest:
+            latest = _latest_pypi_version(name, channel)
         if not latest:
             raise RuntimeError(f"PyPI did not return a version for {name}")
+        requested = Version(latest)
+        if mode == "update" and not requirement.specifier.contains(requested, prereleases=True):
+            raise RuntimeProfileError(
+                "RUNTIME_CORE_VERSION_INCOMPATIBLE", f"{name}=={requested} does not satisfy {requirement.specifier}"
+            )
         # A synchronization or a stale package index must not downgrade an updated core.
-        return installed if installed and Version(installed) > Version(latest) else str(Version(latest))
+        return installed if installed and Version(installed) > requested else str(requested)
 
     try:
         previous_runtime = (plan.get("rollbackState") if plan else active.get("previousRuntime")) if mode == "rollback" else None
@@ -3541,7 +3547,8 @@ def cmd_update_runtime_core(payload: dict[str, Any]) -> int:
         target_pymss_version, target_pymss_core_version = targets["pymss"], targets["pymss-core"]
     except Exception as exc:
         from worker_protocol import emit_error
-        return emit_error("RUNTIME_CORE_UPDATE_FAILED", f"Failed to resolve runtime core versions: {exc}", task_id=task_id, recoverable=True)
+        code = exc.code if isinstance(exc, RuntimeProfileError) else "RUNTIME_CORE_UPDATE_FAILED"
+        return emit_error(code, f"Failed to resolve runtime core versions: {exc}", task_id=task_id, recoverable=True)
     overlay_backend_root = _runtime_overlay_root() / backend
     overlay_backend_root.mkdir(parents=True, exist_ok=True)
     log_path = overlay_backend_root / ("pymss-core-plan.log" if prepare_only else "pymss-core-update.log")
@@ -3575,32 +3582,27 @@ def cmd_update_runtime_core(payload: dict[str, Any]) -> int:
         base_probe = _probe_python_runtime(python_path, _backend_extra_names(manifest, backend))
     except Exception:
         base_probe = {}
-    torch_version = str(base_probe.get("torchVersion") or (state or {}).get("torchVersion") or "").strip()
-    if not torch_version:
-        from worker_protocol import emit_error
-        return emit_error("RUNTIME_CORE_UPDATE_FAILED", "Unable to determine the installed Torch version; refusing to update the runtime core.", task_id=task_id, recoverable=True)
-    # Older bundled state omitted Torch's version. Preserve the live base facts
-    # in both generations so a healthy previous core remains eligible for rollback.
-    runtime_facts = {
-        key: base_probe[key]
-        for key in ("pythonVersion", "torchBackend", "acceleratorAvailable")
-        if key in base_probe
-    }
-    runtime_facts["torchVersion"] = torch_version
-    frozen_accelerators = _probed_accelerator_versions({**base_probe, "torchVersion": torch_version})
-    try:
-        recorded_accelerators = recorded_accelerator_identity(state)
-        if recorded_accelerators:
-            verify_accelerator_versions(recorded_accelerators, frozen_accelerators)
-    except (ValueError, RuntimeError) as error:
-        from worker_protocol import emit_error
-        return emit_error("RUNTIME_CORE_UPDATE_FAILED", str(error), task_id=task_id, recoverable=True)
-    runtime_facts["resolvedAcceleratorPackages"] = frozen_accelerators
-    runtime_facts["acceleratorPackages"] = frozen_accelerators
     staging_generation: Path | None = None
     promoted_generation: Path | None = None
     overlay_committed = False
     try:
+        torch_version = str(base_probe.get("torchVersion") or (state or {}).get("torchVersion") or "").strip()
+        if not torch_version:
+            raise RuntimeError("Unable to determine the installed Torch version; refusing to update the runtime core.")
+        # Older bundled state omitted Torch's version. Preserve the live base facts
+        # in both generations so a healthy previous core remains eligible for rollback.
+        runtime_facts = {
+            key: base_probe[key]
+            for key in ("pythonVersion", "torchBackend", "acceleratorAvailable")
+            if key in base_probe
+        }
+        runtime_facts["torchVersion"] = torch_version
+        frozen_accelerators = _probed_accelerator_versions({**base_probe, "torchVersion": torch_version})
+        recorded_accelerators = recorded_accelerator_identity(state)
+        if recorded_accelerators:
+            verify_accelerator_versions(recorded_accelerators, frozen_accelerators)
+        runtime_facts["resolvedAcceleratorPackages"] = frozen_accelerators
+        runtime_facts["acceleratorPackages"] = frozen_accelerators
         if plan and (plan.get("torchVersion") != torch_version or plan.get("baseVersions") != base_probe.get("packageVersions")):
             raise ValueError("The base runtime changed. Prepare and confirm a new update plan.")
         if plan and plan.get("baseAcceleratorPackages", frozen_accelerators) != frozen_accelerators:
@@ -3658,13 +3660,6 @@ def cmd_update_runtime_core(payload: dict[str, Any]) -> int:
             target_pymss_version,
             target_pymss_core_version,
         )
-        if prepare_only and mode == "update":
-            requirement = _runtime_requirement("pymss", manifest["common"]["pymss"])
-            requirement.specifier &= SpecifierSet(f"<={targets['pymss']}")
-            installed = package_versions.get("pymss")
-            if installed:
-                requirement.specifier &= SpecifierSet(f">={installed}")
-            requirements[0] = str(requirement)
         if prepare_only:
             # Studio owns the parent scratch directory, including cleanup after a forced
             # worker exit. Plans never reclaim another operation's candidate generation.
@@ -3723,6 +3718,11 @@ def cmd_update_runtime_core(payload: dict[str, Any]) -> int:
                 if close_stdout:
                     close_stdout()
             if process.wait() != 0:
+                if stage == "resolve" and mode == "update":
+                    raise RuntimeProfileError(
+                        "RUNTIME_CORE_RESOLVE_FAILED",
+                        f"pip exited with code {process.returncode} while preparing pymss=={target_pymss_version}",
+                    )
                 raise RuntimeError(f"pip failed during {stage} with exit code {process.returncode}")
 
         stage = "resolve" if prepare_only else mode
@@ -3737,6 +3737,7 @@ def cmd_update_runtime_core(payload: dict[str, Any]) -> int:
         # Resolve against the immutable base, without --target (which ignores installed
         # packages). Install only the resulting delta into the new overlay afterwards.
         if prepare_only:
+            append_log("resolve", f"Requested pymss version: {target_pymss_version}")
             constraints = staging_generation / "base-constraints.txt"
             constraints.write_text(accelerator_constraints(frozen_accelerators), encoding="utf-8")
             report_path = staging_generation / "resolve-report.json"
@@ -3762,6 +3763,10 @@ def cmd_update_runtime_core(payload: dict[str, Any]) -> int:
             ]]
             if mode == "update" and package_versions.get("pymss") and Version(targets["pymss"]) <= Version(package_versions["pymss"]):
                 raise RuntimeError("No newer pymss version could be resolved from the selected package source. Check source availability and pip constraints before retrying.")
+            if mode == "update" and Version(targets["pymss"]) != Version(target_pymss_version):
+                raise RuntimeProfileError(
+                    "RUNTIME_CORE_RESOLVE_FAILED", f"Requested pymss=={target_pymss_version}, but resolved {targets['pymss']}"
+                )
             _save_core_update_plan({
                 "backend": backend, "pythonPath": str(python_path), "mode": mode,
                 "channel": channel, "mirror": mirror, "identity": identity,
@@ -3865,7 +3870,7 @@ def cmd_update_runtime_core(payload: dict[str, Any]) -> int:
         from worker_protocol import emit_error
         append_log("error", str(exc))
         return emit_error(
-            "RUNTIME_CORE_UPDATE_FAILED",
+            exc.code if isinstance(exc, RuntimeProfileError) else "RUNTIME_CORE_UPDATE_FAILED",
             str(exc),
             detail=f"详细更新日志：{log_path}",
             task_id=task_id,

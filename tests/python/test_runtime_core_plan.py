@@ -151,6 +151,52 @@ class CorePlanTests(unittest.TestCase):
         self.assertEqual(status, 0)
         self.assertIn("pymss[proxy]==2.1.4", commands[0])
 
+    def test_update_pins_the_displayed_version_without_another_release_lookup(self):
+        status, commands, *_ = self.case.run_update(
+            backend="cuda", manifest_value=fixture.current_core_manifest(),
+            installed_probe=probe("cuda", pymss="2.5.0", core="0.1.18"),
+            target_pymss_version="2.6.0", latest_versions={"pymss": "2.7.0"},
+            overlay_probe=probe("cuda", pymss="2.6.0", core="0.1.20"),
+            expected_resolution_cores=("pymss[proxy]==2.6.0",),
+            after_plan=lambda *_: worker._latest_pypi_version.assert_not_called(),
+        )
+        self.assertEqual(status, 0)
+        self.assertIn("pymss[proxy]==2.6.0", commands[0])
+        self.assertIn("pymss-core==0.1.20", commands[0])
+
+    def test_update_rejects_a_target_below_the_manifest_minimum_before_running_pip(self):
+        policy = manifest()
+        policy["common"]["pymss"] = "pymss[proxy]>=2.4.0"
+        for advertised in ("2.3.5", None):
+            with self.subTest(advertised=advertised):
+                resolve = mock.Mock()
+                status, commands, *_rest, events = self.case.run_update(
+                    manifest_value=policy, installed_probe=probe("cpu", pymss="2.3.0"),
+                    target_pymss_version=advertised, latest_versions={"pymss": "2.3.5"},
+                    overlay_probe=probe("cpu", pymss="2.3.5"), on_resolve=resolve,
+                )
+                resolve.assert_not_called()
+                self.assertNotEqual(status, 0)
+                self.assertEqual(commands, [])
+                self.assertFalse(any(event["type"] == "runtime_core_update_plan" for event in events))
+                failure = events[-1]["payload"]
+                self.assertEqual(failure["code"], "RUNTIME_CORE_VERSION_INCOMPATIBLE")
+                self.assertIn("2.3.5", failure["message"])
+                self.assertIn(">=2.4.0", failure["message"])
+
+    def test_intermediate_version_is_not_offered_as_the_requested_update(self):
+        status, commands, *_rest, events = self.case.run_update(
+            manifest_value=fixture.current_core_manifest(), latest_versions={"pymss": "2.6.0"},
+            installed_probe=probe("cpu", pymss="2.5.0", core="0.1.18"),
+            overlay_probe=probe("cpu", pymss="2.5.1", core="0.1.19"),
+        )
+        self.assertNotEqual(status, 0)
+        self.assertEqual(commands, [])
+        self.assertFalse(any(event["type"] == "runtime_core_update_plan" for event in events))
+        self.assertEqual(events[-1]["payload"]["code"], "RUNTIME_CORE_RESOLVE_FAILED")
+        self.assertIn("2.6.0", events[-1]["payload"]["message"])
+        self.assertIn("2.5.1", events[-1]["payload"]["message"])
+
     def test_dependency_sync_preserves_newer_core_without_querying_upstream(self):
         current = probe("cpu", pymss="2.2.0", core="0.2.0")
         def verify_no_query(plan, _active):
@@ -172,6 +218,7 @@ class CorePlanTests(unittest.TestCase):
         final = probe("cpu", pymss="2.2.0", core="0.1.7")
         status, commands, *_ = self.case.run_update(
             latest_versions={"pymss": "2.2.0"}, overlay_probe=final,
+            expected_resolution_cores=("pymss[proxy]==2.2.0",),
         )
         self.assertEqual(status, 0)
         self.assertIn("pymss[proxy]==2.2.0", commands[0])

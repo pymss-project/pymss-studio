@@ -24,6 +24,9 @@ class OfflineCoreUpdateTests(unittest.TestCase):
     def test_real_resolver_installs_the_confirmed_pair_and_dependency_then_restores_the_base(self):
         self.run_offline_update(bundled=False)
 
+    def test_missing_target_dependency_does_not_fall_back_to_an_intermediate_release(self):
+        self.run_offline_update(bundled=False, missing_dependency=True)
+
     def test_new_pymss_can_bind_an_older_core_than_the_studio_release_and_still_roll_back(self):
         self.run_offline_update(bundled=True, core_requirement="pymss-core==0.1.5", expected_core="0.1.5")
 
@@ -50,7 +53,8 @@ class OfflineCoreUpdateTests(unittest.TestCase):
         self.run_offline_update(bundled=True, pruned=True)
 
     def run_offline_update(self, *, bundled, pruned=False, replace_bundle=False, temporary_parent=None, apple_silicon=False,
-                           core_requirement="pymss-core>=0.1.7,<0.2", expected_core="0.1.7", repair_mismatched=False):
+                           core_requirement="pymss-core>=0.1.7,<0.2", expected_core="0.1.7", repair_mismatched=False,
+                           missing_dependency=False):
         root = Path(self.enterContext(tempfile.TemporaryDirectory(dir=temporary_parent)))
         backend = "mlx" if apple_silicon else "cpu"
         envs = root / "runtime-envs"
@@ -99,6 +103,8 @@ class OfflineCoreUpdateTests(unittest.TestCase):
         wheel("pymss-core", "0.1.6", ["torch>=2"])
         wheel("pymss-core", "0.1.5", ["torch>=2"])
         wheel("pymss", "2.2.0", [core_requirement, "new-audio-dependency>=1", "torch>=2"])
+        if missing_dependency:
+            wheel("pymss", "2.3.0", ["pymss-core==0.1.8", "torch>=2"])
         wheel("pymss-core", "0.1.7", ["torch>=2"])
         wheel("pymss-core", "0.2.0", ["torch>=2"])
         wheel("new-audio-dependency", "1.0")
@@ -268,6 +274,17 @@ class OfflineCoreUpdateTests(unittest.TestCase):
              contextlib.redirect_stdout(io.StringIO()) as output:
             payload = {"backend": backend, "pythonPath": str(python), "mirror": "pypi",
                        "mode": "repair" if repair_mismatched else "update", "taskId": "offline-pip"}
+            if missing_dependency:
+                before = active.read_bytes()
+                result = worker.cmd_update_runtime_core({**payload, "prepareOnly": True, "targetPymssVersion": "2.3.0"})
+                self.assertNotEqual(result, 0, output.getvalue())
+                failure = json.loads(output.getvalue().splitlines()[-1])["payload"]
+                self.assertEqual(failure["code"], "RUNTIME_CORE_RESOLVE_FAILED")
+                self.assertIn("2.3.0", failure["message"])
+                self.assertEqual(len(installs), 1)
+                self.assertIn("--dry-run", installs[0])
+                self.assertEqual(active.read_bytes(), before)
+                return
             self.assertEqual(worker.cmd_update_runtime_core({**payload, "prepareOnly": True}), 0, output.getvalue())
             if repair_mismatched:
                 latest.assert_not_called()

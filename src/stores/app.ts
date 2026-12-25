@@ -359,7 +359,7 @@ export const useAppStore = defineStore('app', () => {
   const externalRuntimeStage = ref('')
   const externalRuntimeMessage = ref('')
   const externalRuntimeError = ref<RuntimeOperationError | null>(null)
-  const externalRuntimeRequest = ref<{ pythonPath: string; initScript: string } | null>(null)
+  const externalRuntimeRequest = ref<{ pythonPath: string; initScript: string; targetPymssVersion?: string } | null>(null)
   const externalRuntimeProbes = ref(0)
   const externalRuntimeProbing = computed(() => externalRuntimeProbes.value > 0)
   const runtimeEnvSizes = ref<Record<string, number>>({})
@@ -814,10 +814,10 @@ export const useAppStore = defineStore('app', () => {
     }
   }
 
-  async function installExternalRuntime(pythonPath: string, initScript: string, mirror = 'auto', locale = '') {
+  async function installExternalRuntime(pythonPath: string, initScript: string, mirror = 'auto', locale = '', targetPymssVersion?: string) {
     const taskId = `external_runtime_${crypto.randomUUID()}`
     externalRuntimeTaskId.value = taskId
-    externalRuntimeRequest.value = { pythonPath, initScript }
+    externalRuntimeRequest.value = { pythonPath, initScript, targetPymssVersion }
     externalRuntimeStatus.value = 'running'
     externalRuntimeStage.value = ''
     externalRuntimeMessage.value = ''
@@ -825,6 +825,7 @@ export const useAppStore = defineStore('app', () => {
     try {
       await startRuntimeBackground('start_external_runtime_install', taskId, {
         taskId, pythonPath, ...(initScript ? { initScript } : {}), mirror, locale, channel: settings.updateChannel,
+        targetPymssVersion,
       }, 'external_runtime_installed')
     } catch (error) {
       if (externalRuntimeTaskId.value === taskId) {
@@ -1041,6 +1042,7 @@ export const useAppStore = defineStore('app', () => {
     runtimeCoreUpdateStage.value = ''
     void startRuntimeBackground('start_runtime_core_update', taskId, {
       taskId, backend, mirror, locale, ...target, channel: settings.updateChannel, prepareOnly: true,
+      targetPymssVersion: target.mode === 'update' ? runtimeCoreVersions.value?.packages?.pymss?.latestVersion : undefined,
     }, 'runtime_core_update_plan').catch(error => {
       const failure = runtimeOperationError(error)
       corePlanWaiters.delete(taskId)

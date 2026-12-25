@@ -642,6 +642,7 @@ def _public_registration(registration: dict[str, Any]) -> dict[str, Any]:
 
 
 def _install_external_runtime(payload: dict[str, Any]) -> int:
+    from pip._vendor.packaging.version import Version
     from worker_protocol import emit, emit_error
     from worker_runtime_profiles import accelerator_constraints, assert_no_accelerator_overlay, verify_accelerator_versions
 
@@ -680,6 +681,11 @@ def _install_external_runtime(payload: dict[str, Any]) -> int:
         finally:
             process.stdout.close()
         if process.wait() != 0:
+            if name == "resolve" and target_version:
+                raise ExternalRuntimeError(
+                    "RUNTIME_CORE_RESOLVE_FAILED",
+                    f"pip exited with code {process.returncode} while preparing pymss=={target_version}",
+                )
             raise RuntimeError(f"pip failed during {name} with exit code {process.returncode}")
 
     try:
@@ -698,10 +704,25 @@ def _install_external_runtime(payload: dict[str, Any]) -> int:
         base_versions = probe["packageVersions"]
         frozen = bootstrap._probed_accelerator_versions(probe)
         common = manifest["common"]
-        requirements = [f"{common['pymss']},>={MINIMUM_PYMSS}", str(common["pymss-core"]), *[
-            str(value) for name, value in common.items()
-            if name not in {"pymss", "pymss-core"} and not bootstrap._overlay_requirement_is_satisfied(str(value), base_versions.get(name))
-        ]]
+        pymss_requirement = f"{common['pymss']},>={MINIMUM_PYMSS}"
+        target_version = payload.get("targetPymssVersion")
+        if target_version:
+            requested = Version(target_version)
+            requirement = bootstrap._runtime_requirement("pymss", pymss_requirement)
+            if not requirement.specifier.contains(requested, prereleases=True):
+                raise ExternalRuntimeError(
+                    "RUNTIME_CORE_VERSION_INCOMPATIBLE", f"pymss=={requested} does not satisfy {requirement.specifier}"
+                )
+            if requested.is_prerelease and payload.get("channel") != "prerelease":
+                raise ExternalRuntimeError("RUNTIME_UPDATE_PLAN_STALE", "Check for updates again for the selected channel.")
+            target_version = str(requested)
+            requirements = bootstrap._overlay_requirements(manifest, EXTERNAL_BACKEND, base_versions, target_version, None)
+            append_log("resolve", f"Requested pymss version: {target_version}")
+        else:
+            requirements = [pymss_requirement, str(common["pymss-core"]), *[
+                str(value) for name, value in common.items()
+                if name not in {"pymss", "pymss-core"} and not bootstrap._overlay_requirement_is_satisfied(str(value), base_versions.get(name))
+            ]]
         overlays = overlay_root(root)
         overlays.mkdir(parents=True, exist_ok=True)
         for stale in overlays.glob(".*.staging"):
@@ -739,6 +760,10 @@ def _install_external_runtime(payload: dict[str, Any]) -> int:
 
         stage("verify")
         probed = bootstrap._probe_python_runtime(python_path, [], site_packages, environment=environment)
+        if target_version and probed.get("pymssVersion") != target_version:
+            raise ExternalRuntimeError(
+                "RUNTIME_CORE_RESOLVE_FAILED", f"Requested pymss=={target_version}, but found {probed.get('pymssVersion')}"
+            )
         manifest_ok, failures = bootstrap._manifest_versions_are_satisfied(probed, manifest, EXTERNAL_BACKEND)
         if not manifest_ok:
             raise RuntimeError("Runtime manifest verification failed: " + "; ".join(failures))

@@ -211,6 +211,25 @@ for (const platform of ['darwin', 'linux', 'win32']) {
   }
 }
 
+test('core errors open only the log for the failed operation', async () => {
+  const runtimeInfo = { logPath: 'previous-install.log' }
+  for (const [diagnostics, expected] of [
+    [{ planLogPath: 'pymss-core-plan.log' }, 'pymss-core-plan.log'],
+    [{ logPath: 'pymss-core-update.log' }, 'pymss-core-update.log'],
+    [{}, ''],
+  ]) {
+    const app = { runtimeInfo, runtimeCoreUpdateError: runtimeOperationError({ message: 'failed', ...diagnostics }) }
+    const runtimeCoreErrorLogPath = ref(componentComputed(settingsFile, 'runtimeCoreErrorLogPath', { app }))
+    assert.equal(runtimeCoreErrorLogPath.value, expected)
+    const calls = []
+    const openLog = componentFunction(settingsFile, 'openRuntimeCoreLog', {
+      runtimeCoreErrorLogPath, invoke: async (command, { path }) => calls.push([command, path]),
+    })
+    await openLog()
+    assert.deepEqual(calls, expected ? [['open_runtime_core_log', expected]] : [])
+  }
+})
+
 test('runtime version discovery is ready without a separate pymss-core release', () => {
   for (const loading of [false, true]) {
     const ready = componentComputed('../src/views/SettingsView.vue', 'runtimeCoreVersionCheckReady', {
@@ -353,6 +372,33 @@ test('registered environments use their own update support', () => {
   assert.equal(availability.value.count, 0)
   app.externalRuntimeSupported = true
   assert.equal(availability.value.count, 1)
+})
+
+test('external core updates and retries keep the displayed release while dependency sync stays unpinned', async () => {
+  const { app, env, availability } = updateState('external')
+  app.externalRuntimeSupported = true
+  env.pymssVersion = '2.5.1'
+  app.runtimeCoreVersions.packages.pymss = { currentVersion: '2.5.1', latestVersion: '2.6.0', updateAvailable: true }
+  const requests = []
+  app.installExternalRuntime = async (...args) => requests.push(args)
+  const update = componentFunction(settingsFile, 'updateExternalRuntime', {
+    app, availability, externalRuntimeTarget: ref({ pythonPath: env.pythonPath, initScript: '' }),
+    latestPymssVersion: ref('2.6.0'), runtimeBusy: ref(false), runtimeMirror: ref('auto'), currentLocale: ref('en'),
+  })
+  await update()
+  assert.equal(requests[0][4], '2.6.0')
+  app.externalRuntimeStatus = 'error'
+  app.externalRuntimeRequest = { targetPymssVersion: requests[0][4] }
+  const retry = componentFunction('../src/components/ExternalRuntimeDialog.vue', 'install', {
+    app, blocked: ref(false), step: ref(0), STEP_INSTALL: 2, pythonPath: ref(env.pythonPath),
+    requestedInitScript: ref(''), props: { mirror: 'pypi', locale: 'en' },
+  })
+  await retry()
+  assert.equal(requests[1][4], '2.6.0')
+  env.manifestVersion = '1'
+  app.runtimeCoreVersions.packages.pymss.updateAvailable = false
+  await update()
+  assert.equal(requests[2][4], undefined)
 })
 
 test('manual update details identify the required action and open the supplied release URL', async () => {

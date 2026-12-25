@@ -3347,6 +3347,39 @@ fn resolve_reveal_path(app: &AppHandle, path: &str) -> AppResult<PathBuf> {
         .join(target))
 }
 
+fn runtime_core_log_path(runtime_envs: &Path, path: &Path) -> AppResult<PathBuf> {
+    let overlays = runtime_envs.canonicalize()?.join(".overlays");
+    let log = path.canonicalize()?;
+    if log.parent().and_then(Path::parent) != Some(overlays.as_path())
+        || !matches!(log.file_name().and_then(|name| name.to_str()),
+            Some("pymss-core-plan.log" | "pymss-core-update.log"))
+        || !log.is_file()
+    {
+        return Err(AppError::Worker("Invalid runtime core log path".into()));
+    }
+    Ok(log)
+}
+
+#[tauri::command]
+pub async fn open_runtime_core_log(app: AppHandle, path: String) -> AppResult<()> {
+    let log = runtime_core_log_path(&storage::runtime_envs_dir(&app)?, Path::new(&path))?;
+    #[cfg(target_os = "windows")]
+    Command::new("notepad.exe").arg(log).spawn()?;
+    #[cfg(target_os = "macos")]
+    Command::new("open").arg("-t").arg(log).spawn()?;
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let mut command = Command::new("xdg-open");
+        #[cfg(target_os = "linux")]
+        crate::appimage_environment::clean_environment(
+            &mut command,
+            std::env::var_os("APPDIR").as_deref(),
+        );
+        command.arg(log).spawn()?;
+    }
+    Ok(())
+}
+
 #[tauri::command]
 pub async fn reveal_path(app: AppHandle, path: String) -> AppResult<()> {
     let resolved = resolve_reveal_path(&app, &path)?;
@@ -3764,6 +3797,23 @@ mod tests {
         assert!(other.exists());
         assert!(completed.exists());
         fs::remove_dir_all(&root).expect("remove export temp root");
+    }
+
+    #[test]
+    fn runtime_core_log_path_accepts_only_existing_core_logs_in_the_overlay() {
+        let root = tempfile::tempdir().unwrap();
+        let backend = root.path().join(".overlays/cuda");
+        fs::create_dir_all(&backend).unwrap();
+        for name in ["pymss-core-plan.log", "pymss-core-update.log"] {
+            let file = backend.join(name);
+            assert!(runtime_core_log_path(root.path(), &file).is_err());
+            fs::write(&file, "log").unwrap();
+            assert_eq!(runtime_core_log_path(root.path(), &file).unwrap(), file.canonicalize().unwrap());
+        }
+        for file in [backend.join("other.log"), root.path().join("pymss-core-plan.log")] {
+            fs::write(&file, "log").unwrap();
+            assert!(runtime_core_log_path(root.path(), &file).is_err());
+        }
     }
 
     #[test]

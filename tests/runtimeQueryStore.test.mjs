@@ -1287,11 +1287,13 @@ test('core planning releases the write queue for confirmation and apply forwards
     if (command === 'get_env_info' || command === 'runtime_core_versions') return {}
     throw new Error(`unexpected ${command}`)
   })
+  app.runtimeCoreVersions = { channel: 'stable', packages: { pymss: { latestVersion: '2.1.9' } } }
   const preparation = app.prepareRuntimeCoreUpdate('cpu', 'pypi', 'zh-CN', { mode: 'update' })
   await within(dispatched.promise, 'plan dispatch')
   const taskId = app.runtimeCoreUpdateTaskId
   assert.equal(app.runtimeCoreUpdateStatus, 'preparing')
   assert.equal(calls[0].args.payload.prepareOnly, true)
+  assert.equal(calls[0].args.payload.targetPymssVersion, '2.1.9')
   app.handleRuntimeEvent({ type: 'runtime_core_update_plan', taskId, payload: preparedCorePlan })
   const plan = await within(preparation, 'prepared plan result')
   assert.deepEqual(plan, preparedCorePlan)
@@ -1300,6 +1302,7 @@ test('core planning releases the write queue for confirmation and apply forwards
   const applyId = await app.updateRuntimeCore('cpu', 'pypi', 'zh-CN', { planId: plan.id, mode: plan.mode })
   const apply = calls.filter(call => call.command === 'start_runtime_core_update')[1]
   assert.equal(apply.args.payload.planId, plan.id)
+  assert.equal(apply.args.payload.targetPymssVersion, undefined)
   assert.equal(apply.args.payload.prepareOnly, undefined)
   app.handleRuntimeEvent({ type: 'runtime_core_update_finished', taskId: applyId, payload: {} })
   await within(app.checkRuntimeInfo(), 'post-activation queries')

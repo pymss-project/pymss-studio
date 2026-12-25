@@ -184,8 +184,9 @@ function backToSelect() {
 async function install() {
   if (blocked.value) return
   step.value = STEP_INSTALL
+  const version = app.externalRuntimeStatus === 'error' ? app.externalRuntimeRequest?.targetPymssVersion : undefined
   try {
-    await app.installExternalRuntime(pythonPath.value.trim(), requestedInitScript.value, props.mirror, props.locale)
+    await app.installExternalRuntime(pythonPath.value.trim(), requestedInitScript.value, props.mirror, props.locale, version)
   } catch {
     // The store records the failure, which this step displays.
   }

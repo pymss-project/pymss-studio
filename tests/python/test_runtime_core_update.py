@@ -190,6 +190,7 @@ class RuntimeOverlayUpdateTests(unittest.TestCase):
         platform="win32",
         bootstrap=False,
         latest_versions=None,
+        target_pymss_version=None,
         installed_probe=None,
         resolved_packages=None,
         prepare_only=False,
@@ -272,6 +273,7 @@ class RuntimeOverlayUpdateTests(unittest.TestCase):
                 "repairDependencies": repair,
                 "mode": mode,
                 "channel": channel,
+                "targetPymssVersion": target_pymss_version,
             }
             result = worker_bootstrap.cmd_update_runtime_core({**payload, "prepareOnly": True})
             if result == 0 and not prepare_only:
@@ -418,8 +420,12 @@ class RuntimeOverlayUpdateTests(unittest.TestCase):
         )
         self.assertNotEqual(result, 0)
         self.assertEqual(commands, [])
-        errors = [event["payload"]["message"] for event in events if event["type"] == "error"]
-        self.assertTrue(any("Base accelerator packages changed: mlx, mlx-metal" in message for message in errors))
+        failure = events[-1]["payload"]
+        self.assertIn("Base accelerator packages changed: mlx, mlx-metal", failure["message"])
+        plan_log = Path(failure["planLogPath"])
+        self.assertEqual(plan_log.name, "pymss-core-plan.log")
+        self.assertIn(failure["message"], plan_log.read_text(encoding="utf-8"))
+        self.assertNotIn("logPath", failure)
 
     def test_success_builds_overlay_without_torch_or_base_mutation(self):
         result, commands, _env, python, events = self.run_update("cuda")
@@ -470,8 +476,12 @@ class RuntimeOverlayUpdateTests(unittest.TestCase):
         result, _commands, env, _python, events = self.run_update(pip_status=1)
         self.assertNotEqual(result, 0)
         self.assertNotIn("overlayPath", json.loads(self.active.read_text(encoding="utf-8")))
-        self.assertTrue((self.envs / ".overlays" / "cpu" / "pymss-core-update.log").is_file())
-        self.assertEqual(events[-1]["payload"]["code"], "RUNTIME_CORE_UPDATE_FAILED")
+        failure = events[-1]["payload"]
+        self.assertEqual(failure["code"], "RUNTIME_CORE_UPDATE_FAILED")
+        update_log = Path(failure["logPath"])
+        self.assertEqual(update_log, self.envs / ".overlays" / "cpu" / "pymss-core-update.log")
+        self.assertIn(failure["message"], update_log.read_text(encoding="utf-8"))
+        self.assertNotIn("planLogPath", failure)
         self.assertTrue(env.is_dir())
 
     def test_failed_validation_does_not_activate_overlay(self):

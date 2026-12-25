@@ -398,6 +398,56 @@ class RegisteredRuntimeTests(unittest.TestCase):
             self.assertEqual(run.call_args.kwargs["timeout"], 180)
             self.assertEqual(caught.exception.code, code)
 
+    def test_core_update_requests_the_displayed_release_and_preserves_registration_on_resolution_failure(self):
+        self.python = Path(sys.executable)
+        previous = self.register()
+        self.activate()
+        active = self.active_file.read_bytes()
+        output = io.StringIO()
+        probe = {"pythonVersion": "3.12", "torchBackend": "cpu", "torchVersion": "2.7.1",
+                 "pipAvailable": True, "packageVersions": {}}
+        reason = "OSError: [Errno 28] No space left on device"
+        with (
+            mock.patch.object(external, "_inspect", return_value=({}, probe, "")),
+            mock.patch.object(external, "_index_arguments", return_value=[]),
+            mock.patch.object(subprocess, "Popen", return_value=mock.Mock(stdout=io.StringIO(reason), wait=lambda: 1, returncode=1)) as pip,
+            redirect_stdout(output),
+        ):
+            status = external._install_external_runtime({"pythonPath": str(self.python), "targetPymssVersion": "2.6.0"})
+        self.assertNotEqual(status, 0)
+        pip.assert_called_once()
+        self.assertIn("pymss[proxy]==2.6.0", pip.call_args.args[0])
+        failure = events(output)[-1]["payload"]
+        self.assertEqual(failure["code"], "RUNTIME_CORE_RESOLVE_FAILED")
+        self.assertIn(reason, Path(failure["logPath"]).read_text(encoding="utf-8"))
+        self.assertEqual(self.active_file.read_bytes(), active)
+        self.assertEqual(json.loads(external.registration_path(self.envs).read_text(encoding="utf-8")), previous)
+
+    def test_external_update_respects_the_runtime_minimum_and_stable_channel(self):
+        probe = {"pythonVersion": "3.12", "torchBackend": "cpu", "torchVersion": "2.7.1",
+                 "pipAvailable": True, "packageVersions": {}}
+        manifest = worker_bootstrap._manifest()
+        for minimum, version, expected_code in (
+            ("2.4.0", "2.4.0", "RUNTIME_CORE_VERSION_INCOMPATIBLE"),
+            ("2.6.0", "2.5.1", "RUNTIME_CORE_VERSION_INCOMPATIBLE"),
+            ("2.4.0", "2.7.0rc1", "RUNTIME_UPDATE_PLAN_STALE"),
+        ):
+            manifest["common"]["pymss"] = f"pymss[proxy]>={minimum}"
+            output = io.StringIO()
+            with (
+                self.subTest(version=version),
+                mock.patch.object(worker_bootstrap, "_manifest", return_value=manifest),
+                mock.patch.object(external, "_inspect", return_value=({}, probe, "")),
+                mock.patch.object(subprocess, "Popen") as pip,
+                redirect_stdout(output),
+            ):
+                status = external._install_external_runtime({
+                    "pythonPath": sys.executable, "targetPymssVersion": version, "channel": "stable",
+                })
+                self.assertNotEqual(status, 0)
+                pip.assert_not_called()
+                self.assertEqual(events(output)[-1]["payload"]["code"], expected_code)
+
     def test_install_verification_timeout_keeps_previous_registration_and_omits_script(self):
         previous = self.register()
         self.activate()

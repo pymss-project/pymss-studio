@@ -270,6 +270,7 @@ fn main() {
             commands::app_cmd::save_text_file_dialog,
             commands::app_cmd::prepare_model_dir_change,
             commands::app_cmd::reveal_path,
+            commands::app_cmd::open_runtime_core_log,
             commands::app_cmd::move_paths_to_trash,
             commands::app_cmd::respond_model_dir_migration_conflict,
             commands::app_cmd::confirm_model_dir_migration_switch,

@@ -22,9 +22,17 @@ for (const locale of ['zh-CN', 'en']) {
     assert.equal(runtimeErrorDetails(failure), `${failure.code}\n${failure.message}`)
   })
 
+  test(`${locale} distinguishes incompatible core versions from pip failures without guessing their cause`, () => {
+    const summary = runtimeErrorSummary({ code: 'RUNTIME_CORE_RESOLVE_FAILED' }, translate(locale))
+    assert.match(summary, locale === 'zh-CN' ? /日志/ : /log/i)
+    assert.doesNotMatch(summary, /软件源|网络|PyPI|package source|connection/i)
+    const incompatible = runtimeErrorSummary({ code: 'RUNTIME_CORE_VERSION_INCOMPATIBLE' }, translate(locale))
+    assert.match(incompatible, locale === 'zh-CN' ? /版本要求/ : /version requirements/i)
+  })
+
   test(`${locale} translates runtime state and cancellation codes`, () => {
     for (const code of ['RUNTIME_UPDATE_PLAN_INVALID', 'RUNTIME_UPDATE_PLAN_STALE', 'RUNTIME_CORE_UPDATE_INACTIVE', 'RUNTIME_NOT_INSTALLED', 'RUNTIME_BUSY', 'RUNTIME_PERMISSION_DENIED', 'TASK_CANCELLED',
-      'RUNTIME_PROFILE_DISABLED', 'RUNTIME_PREVIEW_ACCEPTANCE_REQUIRED', 'RUNTIME_PREVIOUS_EXISTS', 'RUNTIME_LOCK_UNAVAILABLE']) {
+      'RUNTIME_PROFILE_DISABLED', 'RUNTIME_PREVIEW_ACCEPTANCE_REQUIRED', 'RUNTIME_PREVIOUS_EXISTS', 'RUNTIME_LOCK_UNAVAILABLE', 'RUNTIME_CORE_RESOLVE_FAILED']) {
       const summary = runtimeErrorSummary({ code, message: 'raw worker error' }, translate(locale))
       assert.equal(typeof summary, 'string', code)
       assert.notEqual(summary, 'raw worker error')

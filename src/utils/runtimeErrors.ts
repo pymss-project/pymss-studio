@@ -19,6 +19,8 @@ export function runtimeOperationError(value: unknown): RuntimeOperationError {
 const SUMMARY_KEYS: Record<string, string> = {
   RUNTIME_MANIFEST_INCOMPATIBLE: 'settings.runtimeCoreManifestIncompatible',
   RUNTIME_CORE_UPDATE_INACTIVE: 'settings.runtimeCoreInactive',
+  RUNTIME_CORE_RESOLVE_FAILED: 'settings.runtimeCoreResolveFailed',
+  RUNTIME_CORE_VERSION_INCOMPATIBLE: 'settings.runtimeCoreVersionIncompatible',
   RUNTIME_NOT_INSTALLED: 'settings.runtimeCoreNotInstalled',
   RUNTIME_UPDATE_PLAN_INVALID: 'settings.runtimeCorePlanInvalid',
   RUNTIME_UPDATE_PLAN_STALE: 'settings.runtimeCorePlanInvalid',

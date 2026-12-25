@@ -357,6 +357,11 @@ const runtimeCoreActionPending = ref(false)
 const runtimeCoreUpdating = computed(() => app.runtimeCoreUpdateStatus === 'updating' || app.runtimeCoreUpdateStatus === 'preparing')
 const runtimeCoreErrorSummary = computed(() => runtimeErrorSummary(app.runtimeCoreUpdateError || app.runtimeCoreUpdateMessage, t))
 const runtimeCoreErrorDetails = computed(() => runtimeErrorDetails(app.runtimeCoreUpdateError || app.runtimeCoreUpdateMessage))
+const runtimeCoreErrorLogPath = computed(() => {
+  const diagnostics = app.runtimeCoreUpdateError?.diagnostics
+  const path = diagnostics?.planLogPath ?? diagnostics?.logPath
+  return typeof path === 'string' ? path : ''
+})
 // Runtime detection and install/switch/delete all access the runtime state, so only one may run at a time.
 const runtimeOperationBusy = computed(() => app.runtimeHardwareInventoryLoading || runtimeDetecting.value || runtimeInstalling.value || runtimeCoreUpdating.value || runtimeCoreActionPending.value
   || runtimeGpuRunning.value || runtimeMaintenanceRunning.value || runtimeMaintenancePreparing.value
@@ -836,8 +841,9 @@ async function cancelExternalRuntimeInstall() {
 async function updateExternalRuntime() {
   const target = externalRuntimeTarget.value
   if (!target || runtimeBusy.value) return
+  const version = availability.value.version ? latestPymssVersion.value : null
   try {
-    await app.installExternalRuntime(target.pythonPath, target.initScript, runtimeMirror.value, currentLocale.value)
+    await app.installExternalRuntime(target.pythonPath, target.initScript, runtimeMirror.value, currentLocale.value, version ?? undefined)
   } catch {
     // The store records the failure, which the environment card reports.
   }
@@ -1555,6 +1561,16 @@ async function revealPath(path: string) {
   }
 }
 
+async function openRuntimeCoreLog() {
+  const path = runtimeCoreErrorLogPath.value
+  if (!path) return
+  try {
+    await invoke('open_runtime_core_log', { path })
+  } catch (error) {
+    message.error(t('settings.runtimeCoreLogOpenFailed', { reason: error instanceof Error ? error.message : String(error) }))
+  }
+}
+
 async function changeModelDir() {
   if (hasActiveModelDirUsage.value) {
     message.warning(t('settings.modelDirChangeBlocked'))
@@ -1941,6 +1957,9 @@ onMounted(async () => {
             </div>
             <n-alert v-if="app.runtimeCoreUpdateStatus === 'error'" type="error" :bordered="false" class="update-module__alert">
               {{ runtimeCoreErrorSummary }}
+              <n-button v-if="runtimeCoreErrorLogPath" size="small" tertiary @click="openRuntimeCoreLog">
+                {{ t('settings.runtimeOpenInstallLog') }}
+              </n-button>
             </n-alert>
             <n-alert
               v-if="availability.external && app.externalRuntimeStatus === 'error' && app.externalRuntimeError?.code !== 'TASK_CANCELLED'"
@@ -1948,7 +1967,7 @@ onMounted(async () => {
               :bordered="false"
               class="update-module__alert"
             >
-              {{ t('settings.externalRuntime.installFailed') }}
+              {{ knownRuntimeErrorSummary(app.externalRuntimeError?.code || '', t) ?? t('settings.externalRuntime.installFailed') }}
               <n-button size="small" tertiary @click="openExternalRuntime()">{{ t('settings.externalRuntime.viewDetails') }}</n-button>
             </n-alert>
             <footer class="update-module__actions">
@@ -2726,11 +2745,11 @@ onMounted(async () => {
                   <summary>{{ t('settings.runtimeErrorDetails') }}</summary>
                   <pre>{{ runtimeCoreErrorDetails }}</pre>
                 </details>
-                <div class="runtime-install-error__actions">
+                <div v-if="runtimeCoreErrorLogPath || app.runtimeCoreUpdateError?.code === 'RUNTIME_MANIFEST_INCOMPATIBLE'" class="runtime-install-error__actions">
                   <n-button v-if="app.runtimeCoreUpdateError?.code === 'RUNTIME_MANIFEST_INCOMPATIBLE'" size="small" tertiary @click="selectSettingsSection('updates')">
                     {{ t('settings.runtimeCoreOpenAppUpdate') }}
                   </n-button>
-                  <n-button v-if="app.runtimeInfo?.logPath" size="small" tertiary @click="revealPath(app.runtimeInfo.logPath)">
+                  <n-button v-if="runtimeCoreErrorLogPath" size="small" tertiary @click="openRuntimeCoreLog">
                     {{ t('settings.runtimeOpenInstallLog') }}
                   </n-button>
                 </div>
