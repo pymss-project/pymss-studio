@@ -34,6 +34,7 @@ type ManagedAudio = {
   trackId: string
   sourceId: string
   sourcePath: string
+  sourceRevision: number
   audio: HTMLAudioElement | null
   metadataReady: boolean
   metadataPromise: Promise<void>
@@ -474,6 +475,7 @@ export function useEditorPlayback(options: PlaybackOptions) {
         clip.id,
         source.id,
         source.path,
+        editor.sourceAudioRevision(source.path),
         useScheduledAudio ? source.sampleRate : null,
         useScheduledAudio ? source.duration : null,
         source.channels,
@@ -503,7 +505,8 @@ export function useEditorPlayback(options: PlaybackOptions) {
 
   function ensureAudioEntry(track: EditorTrack, clip: EditorClip, source: EditorSource) {
     const cached = audioEntries.get(clip.id)
-    if (cached && cached.sourceId === source.id && cached.sourcePath === source.path) {
+    const sourceRevision = editor.sourceAudioRevision(source.path)
+    if (cached && cached.sourceId === source.id && cached.sourcePath === source.path && cached.sourceRevision === sourceRevision) {
       connectEntryAudioGraph(cached, source)
       return cached
     }
@@ -526,6 +529,7 @@ export function useEditorPlayback(options: PlaybackOptions) {
       trackId: track.id,
       sourceId: source.id,
       sourcePath: source.path,
+      sourceRevision,
       audio,
       fallbackUrl: fallbackUrl && fallbackUrl !== primaryUrl ? fallbackUrl : null,
       graphEnabled: undefined,
@@ -560,7 +564,7 @@ export function useEditorPlayback(options: PlaybackOptions) {
   function timelineEntries(): TimelineAudioClip[] {
     return activeClips().flatMap(({ track, clip, source }) => {
       const entry = ensureAudioEntry(track, clip, source)
-      return !entry.audio && entry.sourceNode ? [{ clip, source, output: entry.sourceNode }] : []
+      return !entry.audio && entry.sourceNode ? [{ clip, source, sourceRevision: entry.sourceRevision, output: entry.sourceNode }] : []
     })
   }
 

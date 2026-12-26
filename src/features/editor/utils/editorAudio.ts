@@ -85,10 +85,10 @@ const START_LEAD = 0.06
 const PREFETCH_SECONDS = 12
 const CACHE_BYTES = 64 * 1024 * 1024
 
-export type TimelineAudioClip = { clip: EditorClip; source: EditorSource; output: AudioNode }
+export type TimelineAudioClip = { clip: EditorClip; source: EditorSource; sourceRevision?: number; output: AudioNode }
 /** null is a successful EOF result; decoder and PCM validation failures reject. */
 export type PreviewChunkReader = (source: EditorSource, index: number, signal?: AbortSignal) => Promise<AudioBuffer | null>
-type Segment = { entry: TimelineAudioClip; index: number; start: number; end: number; offset: number }
+type Segment = { entry: TimelineAudioClip; sourceKey: string; key: string; index: number; start: number; end: number; offset: number }
 type Slice = { node: AudioBufferSourceNode; gain: GainNode; clipId: string; start: number; end: number }
 // null bytes means pending decoding; zero bytes means settled EOF.
 type CacheEntry = { promise: Promise<AudioBuffer | null>; bytes: number | null; controller: AbortController }
@@ -139,7 +139,7 @@ export class EditorTimelinePlayback {
     // foreground play/seek that is already waiting for decoding.
     if (this.cancelStart) return
     const segments = this.segments(entries, offset, Math.min(duration, offset + PREVIEW_CHUNK_SECONDS))
-    if (!this.running) this.cancelPending(new Set(segments.map(({ entry, index }) => this.key(entry.source, index))))
+    if (!this.running) this.cancelPending(new Set(segments.map(segment => segment.key)))
     await this.prepare(segments)
   }
 
@@ -150,7 +150,7 @@ export class EditorTimelinePlayback {
     this.setDuration(duration)
     const until = Math.min(this.duration, offset + PREVIEW_CHUNK_SECONDS)
     const segments = this.segments(entries, offset, until)
-    this.cancelPending(new Set(segments.map(({ entry, index }) => this.key(entry.source, index))))
+    this.cancelPending(new Set(segments.map(segment => segment.key)))
     const generation = this.generation
     this.entries = entries
     this.offset = offset
@@ -300,7 +300,8 @@ export class EditorTimelinePlayback {
       const snapshot = { ...entry, source }
       const clipStart = Math.round(clip.start * rate), clipOffset = Math.round(clip.offset * rate)
       let start = Math.max(fromFrame, clipStart)
-      const sourceEnd = Math.min(source.duration, this.sourceEnds.get(this.sourceKey(source)) ?? Infinity)
+      const sourceKey = JSON.stringify([source.path, source.sampleRate, source.channels, source.duration, entry.sourceRevision ?? 0])
+      const sourceEnd = Math.min(source.duration, this.sourceEnds.get(sourceKey) ?? Infinity)
       const end = Math.min(untilFrame, Math.round((clip.start + clip.duration) * rate),
         clipStart + Math.max(0, Math.round(sourceEnd * rate) - clipOffset))
       while (start < end) {
@@ -308,7 +309,7 @@ export class EditorTimelinePlayback {
         const index = Math.floor(mediaFrame / chunkFrames)
         const boundary = clipStart - clipOffset + (index + 1) * chunkFrames
         const segmentEnd = Math.min(end, boundary)
-        result.push({ entry: snapshot, index, start: start / rate, end: segmentEnd / rate,
+        result.push({ entry: snapshot, sourceKey, key: `${sourceKey}:${index}`, index, start: start / rate, end: segmentEnd / rate,
           offset: (mediaFrame - index * chunkFrames) / rate })
         start = segmentEnd
       }
@@ -316,17 +317,9 @@ export class EditorTimelinePlayback {
     return result
   }
 
-  // Duration separates a file replaced at the same path once its metadata is refreshed.
-  private sourceKey(source: EditorSource) {
-    return JSON.stringify([source.path, source.sampleRate, source.channels, source.duration])
-  }
-
-  private key(source: EditorSource, index: number) { return `${this.sourceKey(source)}:${index}` }
-
   private async prepare(segments: Segment[]) {
     const ready = new Map<string, AudioBuffer | null>()
-    await Promise.all(segments.map(async ({ entry: { source }, index }) => {
-      const key = this.key(source, index)
+    await Promise.all(segments.map(async ({ entry: { source }, sourceKey, key, index }) => {
       let cached = this.cache.get(key)
       if (!cached) {
         const controller = new AbortController()
@@ -339,7 +332,6 @@ export class EditorTimelinePlayback {
           created.bytes = buffer ? buffer.length * buffer.numberOfChannels * 4 : 0
           this.cacheBytes += created.bytes
           if (!buffer || buffer.duration < PREVIEW_CHUNK_SECONDS) {
-            const sourceKey = this.sourceKey(source)
             const end = index * PREVIEW_CHUNK_SECONDS + (buffer?.duration ?? 0)
             this.sourceEnds.set(sourceKey, Math.min(this.sourceEnds.get(sourceKey) ?? Infinity, end))
           }
@@ -366,8 +358,8 @@ export class EditorTimelinePlayback {
   private schedule(segments: Segment[], ready: Map<string, AudioBuffer | null>) {
     const clips = new Map(this.entries.map(entry => [entry.clip.id, entry.clip]))
     for (const segment of segments) {
-      const { entry, index, start, end, offset } = segment
-      const buffer = ready.get(this.key(entry.source, index))!
+      const { entry, key, start, end, offset } = segment
+      const buffer = ready.get(key)!
       if (!buffer) continue
       const rate = this.context.sampleRate
       const offsetFrames = Math.round(offset * rate)

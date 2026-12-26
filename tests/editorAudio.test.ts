@@ -300,6 +300,37 @@ test('a file replaced at the same path is decoded again once its duration change
   assert.equal(reads, 2)
 })
 
+test('same-format replacement forgets decoded audio and EOF only for the changed path', async t => {
+  const reads: string[] = []
+  const old = buffer(1), fresh = buffer()
+  const env = fixture(t, async source => {
+    reads.push(source.path)
+    return reads.length === 1 ? old : fresh
+  })
+  const song = env.entry('song'), other = env.entry('other')
+  await env.transport.start([song, other], 0, 3)
+  env.transport.pause()
+  song.sourceRevision = 1
+  await env.transport.start([song, other], 0, 3)
+  assert.deepEqual(reads, ['/song.flac', '/other.flac', '/song.flac'])
+  assert.equal(env.nodes[2].buffer, fresh)
+  assert.equal(env.nodes[2].starts[0][2], 3)
+})
+
+test('a replacement supersedes an in-flight decode with identical metadata', async t => {
+  const old = gate<AudioBuffer>(), fresh = buffer()
+  let reads = 0
+  const env = fixture(t, async () => ++reads === 1 ? old.promise : fresh)
+  const song = env.entry()
+  const initial = env.transport.start([song], 0, 3)
+  const replaced = env.transport.start([{ ...song, sourceRevision: 1 }], 0, 3)
+  old.resolve(buffer(1))
+  assert.equal(await initial, false)
+  assert.equal(await replaced, true)
+  assert.equal(env.nodes[0].buffer, fresh)
+  assert.equal(reads, 2)
+})
+
 test('replacing clip mix settings also updates chunks prepared after the edit', async t => {
   const env = fixture(t)
   const original = env.entry()

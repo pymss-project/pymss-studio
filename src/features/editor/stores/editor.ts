@@ -608,6 +608,17 @@ export const useEditorStore = defineStore('editor', () => {
   let lastHistoryMerge: { key: string; time: number } | null = null
   // Reimport can reuse an ID while an older waveform request is still running.
   const pendingPeaks = new Map<EditorSource, Promise<EditorSource | null>>()
+  // File contents can change without changing project metadata. Revisions are session-local.
+  const audioRevisions = ref(new Map<string, number>())
+  function sourceAudioRevision(path: string) {
+    return audioRevisions.value.get(normalizePathKey(path)) ?? 0
+  }
+
+  function invalidateSourceAudio(path: string) {
+    invalidateWaveformDetail(path)
+    audioRevisions.value.set(normalizePathKey(path), sourceAudioRevision(path) + 1)
+  }
+
   // Reserve the source while the picker is open, then its target while metadata is loading.
   const manualRelinks = new Map<EditorSource, string | null>()
   let pendingExport: PendingEditorExport | null = null
@@ -901,7 +912,10 @@ export const useEditorStore = defineStore('editor', () => {
       schedulePluginStateSave(host.project)
     }
   })
-  watch(() => session.value?.id, () => { clipClipboard.value = null }, { flush: 'sync' })
+  watch(() => session.value?.id, () => {
+    clipClipboard.value = null
+    audioRevisions.value.clear()
+  }, { flush: 'sync' })
   watch(() => session.value?.id, () => {
     pendingDialogMessage = null
     if (pluginSaveTimer) clearTimeout(pluginSaveTimer)
@@ -1330,16 +1344,27 @@ export const useEditorStore = defineStore('editor', () => {
       .every((value) => Number.isFinite(value) && value > 0))
   }
 
+  // Opening a project can still be probing the old file when the user reimports it.
+  function sourceReadGuard(source: EditorSource) {
+    const path = source.path
+    const revision = sourceAudioRevision(path)
+    return () => sourceMap.value.get(source.id) === source && source.path === path && sourceAudioRevision(path) === revision
+  }
+
   // `refresh` rebuilds through the worker, which reuses its cache only while the file is unchanged.
   async function ensurePeaks(sourceId: string, { refresh = false } = {}) {
     if (!session.value) return null
     const source = session.value.sources.find((item) => item.id === sourceId)
     if (!source || source.missing || (!refresh && hasRenderablePeaks(source))) return source || null
 
-    // A refresh follows a file replaced in place; its detailed peaks are stale too.
-    if (refresh) invalidateWaveformDetail(source.path)
+    if (refresh) {
+      invalidateSourceAudio(source.path)
+      pendingPeaks.delete(source)
+    }
+    const isCurrent = sourceReadGuard(source)
     if (!refresh) {
       const cachedPeaks = await loadPeaksFromCache(source.peaksPath, source.path)
+      if (!isCurrent()) return source
       if (cachedPeaks?.peaks.length && cachedPeaksMatchSource(source, cachedPeaks)) {
         source.peaks = cachedPeaks.peaks
         source.channelPeaks = cachedPeaks.channelPeaks
@@ -1359,22 +1384,20 @@ export const useEditorStore = defineStore('editor', () => {
             resolution: WAVEFORM_FULL_RESOLUTION,
           },
         })
-        if (!session.value || session.value.id !== projectId) return source
-        const current = session.value.sources.find((item) => item.id === sourceId)
-        if (current !== source) return source
-        current.peaks = result.peaks?.length ? result.peaks : [-1]
-        current.channelPeaks = result.channelPeaks || []
-        current.peaksPath = result.peaksPath
-        current.duration = Number(result.duration || current.duration)
-        current.sampleRate = Number(result.sampleRate || current.sampleRate)
-        current.channels = Number(result.channels || current.channels)
-        return current
+        if (!isCurrent()) return source
+        source.peaks = result.peaks?.length ? result.peaks : [-1]
+        source.channelPeaks = result.channelPeaks || []
+        source.peaksPath = result.peaksPath
+        source.duration = Number(result.duration || source.duration)
+        source.sampleRate = Number(result.sampleRate || source.sampleRate)
+        source.channels = Number(result.channels || source.channels)
+        return source
       } catch {
         return source
-      } finally {
-        pendingPeaks.delete(source)
       }
-    })()
+    })().finally(() => {
+      if (pendingPeaks.get(source) === task) pendingPeaks.delete(source)
+    })
     pendingPeaks.set(source, task)
     return task
   }
@@ -1423,8 +1446,9 @@ export const useEditorStore = defineStore('editor', () => {
         channels: source.channels,
         missing: Boolean(source.missing),
       }
+      const isCurrent = sourceReadGuard(source)
       const metadata = await getMetadata(source.path).catch(() => null)
-      if (!session.value || session.value.id !== projectId) return
+      if (!isCurrent()) return
       source.missing = !metadata
       if (metadata) {
         source.name = metadata.name || source.name
@@ -1466,8 +1490,9 @@ export const useEditorStore = defineStore('editor', () => {
         missing: Boolean(source.missing),
       }
 
+      const isCurrent = sourceReadGuard(source)
       const metadata = await getMetadata(source.path).catch(() => null)
-      if (!session.value || session.value.id !== projectId) return
+      if (!isCurrent()) return
 
       source.missing = !metadata
       if (source.missing) {
@@ -1477,6 +1502,7 @@ export const useEditorStore = defineStore('editor', () => {
         source.peaks = Array.isArray(source.peaks) ? source.peaks : []
       } else if (!hasPeaks(source.peaks)) {
         await ensurePeaks(source.id)
+        if (!isCurrent()) return
       }
 
       if (metadata) {
@@ -1508,8 +1534,9 @@ export const useEditorStore = defineStore('editor', () => {
     const sources = [...session.value.sources]
     await Promise.allSettled(sources.map(async (source) => {
       if (hasRenderablePeaks(source)) return
+      const isCurrent = sourceReadGuard(source)
       const cachedPeaks = await loadPeaksFromCache(source.peaksPath, source.path)
-      if (cachedPeaks?.peaks.length && cachedPeaksMatchSource(source, cachedPeaks) && session.value?.id === projectId) {
+      if (isCurrent() && cachedPeaks?.peaks.length && cachedPeaksMatchSource(source, cachedPeaks)) {
         source.peaks = cachedPeaks.peaks
         source.channelPeaks = cachedPeaks.channelPeaks
       }
@@ -1534,7 +1561,7 @@ export const useEditorStore = defineStore('editor', () => {
       const snapshot = undoStack.value[index]
       const removed = snapshot.sourceChange?.source
       if (removed?.role === 'reference' && normalizePathKey(removed.path) === pathKey) {
-        invalidateWaveformDetail(removed.path)
+        invalidateSourceAudio(removed.path)
         delete snapshot.sourceChange
         return removed.id
       }
@@ -1902,8 +1929,9 @@ export const useEditorStore = defineStore('editor', () => {
         throw new Error(String(i18n.global.t('editor.assetRelinkTooShort')))
       }
       // Relinking can replace a file in place or reuse a path viewed in a previous session.
-      if (entry.path !== linked.path) invalidateWaveformDetail(entry.path)
-      invalidateWaveformDetail(linked.path)
+      if (entry.path !== linked.path) invalidateSourceAudio(entry.path)
+      invalidateSourceAudio(linked.path)
+      pendingPeaks.delete(item)
       Object.assign(item, {
         path: linked.path,
         missing: false,
@@ -2638,6 +2666,7 @@ export const useEditorStore = defineStore('editor', () => {
     hydrateSessionSources,
     hydrateSessionSourcesInBackground,
     ensureSourceByPath,
+    sourceAudioRevision,
     addReferenceSourceByPath,
     addTrackFromSourceId,
     addEmptyTrack,

@@ -358,6 +358,78 @@ test('reimporting a replaced file refreshes cached and pending zoomed waveform b
   assert.deepEqual(detailBlock(source.path, 1), [[0.7]])
 })
 
+test('same-path refresh supersedes pending peaks and advances playback without changing project data', async t => {
+  const { editor } = environment(t)
+  let saved
+  const source = editor.session.sources[0]
+  const invoke = window.__TAURI_INTERNALS__.invoke
+  const old = Promise.withResolvers()
+  let reads = 0
+  window.__TAURI_INTERNALS__.invoke = async (command, args) => {
+    if (command === 'save_editor_project') saved = args.project
+    if (command === 'generate_waveform_peaks') return ++reads === 1 ? old.promise : { peaks: [0.8] }
+    return invoke(command, args)
+  }
+  const stale = editor.ensurePeaks(source.id, { refresh: true })
+  const revision = editor.sourceAudioRevision(source.path)
+  await editor.ensureSourceByPath(source.path)
+  old.resolve({ peaks: [0.1], duration: 1 })
+  await stale
+  await editor.ensurePeaks(source.id)
+  assert.ok(editor.sourceAudioRevision(source.path) > revision)
+  assert.equal(source.duration, 12)
+  assert.deepEqual(source.peaks, [0.8])
+  await editor.saveProject()
+  assert.equal('sourceRevision' in saved.sources[0], false)
+})
+
+for (const waitAt of ['metadata', 'peaks']) {
+  test(`opening a project cannot write stale ${waitAt} over a same-path reimport`, async t => {
+    const { editor } = environment(t)
+    const invoke = window.__TAURI_INTERNALS__.invoke
+    const started = Promise.withResolvers(), old = Promise.withResolvers()
+    const original = { name: 'Keys', duration: 12, sampleRate: 48000, channels: 1 }
+    const replacement = { ...original, duration: 4, sampleRate: 44100 }
+    let metadata = original, probes = 0, saved
+    window.__TAURI_INTERNALS__.invoke = async (command, args) => {
+      if (command === 'save_editor_project') saved = structuredClone(args.project.sources[0])
+      if (command === 'get_audio_metadata') {
+        if (++probes === 2 && waitAt === 'metadata') {
+          started.resolve()
+          return old.promise
+        }
+        return metadata
+      }
+      if (command === 'generate_waveform_peaks') {
+        if (metadata === original && waitAt === 'peaks') {
+          started.resolve()
+          return old.promise
+        }
+        return { ...metadata, peaks: [0.8] }
+      }
+      return invoke(command, args)
+    }
+    await editor.saveProject()
+    await editor.loadProject('project')
+    await started.promise
+    metadata = replacement
+    const source = await editor.ensureSourceByPath('keys.wav')
+    await editor.ensurePeaks(source.id)
+    await editor.flushSave()
+    assert.equal(saved.duration, 4)
+
+    old.resolve({ ...original, peaks: [0.2] })
+    await new Promise(resolve => setImmediate(resolve))
+    await editor.flushSave()
+    assert.deepEqual(source.peaks, [0.8])
+    assert.equal(source.duration, 4)
+    assert.equal(saved.duration, 4)
+    assert.equal(saved.sampleRate, 44100)
+    await editor.loadProject('project')
+    assert.equal(editor.session.sources[0].duration, 4)
+  })
+}
+
 test('a late waveform from a removed source cannot replace reimported metadata', async t => {
   const { editor } = environment(t)
   const source = editor.session.sources[0]
@@ -645,7 +717,10 @@ for (const samePath of [true, false]) {
     for (const path of paths) await requestDetailBlocks(path, [0])
     peak = 0.8
     await editor.relinkSource(source.id, target)
-    for (const path of paths) assert.equal(detailBlock(path, 0), undefined)
+    for (const path of paths) {
+      assert.equal(detailBlock(path, 0), undefined)
+      assert.ok(editor.sourceAudioRevision(path) > 0)
+    }
     await requestDetailBlocks(target, [0])
     assert.deepEqual(detailBlock(target, 0), [[0.8]])
   })
