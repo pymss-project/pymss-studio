@@ -307,6 +307,49 @@ test('a failed native save does not write to local storage or block the next sav
   assert.deepEqual(local.writes, [])
 })
 
+test('a failed recheck clears the obsolete offer and preserves the last successful check', async () => {
+  let unavailable = false
+  desktopStorage({ checkRequest: () => {
+    if (unavailable) throw Error('timeout')
+    return { ...offeredUpdate, releaseNotes: { en: ['notes'] }, manualInstallUrl: 'https://example.org' }
+  } })
+  const store = newStore()
+  await store.checkForUpdates(true)
+  const checked = store.lastCheckedAt
+  store.dialogVisible = true
+  unavailable = true
+  await assert.rejects(store.checkForUpdates(true), /timeout/)
+  assert.equal(store.lastCheckedAt, checked)
+  assert.equal(store.status, 'failed')
+  assert.equal(store.hasUpdate, false)
+  assert.equal(store.latestVersion, '')
+  assert.deepEqual(store.releaseNotes, {})
+  assert.equal(store.canRetryDownload, false)
+  await assert.rejects(store.downloadAndInstall(), /not available/)
+  unavailable = false
+  await store.checkForUpdates(true)
+  assert.equal(store.hasUpdate, true)
+})
+
+for (const code of ['UPDATE_NO_LONGER_AVAILABLE', 'UPDATE_TARGET_CHANGED']) {
+  test(`${code} clears the stale version before installation`, async () => {
+    const storage = desktopStorage({ installError: new Error(`worker error: ${code}: metadata changed`) })
+    const store = newStore()
+    await store.checkForUpdates(true)
+    store.dialogVisible = true
+    assert.equal(await store.downloadAndInstall(), false)
+    assert.equal(store.status, code === 'UPDATE_TARGET_CHANGED' ? 'failed' : 'idle')
+    assert.equal(store.error, code === 'UPDATE_TARGET_CHANGED' ? 'settings.updateTargetChanged' : '')
+    assert.equal(store.hasUpdate, false)
+    assert.equal(store.installFailed, false)
+    assert.equal(store.canRetryDownload, false)
+    assert.equal(store.isInstallOverlayVisible, false)
+    assert.equal(store.dialogVisible, true)
+    await store.checkForUpdates(true)
+    assert.equal(storage.commands.filter(command => command === 'start_managed_update').length, 1)
+  })
+}
+
 test('legacy reminders stay silent and do not change a release into a downloaded update', async () => {
   const storage = desktopStorage()
   for (let launch = 0; launch < 2; launch++) {

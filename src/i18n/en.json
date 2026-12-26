@@ -1270,6 +1270,7 @@
     "updateInstallFailed": "Update installation failed",
     "updateAvailable": "Update available",
     "updateCheckFailed": "Update check failed",
+    "updateTargetChanged": "The available version has changed. Check for updates again and confirm the version before downloading.",
     "updateCheckIncomplete": "The update status could not be confirmed. Check the network, update channel, and download source, then retry.",
     "updateDistributionUnsupported": "This installation is missing the distribution marker required for automatic updates. Download an installer from the release page.",
     "updateNeverChecked": "Never checked",

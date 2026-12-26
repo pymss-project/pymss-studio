@@ -284,6 +284,21 @@ test('the overview requires a successful check of both installed versions', () =
   assert.notEqual(summary().tone, 'success')
 })
 
+test('a failed software recheck leaves only the independent core upgrade in the sidebar', () => {
+  const { app, updates, availability } = updateState()
+  updates.hasUpdate = true
+  assert.equal(availability.value.count, 2)
+  updates.hasUpdate = false
+  updates.status = 'failed'
+  const scope = {
+    updates, availability, app, checkingUpdates: ref(false), runtimeDetecting: ref(false),
+    runtimeCoreUpdating: ref(false), externalRuntimeInstalling: ref(false), t: key => key,
+  }
+  assert.equal(availability.value.count, 1)
+  assert.equal(componentComputed('../src/components/SideNav.vue', 'updateHint', scope), 'settings.coreUpdateHint')
+  assert.equal(componentComputed(settingsFile, 'updateOverview', scope).title, 'settings.coreUpdateHint')
+})
+
 test('the sidebar and overview distinguish dependency sync from a new core version', () => {
   const { app, env, updates, availability } = updateState()
   const scope = {
@@ -405,7 +420,7 @@ test('manual update details identify the required action and open the supplied r
   const file = '../src/components/UpdateDialog.vue'
   const opened = []
   const scope = {
-    updates: { requiresManualInstall: true, manualInstallUrl: 'https://example.com/releases/v0.1.7' },
+    updates: { hasUpdate: true, requiresManualInstall: true, manualInstallUrl: 'https://example.com/releases/v0.1.7' },
     downloaded: ref(false), downloading: ref(false), error: ref(''), t: key => key,
     open: async url => opened.push(url),
   }
@@ -414,6 +429,13 @@ test('manual update details identify the required action and open the supplied r
   assert.deepEqual(opened, [scope.updates.manualInstallUrl])
   scope.updates.requiresManualInstall = false
   assert.equal(componentComputed(file, 'title', scope), 'settings.updateAvailable')
+  scope.updates.hasUpdate = false
+  scope.updates.status = 'failed'
+  assert.equal(componentComputed(file, 'title', scope), 'settings.updateCheckFailed')
+  assert.equal(componentComputed(file, 'statusTone', scope), 'error')
+  scope.updates.status = 'idle'
+  assert.equal(componentComputed(file, 'statusTone', scope), 'info')
+  assert.equal(componentComputed(file, 'title', scope), 'settings.updateCurrent')
 })
 
 test('update discovery stays silent and the side navigation targets the update section', () => {

@@ -1270,6 +1270,7 @@
     "updateInstallFailed": "更新安装失败",
     "updateAvailable": "发现新版本",
     "updateCheckFailed": "检查更新失败",
+    "updateTargetChanged": "可用版本已变化。请重新检查更新，确认版本后再下载。",
     "updateCheckIncomplete": "无法确认更新状态。请检查网络、更新通道和下载源后重试。",
     "updateDistributionUnsupported": "当前安装缺少自动更新所需的发行标记，请从发行页面下载安装包。",
     "updateNeverChecked": "从未检查",

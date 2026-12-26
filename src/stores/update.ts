@@ -292,7 +292,7 @@ export const useUpdateStore = defineStore('update', () => {
 
   async function checkForUpdates(manual = false) {
     if (!isMainTaskOwner()) return null
-    if (installInFlight || isInstallingUpdate.value) return availableUpdate.value
+    if (installInFlight || isInstallingUpdate.value || status.value === 'downloaded') return availableUpdate.value
     if (restartRequired.value) return availableUpdate.value
     const app = useAppStore()
     const settings = useSettingsStore()
@@ -342,6 +342,7 @@ export const useUpdateStore = defineStore('update', () => {
         } catch (err) {
           if (restartRequired.value) return availableUpdate.value
           const detail = err instanceof Error ? err.message : String(err)
+          resetResult()
           const hint = detail.includes('UPDATE_DISTRIBUTION_UNSUPPORTED')
             ? i18n.global.t('settings.updateDistributionUnsupported')
             : metadataCheckFailure.test(detail)
@@ -487,6 +488,14 @@ export const useUpdateStore = defineStore('update', () => {
       return await retryUpdateExit()
     } catch (err) {
       const detail = err instanceof Error ? err.message : String(err)
+      if (!repair && /UPDATE_(NO_LONGER_AVAILABLE|TARGET_CHANGED):/.test(detail)) {
+        resetResult()
+        const changed = detail.includes('UPDATE_TARGET_CHANGED:')
+        status.value = changed ? 'failed' : 'idle'
+        error.value = changed ? String(i18n.global.t('settings.updateTargetChanged')) : ''
+        if (!changed) lastCheckedAt.value = new Date().toISOString()
+        return false
+      }
       const verificationFailed = /MACOS_UPDATE_SIGNATURE_INVALID:|signature verification failed|invalid signature|signature is invalid/i.test(detail)
       // The updater rechecks release metadata before selecting an archive source.
       const checkFailed = !repair && metadataCheckFailure.test(detail)

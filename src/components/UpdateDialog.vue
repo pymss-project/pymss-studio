@@ -16,22 +16,33 @@ let readyNotification: NotificationReactive | undefined
 const downloading = computed(() => updates.status === 'downloading')
 const downloaded = computed(() => updates.status === 'downloaded')
 // Installation progress and failures are shown by the blocking installation dialog.
-const visible = computed(() => updates.dialogVisible && !updates.isInstallOverlayVisible && Boolean(updates.availableUpdate))
+const visible = computed(() => updates.dialogVisible && !updates.isInstallOverlayVisible)
 const language = computed(() => locale.value.startsWith('zh') ? 'zh-CN' : 'en')
 const highlights = computed(() => updates.releaseNotes[language.value] || [])
 const upgradeNotes = computed(() => updates.upgradeNotes[language.value] || [])
 const title = computed(() => {
+  if (updates.status === 'checking') return t('settings.updateChecking')
+  if (!updates.hasUpdate) return t(updates.status === 'failed' ? 'settings.updateCheckFailed' : 'settings.updateCurrent')
   if (updates.requiresManualInstall) return t('settings.updateManualInstallTitle')
   if (downloaded.value) return t('settings.updateReady')
   return t(downloading.value ? 'settings.updateDownloading' : 'settings.updateAvailable')
 })
-const statusTone = computed(() => downloaded.value ? 'success' : 'info')
+const statusTone = computed(() => {
+  if (!updates.hasUpdate && updates.status === 'failed') return 'error'
+  return downloaded.value ? 'success' : 'info'
+})
 const progressLabel = computed(() => {
   if (updates.downloadTotalBytes <= 0) return formatBytes(updates.downloadDownloadedBytes)
   return `${formatBytes(updates.downloadDownloadedBytes)} / ${formatBytes(updates.downloadTotalBytes)}`
 })
 const speedLabel = computed(() => updates.downloadSpeedBytesPerSecond > 0 ? `${formatBytes(updates.downloadSpeedBytesPerSecond)}/s` : '')
-const notice = computed(() => error.value || (downloaded.value ? updates.installationBlockedReason : ''))
+const notice = computed(() => !updates.hasUpdate ? updates.error : error.value || (downloaded.value ? updates.installationBlockedReason : ''))
+
+async function recheck() {
+  error.value = ''
+  try { await updates.checkForUpdates(true) }
+  catch { /* The store provides the localized check error. */ }
+}
 
 function report(cause: unknown) {
   error.value = cause instanceof Error ? cause.message : String(cause)
@@ -100,7 +111,7 @@ onBeforeUnmount(closeReadyNotification)
       <header class="update-dialog__head">
         <div class="update-dialog__head-main">
           <div class="update-dialog__version">
-            <strong>v{{ updates.latestVersion }}</strong>
+            <strong v-if="updates.latestVersion">v{{ updates.latestVersion }}</strong>
             <span class="update-dialog__pill" :class="`update-dialog__pill--${statusTone}`">
               <span class="update-dialog__pill-dot" aria-hidden="true" />
               {{ title }}
@@ -139,7 +150,7 @@ onBeforeUnmount(closeReadyNotification)
           </ul>
         </details>
       </section>
-      <button v-else-if="!updates.requiresManualInstall" type="button" class="update-dialog__full-link" @click="openReleasePage">
+      <button v-else-if="updates.hasUpdate && !updates.requiresManualInstall" type="button" class="update-dialog__full-link" @click="openReleasePage">
         <span>{{ t('settings.updateFullNotes') }}</span>
         <n-icon :component="OpenOutline" size="12" />
       </button>
@@ -178,11 +189,14 @@ onBeforeUnmount(closeReadyNotification)
           <n-button v-else-if="downloading" secondary @click="hide">{{ t('settings.updateDownloadInBackground') }}</n-button>
           <template v-else>
             <n-button secondary @click="hide">{{ t('common.close') }}</n-button>
-            <n-button v-if="updates.requiresManualInstall" type="primary" @click="openReleasePage">
+            <n-button v-if="!updates.hasUpdate" type="primary" :loading="updates.status === 'checking'" @click="recheck">
+              {{ t('settings.checkForUpdates') }}
+            </n-button>
+            <n-button v-else-if="updates.requiresManualInstall" type="primary" @click="openReleasePage">
               <template #icon><n-icon :component="OpenOutline" /></template>
               {{ t('settings.updateOpenRelease') }}
             </n-button>
-            <n-button v-else type="primary" @click="download">
+            <n-button v-else type="primary" :disabled="updates.isBusy" @click="download">
               <template #icon><n-icon :component="CloudDownloadOutline" /></template>
               {{ t('settings.updateDownload') }}
             </n-button>
@@ -265,6 +279,12 @@ onBeforeUnmount(closeReadyNotification)
 
 :global(.dark-theme .update-dialog__pill--info) {
   color: var(--primary-strong);
+}
+
+.update-dialog__pill--error {
+  color: var(--danger);
+  background: color-mix(in srgb, var(--danger) 13%, var(--surface-2));
+  border: 1px solid color-mix(in srgb, var(--danger) 28%, transparent);
 }
 
 .update-dialog__pill--success {

@@ -481,6 +481,13 @@ fn ensure_update_idle(state: &AppState, additional_windows: bool) -> AppResult<(
     Ok(())
 }
 
+fn require_expected_version(available: &str, expected: &str) -> AppResult<()> {
+    if available != expected {
+        return Err(AppError::Worker("UPDATE_TARGET_CHANGED: Check the new version before installing.".into()));
+    }
+    Ok(())
+}
+
 pub async fn start(
     app: &AppHandle,
     channel: UpdateChannel,
@@ -493,16 +500,14 @@ pub async fn start(
     }
     let Some(checked) = check_sources(app, channel, endpoint_override, source).await?
     else {
-        return Err(AppError::Worker("No newer managed update is available".into()));
+        return Err(AppError::Worker("UPDATE_NO_LONGER_AVAILABLE: No newer managed update is available".into()));
     };
     let update = checked.update;
+    require_expected_version(&update.version, &expected_version)?;
     if update_requires_manual_install(&update.raw_json) {
         return Err(AppError::Worker(
             update_manual_install_message(&update.raw_json),
         ));
-    }
-    if update.version != expected_version {
-        return Err(AppError::Worker("The available update changed. Check for updates again before installing.".into()));
     }
     #[cfg(target_os = "macos")]
     {
@@ -2100,6 +2105,13 @@ mod recovery_tests;
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn installation_requires_the_version_confirmed_by_the_user() {
+        assert!(super::require_expected_version("1.2.0", "1.2.0").is_ok());
+        let error = super::require_expected_version("1.3.0", "1.2.0").unwrap_err();
+        assert!(error.to_string().contains("UPDATE_TARGET_CHANGED:"));
+    }
+
     #[test]
     fn a_downloaded_update_waits_for_one_install_request() {
         let mut request = super::register_pending_install().unwrap();
