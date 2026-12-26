@@ -2615,6 +2615,31 @@ async fn await_runtime_cancel_completion(
     Ok(())
 }
 
+fn take_task_cancellation(state: &AppState, task_id: &str) -> Option<(crate::state::SharedChild, Vec<String>)> {
+    let mut tasks = state.tasks.lock().ok()?;
+    let terminal = state.terminal_tasks.lock().ok()?;
+    if terminal.contains(task_id) {
+        return None;
+    }
+    let child = tasks.remove(task_id)?;
+    let mut ids = vec![task_id.to_owned()];
+    // All aliases leave the registry, but a finished item already has its terminal event.
+    tasks.retain(|id, registered| {
+        if !std::sync::Arc::ptr_eq(registered, &child) {
+            return true;
+        }
+        if !terminal.contains(id) {
+            ids.push(id.clone());
+        }
+        false
+    });
+    drop(terminal);
+    if let Ok(mut cancelled) = state.cancelled_tasks.lock() {
+        cancelled.extend(ids.iter().cloned());
+    }
+    Some((child, ids))
+}
+
 #[tauri::command]
 pub async fn cancel_task(
     app: AppHandle,
@@ -2626,34 +2651,18 @@ pub async fn cancel_task(
     }
     let deferred_cancellation = crate::python::worker::defers_task_cancellation(&task_id);
     let runtime_completion = crate::python::worker::runtime_maintenance_completion(&task_id);
-    let cancellation = state.tasks.lock().ok().and_then(|mut tasks| {
-        if state.terminal_tasks.lock().is_ok_and(|terminal| terminal.contains(&task_id)) {
-            return None;
-        }
-        let child = tasks.remove(&task_id)?;
-        let mut cancelled_task_ids = vec![task_id.clone()];
-        tasks.retain(|id, registered| {
-            if std::sync::Arc::ptr_eq(registered, &child) {
-                cancelled_task_ids.push(id.clone());
-                false
+    if let Some((child, cancelled_task_ids)) = take_task_cancellation(&state, &task_id) {
+        // Cooperative shutdown can wait for a whole inference chunk.
+        tauri::async_runtime::spawn_blocking(move || {
+            if let Some(completion) = runtime_completion {
+                crate::python::worker::cancel_runtime_maintenance_worker(&task_id, child, completion)
             } else {
-                true
+                let mut child = child.lock().map_err(|_| AppError::Worker("worker process lock poisoned".into()))?;
+                crate::python::worker::terminate_background_worker(&task_id, &mut child)
             }
-        });
-        if let Ok(mut cancelled) = state.cancelled_tasks.lock() {
-            cancelled.extend(cancelled_task_ids.iter().cloned());
-        }
-        Some((child, cancelled_task_ids))
-    });
-    if let Some((child, cancelled_task_ids)) = cancellation {
-        if let Some(completion) = runtime_completion {
-            let cancel_id = task_id.clone();
-            tauri::async_runtime::spawn_blocking(move || crate::python::worker::cancel_runtime_maintenance_worker(&cancel_id, child, completion))
-                .await.map_err(|error| AppError::Worker(format!("Runtime cancellation completion failed: {error}")))??;
-        } else {
-            let mut child = child.lock().map_err(|_| AppError::Worker("worker process lock poisoned".into()))?;
-            crate::python::worker::terminate_background_worker(&task_id, &mut child)?;
-        }
+        })
+        .await
+        .map_err(|error| AppError::Worker(format!("Worker cancellation failed: {error}")))??;
         for cancelled_task_id in cancelled_task_ids {
             // Maintenance cancellation follows worker exit and recovery.
             if deferred_cancellation {
@@ -3759,6 +3768,34 @@ mod tests {
     use super::*;
     use std::fs;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn cancel_shared_worker_unregisters_completed_items_without_cancelling_them() {
+        use std::process::{Command, Stdio};
+        use std::sync::{Arc, Mutex};
+
+        let state = AppState::new();
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .arg("--list")
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        child.wait().unwrap();
+        let worker = Arc::new(Mutex::new(child));
+        for id in ["done", "running", "queued"] {
+            state.tasks.lock().unwrap().insert(id.into(), worker.clone());
+        }
+        state.terminal_tasks.lock().unwrap().insert("done".into());
+
+        assert!(take_task_cancellation(&state, "done").is_none());
+        assert_eq!(state.tasks.lock().unwrap().len(), 3);
+        let (removed, mut ids) = take_task_cancellation(&state, "running").unwrap();
+        assert!(Arc::ptr_eq(&removed, &worker));
+        ids.sort();
+        assert_eq!(ids, ["queued", "running"]);
+        assert!(state.tasks.lock().unwrap().is_empty());
+        assert_eq!(*state.cancelled_tasks.lock().unwrap(), ids.into_iter().collect());
+    }
 
     #[test]
     fn gpu_probe_request_preserves_options_and_rejects_unsafe_task_identifiers() {
