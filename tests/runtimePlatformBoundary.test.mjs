@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs'
 import test from 'node:test'
 import vm from 'node:vm'
 import ts from 'typescript'
+import * as byteFormats from '../src/utils/format.ts'
 import { useUpdateAvailability } from '../src/composables/useUpdateAvailability.ts'
 import { reactive, ref, watch } from 'vue'
 import { detectRuntimePlatform, runtimeInstallOptionsFromPlan, runtimeManifestStatus } from '../src/utils/runtime.ts'
@@ -414,6 +415,29 @@ test('external core updates and retries keep the displayed release while depende
   app.runtimeCoreVersions.packages.pymss.updateAvailable = false
   await update()
   assert.equal(requests[2][4], undefined)
+})
+
+test('migration views distinguish a real zero byte count from an unavailable measurement', () => {
+  assert.equal(byteFormats.formatBytes(0), '—')
+  for (const file of [settingsFile, '../src/components/StartupOnboarding.vue']) {
+    const template = readFileSync(new URL(file, import.meta.url), 'utf8')
+    const render = (label, state) => {
+      const expr = template.split("{{ t('settings." + label + "', ")[1].split(') }}')[0]
+      return vm.runInNewContext('(' + expr + ')', { ...byteFormats, modelDirMigrationState: state })
+    }
+    const state = {
+      copiedBytes: 0, totalBytes: 1024,
+      preparation: { diskAvailableBytes: 0, minimumRequiredBytes: 512 },
+      conflict: { diskAvailableBytes: 0, overwriteRequiredBytes: 1024 },
+    }
+    const progress = render('modelDirMigrationByteProgress', state)
+    assert.equal(progress.copied, '0 B')
+    assert.equal(progress.total, '1.0 KB')
+    assert.equal(render('modelDirMigrationDiskInsufficientHint', state).available, '0 B')
+    assert.equal(render('modelDirMigrationOverwriteUnavailable', state).available, '0 B')
+    state.preparation.diskAvailableBytes = null
+    assert.equal(render('modelDirMigrationDiskInsufficientHint', state).available, '—')
+  }
 })
 
 test('manual update details identify the required action and open the supplied release URL', async () => {

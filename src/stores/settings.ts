@@ -56,6 +56,9 @@ export type ModelDirMigrationConflict = {
   destinationPath: string
   existingSizeBytes: number
   incomingSizeBytes: number
+  canOverwrite: boolean
+  overwriteRequiredBytes: number
+  diskAvailableBytes: number | null
 }
 
 export type PrepareModelDirChangePayload = {
@@ -68,6 +71,8 @@ export type PrepareModelDirChangePayload = {
   fileCount: number
   totalBytes: number
   conflictCount: number
+  minimumRequiredBytes: number
+  canOverwrite: boolean
   diskAvailableBytes: number | null
   diskInsufficient: boolean
 }
@@ -818,7 +823,7 @@ export const useSettingsStore = defineStore('settings', () => {
         completedFiles: Number(payload.completedFiles || modelDirMigrationState.value.completedFiles || 0),
         totalFiles: Number(payload.totalFiles || modelDirMigrationState.value.totalFiles || 0),
         totalBytes: Number(payload.totalBytes || modelDirMigrationState.value.totalBytes || 0),
-        copiedBytes: Number(payload.copiedBytes || modelDirMigrationState.value.copiedBytes || 0),
+        copiedBytes: Number(payload.copiedBytes ?? modelDirMigrationState.value.copiedBytes),
         currentPath: displayModelDirPath(payload.currentPath || ''),
         message: payload.message || '',
         conflict: payload.conflict ? { ...payload.conflict, sourcePath: displayModelDirPath(payload.conflict.sourcePath), destinationPath: displayModelDirPath(payload.conflict.destinationPath) } : null,
@@ -835,7 +840,7 @@ export const useSettingsStore = defineStore('settings', () => {
         completedFiles: Number(payload.completedFiles || modelDirMigrationState.value.totalFiles || 0),
         totalFiles: Number(payload.totalFiles || modelDirMigrationState.value.totalFiles || 0),
         totalBytes: Number(payload.totalBytes || modelDirMigrationState.value.totalBytes || 0),
-        copiedBytes: Number(payload.copiedBytes || modelDirMigrationState.value.totalBytes || 0),
+        copiedBytes: Number(payload.copiedBytes ?? modelDirMigrationState.value.copiedBytes),
         currentPath: '',
         message: payload.message || '',
         skippedFiles: Array.isArray(payload.skippedFiles) ? payload.skippedFiles : modelDirMigrationState.value.skippedFiles,
@@ -857,7 +862,7 @@ export const useSettingsStore = defineStore('settings', () => {
         completedFiles: Number(payload.completedFiles || modelDirMigrationState.value.completedFiles || 0),
         totalFiles: Number(payload.totalFiles || modelDirMigrationState.value.totalFiles || 0),
         totalBytes: Number(payload.totalBytes || modelDirMigrationState.value.totalBytes || 0),
-        copiedBytes: Number(payload.copiedBytes || modelDirMigrationState.value.copiedBytes || 0),
+        copiedBytes: Number(payload.copiedBytes ?? modelDirMigrationState.value.copiedBytes),
         currentPath: '',
         message: payload.message || '',
         skippedFiles: Array.isArray(payload.skippedFiles) ? payload.skippedFiles : [],

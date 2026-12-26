@@ -12,6 +12,11 @@ export function formatSpeedMBps(bytesPerSecond?: number | null): string {
   return `${mb.toFixed(mb >= 0.1 ? 1 : 2)} MB/s`
 }
 
+/** For measured sizes where zero is a valid result. */
+export function formatByteCount(bytes?: number | null): string {
+  return bytes === 0 ? '0 B' : formatBytes(bytes)
+}
+
 export function formatBytes(bytes?: number | null): string {
   if (!bytes || bytes <= 0) return '—'
   const units = ['B', 'KB', 'MB', 'GB', 'TB']

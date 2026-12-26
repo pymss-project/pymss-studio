@@ -83,6 +83,9 @@ pub struct ModelDirMigrationConflictPayload {
     pub destination_path: String,
     pub existing_size_bytes: u64,
     pub incoming_size_bytes: u64,
+    pub can_overwrite: bool,
+    pub overwrite_required_bytes: u64,
+    pub disk_available_bytes: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -104,6 +107,8 @@ pub struct PrepareModelDirChangePayload {
     pub file_count: usize,
     pub total_bytes: u64,
     pub conflict_count: usize,
+    pub minimum_required_bytes: u64,
+    pub can_overwrite: bool,
     pub disk_available_bytes: Option<u64>,
     pub disk_insufficient: bool,
 }
@@ -206,6 +211,7 @@ impl CopiedModelFile {
 #[derive(Debug, Default)]
 struct MigrationSessionState {
     awaiting_resolution: bool,
+    can_overwrite: bool,
     resolution: Option<ModelDirMigrationConflictResolution>,
     finalize_payload: Option<FinalizeMigrationPayload>,
 }
@@ -219,24 +225,29 @@ pub struct ModelDirMigrationSession {
 }
 
 impl ModelDirMigrationSession {
-    pub fn resolve_conflict(&self, resolution: ModelDirMigrationConflictResolution) -> bool {
+    fn resolve_conflict(&self, resolution: ModelDirMigrationConflictResolution) -> AppResult<()> {
         let mut guard = self.state.lock().expect("lock migration conflict state");
         if !guard.awaiting_resolution || guard.resolution.is_some() {
-            return false;
+            return Err(AppError::Worker("migration task is not waiting for conflict resolution".into()));
+        }
+        if resolution == ModelDirMigrationConflictResolution::Overwrite && !guard.can_overwrite {
+            return Err(AppError::Worker("目标分区空间不足，无法覆盖同名文件。请选择跳过或终止迁移。".into()));
         }
         guard.resolution = Some(resolution);
         self.condvar.notify_all();
-        true
+        Ok(())
     }
 
     fn wait_for_resolution(
         &self,
+        can_overwrite: bool,
         publish_conflict: impl FnOnce(),
     ) -> ModelDirMigrationConflictResolution {
-        self.state
-            .lock()
-            .expect("lock migration conflict state")
-            .awaiting_resolution = true;
+        {
+            let mut guard = self.state.lock().expect("lock migration conflict state");
+            guard.can_overwrite = can_overwrite;
+            guard.awaiting_resolution = true;
+        }
         // The event handler can respond as soon as it receives the notification.
         publish_conflict();
 
@@ -526,17 +537,32 @@ fn collect_directory_dirs(root: &Path) -> AppResult<Vec<String>> {
     Ok(dirs)
 }
 
-fn count_conflicts(
+#[derive(Default)]
+struct MigrationConflicts {
+    count: usize,
+    source_bytes: u64,
+    first: Option<usize>,
+}
+
+fn scan_conflicts(
     files: &[ModelDirMigrationFilePayload],
     target_model_dir: &Path,
-) -> AppResult<usize> {
-    let mut count = 0;
-    for file in files {
+) -> AppResult<MigrationConflicts> {
+    let mut conflicts = MigrationConflicts::default();
+    for (index, file) in files.iter().enumerate() {
         let destination = target_model_dir.join(&file.relative_path);
         validate_migration_directory(target_model_dir, destination.parent().unwrap_or(target_model_dir))?;
-        count += usize::from(migration_destination_exists(&destination)?);
+        if migration_destination_exists(&destination)? {
+            conflicts.first.get_or_insert(index);
+            conflicts.count += 1;
+            conflicts.source_bytes += file.size_bytes;
+        }
     }
-    Ok(count)
+    Ok(conflicts)
+}
+
+fn space_required(bytes: u64) -> u64 {
+    bytes.saturating_add(bytes / 10)
 }
 
 fn collect_remaining_paths(path: &Path, results: &mut Vec<String>) {
@@ -719,17 +745,13 @@ pub fn prepare_model_dir_change(
         collect_directory_files(&current_model_dir)?
     };
     let total_bytes = files.iter().map(|item| item.size_bytes).sum::<u64>();
-    let conflict_count = if same_as_current {
-        0
+    let conflicts = if same_as_current {
+        MigrationConflicts::default()
     } else {
-        count_conflicts(&files, &target_model_dir)?
+        scan_conflicts(&files, &target_model_dir)?
     };
-
     let disk_available = disk_available_bytes(&target_model_dir);
-    let disk_insufficient = match disk_available {
-        Some(avail) => total_bytes > 0 && avail < (total_bytes as f64 * 1.1) as u64,
-        None => false,
-    };
+    let minimum_required_bytes = space_required(total_bytes - conflicts.source_bytes);
 
     Ok(PrepareModelDirChangePayload {
         current_model_dir: display_path(&current_model_dir),
@@ -740,22 +762,30 @@ pub fn prepare_model_dir_change(
         target_dir_empty: target_dir_empty(&target_model_dir)?,
         file_count: files.len(),
         total_bytes,
-        conflict_count,
+        conflict_count: conflicts.count,
+        minimum_required_bytes,
+        can_overwrite: disk_available.is_none_or(|bytes| bytes >= space_required(total_bytes)),
         disk_available_bytes: disk_available,
-        disk_insufficient,
+        disk_insufficient: disk_available.is_some_and(|bytes| bytes < minimum_required_bytes),
     })
 }
 
 fn build_conflict_payload(
     file: &ModelDirMigrationFilePayload,
     destination: &Path,
+    total_bytes: u64,
+    available: Option<u64>,
 ) -> ModelDirMigrationConflictPayload {
+    let overwrite_required_bytes = space_required(total_bytes);
     ModelDirMigrationConflictPayload {
         source_path: file.source_path.clone(),
         relative_path: file.relative_path.clone(),
         destination_path: display_path(destination),
         existing_size_bytes: fs::symlink_metadata(destination).map(|meta| meta.len()).unwrap_or_default(),
         incoming_size_bytes: file.size_bytes,
+        can_overwrite: available.is_none_or(|bytes| bytes >= overwrite_required_bytes),
+        overwrite_required_bytes,
+        disk_available_bytes: available,
     }
 }
 
@@ -779,6 +809,7 @@ enum MigrationCopyOutcome {
 fn run_model_dir_migration(
     session: &ModelDirMigrationSession,
     request: &StartModelDirMigrationRequest,
+    available_space: impl FnOnce(&Path) -> Option<u64>,
     emit: impl Fn(&str, Value),
 ) -> AppResult<MigrationCopyOutcome> {
     let (source_root, target_root) = migration_roots_for_start(request)?;
@@ -787,16 +818,9 @@ fn run_model_dir_migration(
     let total_files = files.len();
     let total_bytes = files.iter().map(|item| item.size_bytes).sum::<u64>();
 
-    count_conflicts(&files, &target_root)?;
+    let conflicts = scan_conflicts(&files, &target_root)?;
     for dir in &dirs {
         validate_migration_directory(&target_root, &target_root.join(dir))?;
-    }
-    fs::create_dir_all(&target_root)?;
-    validate_migration_directory(&target_root, &target_root)?;
-    for dir in &dirs {
-        let directory = target_root.join(dir);
-        validate_migration_directory(&target_root, &directory)?;
-        fs::create_dir_all(directory)?;
     }
     emit(
         "model_dir_migration_started",
@@ -817,7 +841,45 @@ fn run_model_dir_migration(
     let mut skipped_files = Vec::new();
     let mut overwritten_files = Vec::new();
     let mut copied_files = Vec::new();
-    let mut default_resolution: Option<ModelDirMigrationConflictResolution> = None;
+    // Decide once, before creating even the non-conflicting files or empty directories.
+    let available = available_space(&target_root);
+    if available.is_some_and(|bytes| bytes < space_required(total_bytes - conflicts.source_bytes)) {
+        return Err(AppError::Worker("目标分区空间不足，无法复制所需文件。".into()));
+    }
+    let default_resolution = if let Some(index) = conflicts.first {
+        let file = &files[index];
+        let conflict = build_conflict_payload(file, &target_root.join(&file.relative_path), total_bytes, available);
+        let resolution = session.wait_for_resolution(conflict.can_overwrite, || {
+            emit(
+                "model_dir_migration_conflict",
+                json!({
+                    "sourceModelDir": display_path(&source_root),
+                    "targetModelDir": display_path(&target_root),
+                    "totalFiles": total_files,
+                    "completedFiles": 0,
+                    "totalBytes": total_bytes,
+                    "copiedBytes": 0,
+                    "currentPath": file.source_path,
+                    "conflict": conflict,
+                    "message": "目标目录存在同名文件，请选择处理方式",
+                }),
+            );
+        });
+        if resolution == ModelDirMigrationConflictResolution::Abort {
+            return Ok(MigrationCopyOutcome::Aborted);
+        }
+        Some(resolution)
+    } else {
+        None
+    };
+
+    fs::create_dir_all(&target_root)?;
+    validate_migration_directory(&target_root, &target_root)?;
+    for dir in &dirs {
+        let directory = target_root.join(dir);
+        validate_migration_directory(&target_root, &directory)?;
+        fs::create_dir_all(directory)?;
+    }
 
     for file in &files {
         let source = source_root.join(&file.relative_path);
@@ -830,32 +892,9 @@ fn run_model_dir_migration(
         let has_destination = migration_destination_exists(&destination)?;
         let mut should_overwrite = false;
         if has_destination && !path_eq(&source, &destination) {
-            let resolution = if let Some(choice) = &default_resolution {
-                choice.clone()
-            } else {
-                let conflict = build_conflict_payload(file, &destination);
-                let response = session.wait_for_resolution(|| {
-                    emit(
-                        "model_dir_migration_conflict",
-                        json!({
-                            "sourceModelDir": display_path(&source_root),
-                            "targetModelDir": display_path(&target_root),
-                            "totalFiles": total_files,
-                            "completedFiles": completed_files,
-                            "totalBytes": total_bytes,
-                            "copiedBytes": copied_bytes,
-                            "currentPath": file.source_path,
-                            "conflict": conflict,
-                            "message": "目标目录存在同名文件，请选择处理方式",
-                        }),
-                    );
-                });
-                if response != ModelDirMigrationConflictResolution::Abort {
-                    default_resolution = Some(response.clone());
-                }
-                response
-            };
-
+            let resolution = default_resolution.as_ref().ok_or_else(|| {
+                AppError::Worker("目标目录出现新的同名文件，请重新检查后迁移。".into())
+            })?;
             match resolution {
                 ModelDirMigrationConflictResolution::Overwrite => {
                     overwritten_files.push(display_path(&destination));
@@ -970,7 +1009,7 @@ pub fn start_model_dir_migration(
     std::thread::spawn(move || {
         let _application_access = application_access;
         let emit = |kind: &str, payload| emit_model_dir_migration_event(&app, &task_id, kind, payload);
-        let result = run_model_dir_migration(&session, &request, emit);
+        let result = run_model_dir_migration(&session, &request, disk_available_bytes, emit);
         let (event, message) = match result {
             Ok(MigrationCopyOutcome::ReadyToSwitch) => return,
             Ok(MigrationCopyOutcome::Aborted) => {
@@ -1008,11 +1047,7 @@ pub fn respond_model_dir_migration_conflict(
         .cloned()
         .ok_or_else(|| AppError::Worker("migration task not found".into()))?;
     drop(migrations);
-    if !session.resolve_conflict(request.resolution.clone()) {
-        return Err(AppError::Worker(
-            "migration task is not waiting for conflict resolution".into(),
-        ));
-    }
+    session.resolve_conflict(request.resolution.clone())?;
     Ok(json!({
         "taskId": request.task_id,
         "accepted": true,
@@ -1123,6 +1158,105 @@ mod tests {
     use super::*;
 
     #[test]
+    fn migration_space_accounts_for_only_the_source_bytes_of_skippable_files() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("source");
+        let target = root.path().join("target");
+        fs::create_dir(&source).unwrap();
+        fs::create_dir(&target).unwrap();
+        fs::write(source.join("one"), [0; 100]).unwrap();
+        fs::write(source.join("two"), [0; 200]).unwrap();
+        let files = collect_directory_files(&source).unwrap();
+        let required = || {
+            let conflicts = scan_conflicts(&files, &target).unwrap();
+            (conflicts.count, space_required(300 - conflicts.source_bytes))
+        };
+        assert_eq!(required(), (0, 330));
+        fs::write(target.join("two"), [0; 3]).unwrap();
+        assert_eq!(required(), (1, 110));
+        fs::write(target.join("one"), [0; 20]).unwrap();
+        assert_eq!(required(), (2, 0));
+    }
+
+    #[test]
+    fn migration_rechecks_free_space_before_creating_a_conflict_free_target() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("source");
+        let target = root.path().join("target");
+        fs::create_dir_all(source.join("empty")).unwrap();
+        fs::write(source.join("model"), [1; 100]).unwrap();
+        let request = StartModelDirMigrationRequest {
+            task_id: None,
+            current_model_dir: display_path(&source),
+            target_model_dir: display_path(&target),
+        };
+        let session = ModelDirMigrationSession::default();
+        let result = run_model_dir_migration(&session, &request, |_| Some(109), |_, _| {});
+        assert!(result.is_err());
+        assert!(!target.exists());
+        assert_eq!(fs::read(source.join("model")).unwrap(), [1; 100]);
+
+        let result = run_model_dir_migration(&session, &request, |_| Some(110), |_, _| {});
+        assert!(matches!(result.unwrap(), MigrationCopyOutcome::ReadyToSwitch));
+        assert_eq!(fs::read(target.join("model")).unwrap(), [1; 100]);
+    }
+
+    #[test]
+    fn migration_decides_all_conflicts_before_any_writes_and_rejects_unsafe_overwrite() {
+        use ModelDirMigrationConflictResolution::{Overwrite, Skip};
+        for available in [Some(109u64), Some(110), Some(329), Some(330), None] {
+            let root = tempfile::tempdir().unwrap();
+            let source = root.path().join("source");
+            let target = root.path().join("target");
+            fs::create_dir_all(source.join("empty")).unwrap();
+            fs::create_dir(&target).unwrap();
+            fs::write(source.join("a-new"), [1; 100]).unwrap();
+            for name in ["b-old", "c-old"] {
+                fs::write(source.join(name), [2; 100]).unwrap();
+                fs::write(target.join(name), b"old").unwrap();
+            }
+            let request = StartModelDirMigrationRequest {
+                task_id: None,
+                current_model_dir: display_path(&source),
+                target_model_dir: display_path(&target),
+            };
+            let session = ModelDirMigrationSession::default();
+            let can_overwrite = available.is_none_or(|bytes| bytes >= 330);
+            let prompts = std::cell::Cell::new(0);
+            let result = run_model_dir_migration(&session, &request, |_| available, |event, payload| {
+                if event != "model_dir_migration_conflict" { return; }
+                prompts.set(prompts.get() + 1);
+                assert_eq!(payload["conflict"]["canOverwrite"], can_overwrite);
+                assert_eq!(payload["conflict"]["overwriteRequiredBytes"], 330);
+                assert_eq!(payload["conflict"]["diskAvailableBytes"], json!(available));
+                if !can_overwrite {
+                    assert!(session.resolve_conflict(Overwrite).is_err());
+                    assert!(!target.join("a-new").exists());
+                    assert!(!target.join("empty").exists());
+                    assert_eq!(fs::read(target.join("b-old")).unwrap(), b"old");
+                    session.resolve_conflict(Skip).unwrap();
+                } else {
+                    session.resolve_conflict(Overwrite).unwrap();
+                }
+            });
+            if available == Some(109) {
+                assert!(result.is_err());
+                assert_eq!(prompts.get(), 0);
+                assert!(!target.join("a-new").exists());
+                continue;
+            }
+            assert!(matches!(result.unwrap(), MigrationCopyOutcome::ReadyToSwitch));
+            assert_eq!(prompts.get(), 1);
+            let copied = session.take_finalize_payload().unwrap();
+            assert_eq!(copied.copied_bytes, if can_overwrite { 300 } else { 100 });
+            assert_eq!(copied.copied_files.len(), if can_overwrite { 3 } else { 1 });
+            for name in ["b-old", "c-old"] {
+                assert_eq!(fs::read(target.join(name)).unwrap(), if can_overwrite { vec![2; 100] } else { b"old".to_vec() });
+            }
+        }
+    }
+
+    #[test]
     fn abort_during_conflict_notification_preserves_both_model_files() {
         use ModelDirMigrationConflictResolution::{Abort, Overwrite};
 
@@ -1140,16 +1274,16 @@ mod tests {
         };
 
         let session = ModelDirMigrationSession::default();
-        let result = run_model_dir_migration(&session, &request, |event, _| {
+        let result = run_model_dir_migration(&session, &request, |_| None, |event, _| {
             if event == "model_dir_migration_conflict" {
-                assert!(session.resolve_conflict(Abort));
-                assert!(!session.resolve_conflict(Overwrite));
+                session.resolve_conflict(Abort).unwrap();
+                assert!(session.resolve_conflict(Overwrite).is_err());
             }
         }).unwrap();
 
         assert!(matches!(result, MigrationCopyOutcome::Aborted));
         assert!(session.take_finalize_payload().is_none());
-        assert!(!session.resolve_conflict(Overwrite));
+        assert!(session.resolve_conflict(Overwrite).is_err());
         assert_eq!(fs::read(source.join("model.bin")).unwrap(), b"incoming");
         assert_eq!(fs::read(target.join("model.bin")).unwrap(), b"existing");
     }
@@ -1314,7 +1448,7 @@ mod tests {
         fs::write(target.join("b.ckpt/keep.dat"), b"unrelated").unwrap();
 
         let files = collect_directory_files(&source).unwrap();
-        assert!(count_conflicts(&files, &target).is_err());
+        assert!(scan_conflicts(&files, &target).is_err());
         assert_eq!(fs::read(target.join("a.ckpt")).unwrap(), b"original target");
         assert_eq!(fs::read(target.join("b.ckpt/keep.dat")).unwrap(), b"unrelated");
     }

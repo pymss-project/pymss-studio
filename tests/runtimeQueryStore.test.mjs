@@ -2056,6 +2056,24 @@ test('a registration can be cancelled before activation and reports the cancella
   await within(app.checkRuntimeInfo(), 'query after cancellation')
 })
 
+test('migration reports actual bytes when all, some or none of the models are skipped', async () => {
+  installTauriInvoke(async () => true)
+  for (const [progress, final, expected] of [[0, 0, 0], [41, 41, 41], [100, 100, 100], [23, undefined, 23], [23, 0, 0]]) {
+    setActivePinia(createPinia())
+    const settings = useSettingsStore()
+    const send = (phase, copiedBytes) => settings.handleWorkerEvent({
+      type: 'model_dir_migration_' + phase, taskId: 'migration',
+      payload: { totalFiles: 2, totalBytes: 100, completedFiles: 2, copiedBytes, targetModelDir: 'target' },
+    })
+    await send('progress', progress)
+    await send('ready_to_switch', final)
+    assert.equal(settings.modelDirMigrationState.copiedBytes, expected)
+    await send('done', final)
+    assert.equal(settings.modelDirMigrationState.copiedBytes, expected)
+    assert.equal(settings.modelDirMigrationState.completedFiles, 2)
+  }
+})
+
 test('a late conflict acknowledgement preserves the terminal migration event', async () => {
   for (const [event, status] of [['aborted', 'aborted'], ['failed', 'failed'], ['done', 'success']]) {
     const reply = deferred()

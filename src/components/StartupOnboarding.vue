@@ -11,7 +11,7 @@ import RuntimeCliSettings from '@/components/RuntimeCliSettings.vue'
 import { SYSTEM_LOCALE, setLocale, type LocaleSetting } from '@/i18n'
 import { useSettingsStore } from '@/stores/settings'
 import { useAppStore, type RuntimeBackend } from '@/stores/app'
-import { formatBytes } from '@/utils/format'
+import { formatByteCount } from '@/utils/format'
 import { isTauriRuntime } from '@/utils/appStore'
 import { runtimeErrorSummary } from '@/utils/runtimeErrors'
 import {
@@ -579,18 +579,19 @@ onMounted(() => {
           </div>
           <div class="migration-summary-card">
             <span>{{ t('settings.modelDirMigrationTotalSize') }}</span>
-            <strong>{{ formatBytes(modelDirMigrationState.totalBytes) }}</strong>
+            <strong>{{ formatByteCount(modelDirMigrationState.totalBytes) }}</strong>
           </div>
         </div>
 
         <n-alert v-if="modelDirMigrationState.preparation?.diskInsufficient" type="error" :show-icon="true" style="margin-top: 12px">
-          {{ t('settings.modelDirMigrationDiskInsufficientHint', { available: formatBytes(modelDirMigrationState.preparation?.diskAvailableBytes ?? 0), needed: formatBytes(modelDirMigrationState.totalBytes) }) }}
+          {{ t('settings.modelDirMigrationDiskInsufficientHint', { available: formatByteCount(modelDirMigrationState.preparation?.diskAvailableBytes), needed: formatByteCount(modelDirMigrationState.preparation.minimumRequiredBytes) }) }}
         </n-alert>
         <n-alert v-else type="warning" :show-icon="true" style="margin-top: 12px">
           {{ t('settings.modelDirMigrationCloseWarning') }}
         </n-alert>
         <n-alert v-if="(modelDirMigrationState.preparation?.conflictCount || 0) > 0" type="info" :show-icon="true" style="margin-top: 8px">
-          {{ t('settings.modelDirMigrationConflictHint', { count: modelDirMigrationState.preparation?.conflictCount || 0 }) }}
+          {{ t(modelDirMigrationState.preparation?.canOverwrite === false && !modelDirMigrationState.preparation.diskInsufficient
+            ? 'settings.modelDirMigrationSkipRequired' : 'settings.modelDirMigrationConflictHint', { count: modelDirMigrationState.preparation?.conflictCount || 0 }) }}
         </n-alert>
       </div>
       <template #footer>
@@ -628,7 +629,7 @@ onMounted(() => {
         />
 
         <div class="migration-progress-meta">
-          <span>{{ t('settings.modelDirMigrationByteProgress', { copied: formatBytes(modelDirMigrationState.copiedBytes), total: formatBytes(modelDirMigrationState.totalBytes) }) }}</span>
+          <span>{{ t('settings.modelDirMigrationByteProgress', { copied: formatByteCount(modelDirMigrationState.copiedBytes), total: formatByteCount(modelDirMigrationState.totalBytes) }) }}</span>
           <span>{{ t('settings.modelDirMigrationProgressText', { completed: modelDirMigrationState.completedFiles, total: modelDirMigrationState.totalFiles }) }}</span>
         </div>
 
@@ -654,6 +655,12 @@ onMounted(() => {
             <p>{{ t('settings.modelDirMigrationConflictPrompt') }}</p>
             <code>{{ modelDirMigrationState.conflict.destinationPath }}</code>
             <small>{{ t('settings.modelDirMigrationConflictApplyAll') }}</small>
+            <p v-if="!modelDirMigrationState.conflict.canOverwrite">
+              {{ t('settings.modelDirMigrationOverwriteUnavailable', {
+                available: formatByteCount(modelDirMigrationState.conflict.diskAvailableBytes),
+                needed: formatByteCount(modelDirMigrationState.conflict.overwriteRequiredBytes),
+              }) }}
+            </p>
           </div>
         </n-alert>
 
@@ -674,7 +681,7 @@ onMounted(() => {
             <n-button :loading="modelDirMigrationState.resolvingConflict" @click="resolveModelDirConflict('skip')">
               {{ t('settings.modelDirMigrationSkip') }}
             </n-button>
-            <n-button type="warning" :loading="modelDirMigrationState.resolvingConflict" @click="resolveModelDirConflict('overwrite')">
+            <n-button type="warning" :disabled="!modelDirMigrationState.conflict?.canOverwrite" :loading="modelDirMigrationState.resolvingConflict" @click="resolveModelDirConflict('overwrite')">
               {{ t('settings.modelDirMigrationOverwrite') }}
             </n-button>
             <n-button type="error" secondary :loading="modelDirMigrationState.resolvingConflict" @click="resolveModelDirConflict('abort')">
