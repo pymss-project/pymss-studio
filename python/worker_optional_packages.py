@@ -16,6 +16,7 @@ import platform
 import shutil
 import subprocess
 import sys
+from collections import deque
 from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -524,6 +525,10 @@ def _emit_stage(name: str, action: str, message: str, task_id: str | None = None
     emit("optional_package_stage", {"package": name, "action": action, "message": message}, task_id=task_id)
 
 
+class _PackageSourceError(RuntimeError):
+    """The selected index could not supply a required package."""
+
+
 def _run_process(
     command: list[str],
     name: str,
@@ -544,14 +549,14 @@ def _run_process(
         env=environment,
     )
     assert process.stdout is not None
-    recent: list[str] = []
+    # pip may print several resolver hints and notices after the actual network error.
+    recent: deque[str] = deque(maxlen=32)
     try:
         for line in process.stdout:
             message = line.rstrip()
             if not message:
                 continue
             recent.append(message)
-            recent = recent[-8:]
             emit("optional_package_log", {"package": name, "action": action, "message": message}, task_id=task_id)
     except Exception:
         # A closed protocol pipe must also stop pip. Otherwise the failed worker leaves an
@@ -565,21 +570,33 @@ def _run_process(
         process.stdout.close()
     if process.wait() != 0:
         detail = recent[-1] if recent else f"pip exited with code {process.returncode}"
+        output = "\n".join(recent).lower()
+        if any(reason in output for reason in (
+            "connection timed out", "connection error", "connectionerror", "connection refused",
+            "read timed out", "readtimeout", "could not fetch url", "max retries exceeded",
+            "no matching distribution found", "could not find a version that satisfies",
+            "http error", "server error", "temporary failure in name resolution", "getaddrinfo failed",
+            "sslerror", "ssl:", "proxyerror", "connection reset", "remotedisconnected",
+            "connection broken: incompleteread",
+        )) and not any(reason in output for reason in (
+            "permission denied", "access is denied", "no space left", "disk full",
+            "resolutionimpossible", "conflicting dependencies", "winerror 112",
+            "[winerror 5]", "[errno 13]", "[errno 28]",
+        )):
+            raise _PackageSourceError(detail)
         raise RuntimeError(detail)
 
 
-def _resolve_install_requirements(
-    requirement: str,
-    index_url: str,
-    report_path: Path,
-    name: str,
-    task_id: str | None = None,
-    runtime: RuntimeContext | None = None,
-) -> list[str]:
-    runtime = runtime or _runtime_context()
+@dataclass(frozen=True)
+class _ComponentPlan:
+    mlx_only: bool
+    fixed: dict[str, str]
+    audio_version: str | None
+    audio_source: tuple[str, str | None] | None
+
+
+def _component_plan(name: str, runtime: RuntimeContext, fixed: dict[str, str]) -> _ComponentPlan:
     mlx_only = name == "funasr" and _is_apple_silicon()
-    requirements = [requirement, _MLX_TOKENIZER_REQUIREMENT] if mlx_only else [requirement]
-    fixed = _frozen_runtime_versions(runtime)
     audio_version = None
     audio_source: tuple[str, str | None] | None = None
     if mlx_only:
@@ -601,6 +618,23 @@ def _resolve_install_requirements(
                 fixed[package] = version
         if explicit_pairing and not _same_version(_environment_version("torchaudio", runtime), expected_audio):
             audio_source = audio_requirement, audio_index
+    return _ComponentPlan(mlx_only, fixed, audio_version, audio_source)
+
+
+def _resolve_install_requirements(
+    requirement: str,
+    index_url: str,
+    report_path: Path,
+    name: str,
+    task_id: str | None = None,
+    runtime: RuntimeContext | None = None,
+    plan: _ComponentPlan | None = None,
+) -> list[str]:
+    runtime = runtime or _runtime_context()
+    plan = plan or _component_plan(name, runtime, _frozen_runtime_versions(runtime))
+    mlx_only, fixed = plan.mlx_only, plan.fixed
+    audio_version, audio_source = plan.audio_version, plan.audio_source
+    requirements = [requirement, _MLX_TOKENIZER_REQUIREMENT] if mlx_only else [requirement]
     constraints = report_path.with_suffix(".constraints.txt")
     constraints.write_text(accelerator_constraints(fixed), encoding="utf-8")
     source_options: list[str] = []
@@ -715,6 +749,7 @@ def _install_package(
 
     runtime = runtime or _runtime_context()
     frozen = _frozen_runtime_versions(runtime)
+    plan = _component_plan(name, runtime, dict(frozen))
 
     selected_mirror, index_url = _resolve_pypi_mirror(mirror, locale)
     official = PYPI_MIRROR_URLS["pypi"]
@@ -726,7 +761,6 @@ def _install_package(
     staging = target.with_name(f".{name}.installing")
     report_path = target.with_name(f".{name}.pip-report.json")
     target.parent.mkdir(parents=True, exist_ok=True)
-    last_error: Exception | None = None
     try:
         for attempt, index in enumerate(indexes):
             shutil.rmtree(staging, ignore_errors=True)
@@ -742,6 +776,7 @@ def _install_package(
                     name,
                     task_id,
                     runtime,
+                    plan,
                 )
                 command = [
                     str(runtime.executable), "-m", "pip", "install", "--disable-pip-version-check",
@@ -749,13 +784,11 @@ def _install_package(
                     "--target", str(staging), "--index-url", index, *resolved,
                 ]
                 _run_process(command, name, "install", task_id=task_id)
-                _assert_component_overlay(staging, runtime)
-                last_error = None
                 break
-            except Exception as error:
-                last_error = error
-        if last_error:
-            raise last_error
+            except _PackageSourceError:
+                if attempt + 1 == len(indexes):
+                    raise
+        _assert_component_overlay(staging, runtime)
         if not (name == "funasr" and _is_apple_silicon()):
             _install_torchaudio(staging, name, task_id, runtime)
         _emit_stage(name, "install", "Verifying the ASR runtime component", task_id)

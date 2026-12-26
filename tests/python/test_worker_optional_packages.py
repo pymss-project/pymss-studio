@@ -351,6 +351,50 @@ class OptionalRuntimePackageTests(unittest.TestCase):
         self.assertIn("torchaudio==2.7.1", command)
         self.assertFalse(any(value.startswith("torch==") for value in command))
 
+    def test_missing_torch_is_checked_once_without_switching_package_source(self) -> None:
+        with (mock.patch.object(optional_packages, "_environment_version", return_value=None) as version,
+              mock.patch.object(optional_packages, "_emit_stage") as stage,
+              mock.patch.object(optional_packages, "_run_process") as process,
+              self.assertRaisesRegex(RuntimeError, "does not include PyTorch")):
+            optional_packages._install_package("funasr", optional_packages.OPTIONAL_PACKAGES["funasr"], "auto", "zh-CN")
+        self.assertEqual([c.args[0] for c in version.call_args_list].count("torch"), 1)
+        process.assert_not_called()
+        stage.assert_not_called()
+
+    def test_only_source_failures_retry_on_the_official_index(self) -> None:
+        notices = "\n[notice] Additional information" * 12
+        cases = [
+            ("Connection timed out", 2), ("No matching distribution found for funasr", 2),
+            ("ProtocolError('Connection broken: IncompleteRead(129 bytes read, 2048 more expected)')", 2),
+            ("Connection broken: IncompleteRead(100 bytes read)\n[Errno 28] No space left on device", 1),
+            ("[Errno 28] No space left on device", 1), ("Permission denied", 1),
+            ("ResolutionImpossible: conflicting dependencies", 1),
+            ("ProxyError: connection reset\nPermission denied", 1),
+            ("ReadTimeout\n[WinError 5] 拒绝访问。", 1),
+            ("ReadTimeout\n[Errno 13] 权限不足", 1),
+            ("ReadTimeout\n[Errno 28] 空间不足", 1),
+            ("ReadTimeout\n[WinError 53] 找不到网络路径。", 2),
+            ("SSLError\nResolutionImpossible: conflicting dependencies", 1),
+            ("RemoteDisconnected\n[WinError 112] Disk full", 1),
+        ]
+        for reason in ("getaddrinfo failed", "SSLError", "[SSL: CERTIFICATE_VERIFY_FAILED]", "ProxyError",
+                       "Connection reset by peer", "RemoteDisconnected", "Max retries exceeded"):
+            cases.append((reason + notices, 2))
+        for message, attempts in cases:
+            with self.subTest(message=message):
+                def failed_process(*args, **kwargs):
+                    return mock.Mock(stdout=io.StringIO(message), wait=mock.Mock(return_value=1))
+                with (mock.patch.object(subprocess, "Popen", side_effect=failed_process) as popen,
+                      mock.patch.object(optional_packages, "emit"),
+                      mock.patch.object(optional_packages, "_emit_stage") as stage,
+                      self.assertRaises(RuntimeError) as failure):
+                    optional_packages._install_package("funasr", optional_packages.OPTIONAL_PACKAGES["funasr"], "auto", "zh-CN")
+                self.assertEqual(str(failure.exception), message.splitlines()[-1])
+                self.assertEqual(popen.call_count, attempts)
+                self.assertEqual(stage.call_count, attempts - 1)
+                if attempts == 2:
+                    self.assertIn("https://pypi.org/simple", popen.call_args.args[0])
+
     def test_verification_failure_does_not_reinstall_every_dependency_from_fallback(self) -> None:
         target_installs = 0
 
