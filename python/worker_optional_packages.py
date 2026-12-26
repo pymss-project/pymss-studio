@@ -178,16 +178,23 @@ def _runtime_context() -> RuntimeContext:
         )["baseFingerprint"]
     if fingerprint:
         identity = f"{identity}-base-{fingerprint[:24]}"
+    backend_identity = identity
     # Older bundled installs had no user pointer until the first core update,
     # so components used the executable identity instead of the backend name.
     legacy_identity = _runtime_identity(backend="", executable=executable)
     if not fingerprint and not (packages_root / identity).exists() and (packages_root / legacy_identity).is_dir():
         identity = legacy_identity
+    packages_dir = packages_root / identity
+    if backend == "external":
+        # Preserve the plugin identity above, but never adopt a shared component
+        # directory. The final interpreter symlink distinguishes sibling venvs.
+        digest = hashlib.sha256(os.path.normcase(str(executable)).encode("utf-8")).hexdigest()[:12]
+        packages_dir = packages_root / f"{backend_identity}-{digest}"
     return RuntimeContext(
         executable=executable,
         backend=backend,
         identity=identity,
-        packages_dir=packages_root / identity,
+        packages_dir=packages_dir,
         base_fingerprint=fingerprint or None,
         profile_id=profile_id,
         frozen_packages=tuple(frozen.items()),

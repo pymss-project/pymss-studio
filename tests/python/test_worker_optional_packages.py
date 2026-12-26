@@ -61,6 +61,52 @@ class OptionalRuntimePackageTests(unittest.TestCase):
             (self.envs_dir / "optional-packages" / expected_identity / "funasr").resolve(),
         )
 
+    def test_external_components_belong_to_one_interpreter_without_adopting_shared_files(self) -> None:
+        identity = optional_packages._runtime_identity(backend="external")
+        root = self.envs_dir / "optional-packages"
+        shared = root / identity / "funasr"
+        shared.mkdir(parents=True)
+        executable = self.root / "A/bin/python"
+        other = self.root / "B/bin/python"
+        for path in (executable, other):
+            path.parent.mkdir(parents=True)
+            if os.name == "nt":
+                path.touch()
+            else:
+                path.symlink_to(sys.executable)
+        legacy = root / optional_packages._runtime_identity(backend="", executable=other) / "funasr"
+        legacy.mkdir(parents=True)
+
+        def activate(path):
+            self.active_file.write_text(json.dumps({"backend": "external", "pythonPath": str(path)}), encoding="utf-8")
+            with mock.patch.object(sys, "executable", str(path)), \
+                 mock.patch.object(optional_packages, "_runtime_state_for_executable", side_effect=self.read_runtime_state):
+                return optional_packages._runtime_context()
+
+        first = activate(executable)
+        self.assertEqual(first.identity, identity)
+        target = optional_packages._package_dir("funasr", first)
+        self.assertNotEqual(target, shared)
+        metadata = target / "funasr-1.3.26.dist-info"
+        metadata.mkdir(parents=True)
+        (metadata / "METADATA").write_text("Name: funasr\nVersion: 1.3.26\n", encoding="utf-8")
+        self.assertTrue(optional_packages.optional_package_status("funasr", first)["installed"])
+
+        second = activate(other)
+        self.assertEqual(second.identity, identity)
+        self.assertFalse(optional_packages.optional_package_status("funasr", second)["installed"])
+        optional_packages._uninstall_package("funasr", runtime=second)
+        self.assertTrue(legacy.is_dir())
+        self.assertTrue(shared.is_dir())
+        self.assertTrue(optional_packages.optional_package_status("funasr", activate(executable))["installed"])
+
+        # A legacy interpreter-based plugin root must not move when no shared directory exists.
+        shared.parent.rename(root / "previous-shared")
+        legacy_context = activate(other)
+        self.assertEqual(legacy_context.identity, legacy.parent.name)
+        self.assertEqual(legacy_context.packages_dir, second.packages_dir)
+        self.assertNotEqual(legacy_context.packages_dir, legacy.parent)
+
     def test_status_prefers_managed_sidecar_version(self) -> None:
         package_dir = optional_packages._package_dir("funasr")
         metadata_dir = package_dir / "funasr-1.3.26.dist-info"
