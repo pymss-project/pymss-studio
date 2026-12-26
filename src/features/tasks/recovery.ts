@@ -5,7 +5,7 @@ export type TaskRecoveryAction = 'updates' | 'runtime' | 'parameters' | 'models'
 export function taskRecoveryAction(task: Pick<SeparationTask, 'status' | 'errorCode' | 'runConfig'>): TaskRecoveryAction | null {
   if (task.status !== 'failed') return null
   const code = task.errorCode || ''
-  if (['INPUT_NOT_FOUND', 'INPUT_AUDIO_STREAM_MISSING', 'INPUT_MEDIA_UNSUPPORTED'].includes(code)) return 'input'
+  if (['INPUT_NOT_FOUND', 'INPUT_READ_FAILED', 'INPUT_AUDIO_STREAM_MISSING', 'INPUT_MEDIA_UNSUPPORTED'].includes(code)) return 'input'
   if (['MODEL_NOT_FOUND', 'MODEL_DOWNLOAD_FAILED'].includes(code)) return 'models'
   // Parameters belong to a single model. Workflow runs, including ensembles, fall through to the runtime.
   if (['ROCM_OUT_OF_MEMORY', 'INFERENCE_PARAMS_INVALID'].includes(code) && task.runConfig?.runMode !== 'workflow') return 'parameters'

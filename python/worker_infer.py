@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import errno
 import inspect
 import json
 import math
@@ -369,7 +370,7 @@ def _studio_separator_type() -> type[Any]:
                     (source / name, max(1, input_index + offset))
                     for offset, name in enumerate(os.listdir(source))
                 ]
-            raise ValueError(f"Input path '{input_folder}' does not exist.")
+            raise FileNotFoundError(errno.ENOENT, "Input path does not exist", input_folder)
 
         def _prepare_output_contexts(self, input_folder: str, input_index: int) -> None:
             contexts: dict[str, deque[dict[str, Any]]] = {}
@@ -495,9 +496,10 @@ def _studio_separator_type() -> type[Any]:
                     try:
                         results = process_tracks(input_folder, audio_tracks=selected)
                     except (ValueError, OSError) as exc:
-                        # The kernel validates and opens the source before its
-                        # per-track loop. Treat those failures as this input's
-                        # result so later batch inputs can still be processed.
+                        # Preserve the path so the caller can distinguish an unreadable
+                        # input from a failure in a shared output or dependency.
+                        if isinstance(exc, OSError) and exc.filename:
+                            raise
                         self._studio_track_failure = str(exc)
                         success_files = []
                     else:
@@ -562,6 +564,10 @@ def resolve_pymss_output_dir(output_dir: str, success_files: list[str], fallback
     return str(Path(output_dir) / file_name)
 
 def _emit_inference_error(exc: Exception, task_id: str) -> int:
+    if isinstance(exc, ModelNotFoundError):
+        return emit_error("MODEL_NOT_FOUND", str(exc), traceback.format_exc(), task_id=task_id)
+    if isinstance(exc, ModelDownloadError):
+        return emit_error("MODEL_DOWNLOAD_FAILED", str(exc), traceback.format_exc(), task_id=task_id)
     if isinstance(exc, (RocmInferenceError, RocmCompatibilityError)):
         detail = traceback.format_exc()
         if getattr(exc, "original_traceback", None):
@@ -1124,12 +1130,28 @@ def normalize_audio_params(payload_audio_params: Any) -> dict[str, Any]:
     return normalized
 
 
+def _refers_to_input(error: OSError, input_path: str) -> bool:
+    if not error.filename:
+        return False
+    filename = os.fsdecode(error.filename)
+    if Path(filename) == Path(input_path):
+        return True
+    # Some decoders report the resolved filename, even for a path selected via an alias.
+    return Path(os.path.realpath(filename)) == Path(os.path.realpath(input_path))
+
+
+def _emit_input_error(error: OSError, task_id: str) -> int:
+    code = "INPUT_NOT_FOUND" if isinstance(error, (FileNotFoundError, NotADirectoryError)) else "INPUT_READ_FAILED"
+    return emit_error(code, str(error), task_id=task_id)
+
+
 def cmd_infer_batch(payload: dict[str, Any]) -> int:
     raw_tasks = payload.get("tasks")
     if not isinstance(raw_tasks, list) or not raw_tasks:
         return emit_error("INPUT_NOT_FOUND", "Missing batch tasks", task_id=payload.get("taskId") or None)
 
-    root_task_id = str(payload.get("taskId") or raw_tasks[0].get("taskId") or f"sep_{int(datetime.now().timestamp())}")
+    first_id = raw_tasks[0].get("taskId") if isinstance(raw_tasks[0], dict) else None
+    root_task_id = str(payload.get("taskId") or first_id or f"sep_{int(datetime.now().timestamp())}")
     output_root = _normalize_output_dir(payload.get("output"))
     output_format = payload.get("outputFormat") or "wav"
     output_layout = _normalize_output_layout(payload.get("outputLayout"))
@@ -1140,18 +1162,26 @@ def cmd_infer_batch(payload: dict[str, Any]) -> int:
         if not isinstance(item, dict):
             return emit_error("INPUT_NOT_FOUND", f"Invalid batch task at index {index}", task_id=root_task_id)
         task_id = str(item.get("taskId") or "").strip()
-        input_path = str(item.get("input") or "").strip()
         if not task_id:
             return emit_error("INPUT_NOT_FOUND", f"Missing taskId for batch task {index + 1}", task_id=root_task_id)
+
+    for index, item in enumerate(raw_tasks):
+        task_id = str(item["taskId"]).strip()
+        input_path = str(item.get("input") or "").strip()
         if not input_path:
-            return emit_error("INPUT_NOT_FOUND", f"Missing input path for batch task {task_id}", task_id=task_id)
+            emit_error("INPUT_NOT_FOUND", f"Missing input path for batch task {task_id}", task_id=task_id)
+            continue
         source_path = Path(input_path)
-        if not source_path.exists():
-            return emit_error("INPUT_NOT_FOUND", f"Input path does not exist: {input_path}", task_id=task_id)
+        try:
+            source_path.stat()
+        except OSError as error:
+            _emit_input_error(error, task_id)
+            continue
         try:
             audio_tracks = _normalize_audio_tracks(item.get("audioTracks"))
         except ValueError as exc:
-            return emit_error("INFERENCE_FAILED", str(exc), task_id=task_id)
+            emit_error("INFERENCE_FAILED", str(exc), task_id=task_id)
+            continue
         batch_tasks.append({
             "taskId": task_id,
             "input": str(source_path),
@@ -1159,11 +1189,14 @@ def cmd_infer_batch(payload: dict[str, Any]) -> int:
             "audioTracks": audio_tracks,
         })
 
+    if not batch_tasks:
+        return 1
+    prepare_task_id = batch_tasks[0]["taskId"]
     cleanup = ExitStack()
     separator = None
     active_task_id: str | None = None
     terminal_task_ids: set[str] = set()
-    failed = False
+    failed = len(batch_tasks) != len(raw_tasks)
     reuse = False
     last_progress: dict[str, Any] | None = None
     last_progress_task_id: str | None = None
@@ -1189,13 +1222,13 @@ def cmd_infer_batch(payload: dict[str, Any]) -> int:
             emit("task_started", {"model": payload.get("model"), "input": item["input"], "output": task_output}, task_id=item["taskId"])
             emit("task_stage", {"stage": "validating_input", "message": "Validating input"}, task_id=item["taskId"])
         logger = cleanup.enter_context(separation_logging(
-            root_task_id,
+            prepare_task_id,
             task_id_provider=current_log_task_id,
         ))
-        emit("task_stage", {"stage": "checking_device", "message": "Checking execution device"}, task_id=root_task_id)
+        emit("task_stage", {"stage": "checking_device", "message": "Checking execution device"}, task_id=prepare_task_id)
         separator = _prepare_separator(
             payload={**payload, "output": output_root, "saveAsFolder": save_as_folder},
-            task_id=root_task_id,
+            task_id=prepare_task_id,
             progress_callback=emit_batch_progress,
             logger=logger,
         )
@@ -1208,13 +1241,19 @@ def cmd_infer_batch(payload: dict[str, Any]) -> int:
                 try:
                     success_files = separator.process_folder(item["input"], int(item.get("inputIndex") or 1), item.get("audioTracks"))
                     assert_rocm_operation_succeeded()
-                except Exception:
-                    # Continue only for a recorded HIP failure. Unrelated backend
-                    # exceptions keep their existing batch-level handling.
+                except Exception as exc:
+                    # A recorded HIP failure takes precedence over the underlying exception.
                     try:
                         assert_rocm_operation_succeeded()
                     except Exception as item_exc:
                         _emit_inference_error(item_exc, task_id)
+                        terminal_task_ids.add(task_id)
+                        failed = True
+                        continue
+                    # Only errors attributed to this input are local. A shared dependency
+                    # or output directory failure still aborts the remaining batch.
+                    if isinstance(exc, OSError) and _refers_to_input(exc, item["input"]):
+                        _emit_input_error(exc, task_id)
                         terminal_task_ids.add(task_id)
                         failed = True
                         continue
@@ -1324,11 +1363,9 @@ def cmd_infer(payload: dict[str, Any]) -> int:
         return 0
     except RocmWorkerAbort as aborted:
         return _emit_inference_error(aborted.error, task_id)
-    except ModelNotFoundError as exc:
-        return emit_error("MODEL_NOT_FOUND", str(exc), traceback.format_exc(), task_id=task_id)
-    except ModelDownloadError as exc:
-        return emit_error("MODEL_DOWNLOAD_FAILED", str(exc), traceback.format_exc(), task_id=task_id)
     except Exception as exc:
+        if isinstance(exc, OSError) and _refers_to_input(exc, input_path):
+            return _emit_input_error(exc, task_id)
         return _emit_inference_error(exc, task_id)
     finally:
         _release_separator(separator, reuse=reuse)

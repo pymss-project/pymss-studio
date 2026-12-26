@@ -146,6 +146,7 @@ class InferenceLifecycleTests(unittest.TestCase):
 
         self.pymss.MSSeparator = SeparatorBase
         with mock.patch.dict(sys.modules, {"pymss": self.pymss}), \
+                mock.patch("worker_infer_accel.optimize_separator_inference", return_value={"autoBatchSize": None, "winSdpaGuardCount": 0}), \
                 mock.patch("worker_rocm.configure_rocm_runtime"), \
                 mock.patch("worker_rocm.run_rocm_inference", side_effect=lambda action, *_args: action()):
             separator_type = worker_infer._studio_separator_type()
@@ -255,6 +256,155 @@ class InferenceLifecycleTests(unittest.TestCase):
 
 
 class BatchInferenceLifecycleTests(unittest.TestCase):
+    def test_invalid_inputs_only_fail_their_own_tasks(self) -> None:
+        for invalid in (0, 1, 2, "tracks", "all"):
+            with self.subTest(invalid=invalid), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                tasks = []
+                valid = []
+                for index in range(3):
+                    path = root / f"{index}.wav"
+                    item = {"taskId": str(index), "input": str(path), "inputIndex": index + 7}
+                    if invalid == "tracks" and index == 0:
+                        path.touch()
+                        item["audioTracks"] = [0]
+                    elif invalid == "all" or index == invalid:
+                        if index == 1:
+                            item["input"] = ""
+                    else:
+                        path.touch()
+                        valid.append(item)
+                    tasks.append(item)
+                separator = mock.Mock()
+                separator.process_folder.side_effect = lambda path, *_: [path]
+                separator.studio_outputs.return_value = []
+                payload = {"taskId": "0", "tasks": tasks, "output": str(root / "out")}
+                with mock.patch.object(worker_infer, "_prepare_separator", return_value=separator) as prepare, \
+                     mock.patch.object(worker_infer, "separation_logging") as logs, \
+                     mock.patch.object(worker_infer, "emit") as events, \
+                     mock.patch.object(worker_infer, "emit_error", return_value=1) as errors:
+                    self.assertEqual(worker_infer.cmd_infer_batch(payload), 1)
+                ids = [item["taskId"] for item in valid]
+                code = "INFERENCE_FAILED" if invalid == "tracks" else "INPUT_NOT_FOUND"
+                self.assertEqual([(e.kwargs["task_id"], e.args[0]) for e in errors.call_args_list],
+                                 [(str(i), code) for i in range(3) if str(i) not in ids])
+                for kind in ("task_started", "task_done"):
+                    self.assertEqual([e.kwargs["task_id"] for e in events.call_args_list if e.args[0] == kind], ids)
+                if not valid:
+                    prepare.assert_not_called()
+                    self.assertFalse((root / "out").exists())
+                    continue
+                self.assertEqual(prepare.call_count, 1)
+                self.assertEqual(prepare.call_args.kwargs["task_id"], ids[0])
+                self.assertEqual(logs.call_args.args[0], ids[0])
+                self.assertEqual([e.kwargs["task_id"] for e in events.call_args_list
+                                  if e.args[1].get("stage") == "checking_device"], ids[:1])
+                self.assertEqual(separator.process_folder.call_args_list,
+                                 [mock.call(item["input"], item["inputIndex"], None) for item in valid])
+
+    def test_batch_model_failures_keep_the_recovery_code_for_unfinished_tasks(self) -> None:
+        for error, code in ((worker_infer.ModelNotFoundError, "MODEL_NOT_FOUND"),
+                            (worker_infer.ModelDownloadError, "MODEL_DOWNLOAD_FAILED")):
+            with self.subTest(code=code), tempfile.TemporaryDirectory() as temporary:
+                source = Path(temporary) / "input.wav"
+                source.touch()
+                tasks = [{"taskId": "missing"}, *[{"taskId": key, "input": str(source)} for key in ("a", "b")]]
+                with mock.patch.object(worker_infer, "_prepare_separator", side_effect=error("model issue")), \
+                     mock.patch.object(worker_infer, "emit"), \
+                     mock.patch.object(worker_infer, "emit_error", return_value=1) as errors:
+                    self.assertEqual(worker_infer.cmd_infer_batch({"tasks": tasks, "output": temporary}), 1)
+                self.assertEqual([(e.kwargs["task_id"], e.args[0]) for e in errors.call_args_list],
+                                 [("missing", "INPUT_NOT_FOUND"), ("a", code), ("b", code)])
+                self.assertIn("model issue", errors.call_args.args[2])
+
+    def test_denied_input_does_not_fail_other_items_before_or_during_inference(self):
+        for stage in ("preflight", "processing"):
+            with self.subTest(stage=stage), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                paths = [root / f"{name}.wav" for name in "ABC"]
+                for path in paths:
+                    path.touch()
+                tasks = [{"taskId": path.stem, "input": str(path)} for path in paths]
+                separator = mock.Mock()
+                separator.studio_outputs.return_value = []
+                stat = Path.stat
+
+                def inspect(path, *args, **kwargs):
+                    if stage == "preflight" and path == paths[1]:
+                        raise PermissionError(13, "Access denied", str(path))
+                    return stat(path, *args, **kwargs)
+
+                def process(path, *_):
+                    if stage == "processing" and Path(path) == paths[1]:
+                        raise PermissionError(13, "Access denied", path)
+                    return [path]
+
+                separator.process_folder.side_effect = process
+                with (mock.patch.object(worker_infer, "_prepare_separator", return_value=separator),
+                      mock.patch.object(Path, "stat", inspect),
+                      mock.patch.object(worker_infer, "emit") as events,
+                      mock.patch.object(worker_infer, "emit_error", return_value=1) as errors):
+                    status = worker_infer.cmd_infer_batch({"tasks": tasks, "output": str(root / "out")})
+                self.assertEqual(status, 1)
+                self.assertEqual([(c.kwargs["task_id"], c.args[0]) for c in errors.call_args_list], [("B", "INPUT_READ_FAILED")])
+                self.assertIn("Access denied", errors.call_args.args[1])
+                self.assertEqual([c.kwargs["task_id"] for c in events.call_args_list if c.args[0] == "task_done"], ["A", "C"])
+
+    def test_resolved_error_filename_is_still_attributed_to_the_selected_input(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "tracks").mkdir()
+            first, second = root / "first.wav", root / "second.wav"
+            first.touch()
+            second.touch()
+            tasks = [
+                {"taskId": "A", "input": str(root / "tracks" / ".." / first.name)},
+                {"taskId": "B", "input": str(second)},
+            ]
+            separator = mock.Mock()
+            separator.process_folder.side_effect = [PermissionError(13, "Access denied", str(first)), [second.name]]
+            separator.studio_outputs.return_value = []
+            with (mock.patch.object(worker_infer, "_prepare_separator", return_value=separator),
+                  mock.patch.object(worker_infer, "emit") as events,
+                  mock.patch.object(worker_infer, "emit_error", return_value=1) as errors):
+                self.assertEqual(worker_infer.cmd_infer_batch({"tasks": tasks, "output": str(root / "out")}), 1)
+            self.assertEqual([(e.kwargs["task_id"], e.args[0]) for e in errors.call_args_list], [("A", "INPUT_READ_FAILED")])
+            self.assertEqual([e.kwargs["task_id"] for e in events.call_args_list if e.args[0] == "task_done"], ["B"])
+
+    def test_denied_shared_output_still_stops_the_batch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            paths = [root / "first.wav", root / "second.wav"]
+            for path in paths:
+                path.touch()
+            tasks = [{"taskId": path.stem, "input": str(path)} for path in paths]
+            separator = mock.Mock()
+            separator.process_folder.side_effect = PermissionError(13, "Access denied", str(root / "out"))
+            with (mock.patch.object(worker_infer, "_prepare_separator", return_value=separator),
+                  mock.patch.object(worker_infer, "emit"),
+                  mock.patch.object(worker_infer, "emit_error", return_value=1) as errors):
+                self.assertEqual(worker_infer.cmd_infer_batch({"tasks": tasks, "output": str(root / "out")}), 1)
+            self.assertEqual(separator.process_folder.call_count, 1)
+            self.assertEqual([e.args[0] for e in errors.call_args_list], ["INFERENCE_FAILED", "INFERENCE_FAILED"])
+
+    def test_missing_shared_file_is_not_misclassified_as_a_disappearing_input(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            paths = [root / "first.wav", root / "second.wav"]
+            for path in paths:
+                path.touch()
+            tasks = [{"taskId": path.stem, "input": str(path)} for path in paths]
+            separator = mock.Mock()
+            separator.process_folder.side_effect = FileNotFoundError(2, "Missing dependency", str(root / "shared.bin"))
+            with (mock.patch.object(worker_infer, "_prepare_separator", return_value=separator),
+                  mock.patch.object(worker_infer, "emit"),
+                  mock.patch.object(worker_infer, "emit_error", return_value=1) as errors):
+                status = worker_infer.cmd_infer_batch({"tasks": tasks, "output": str(root / "output")})
+            self.assertEqual(status, 1)
+            self.assertEqual(separator.process_folder.call_count, 1)
+            self.assertEqual([(e.kwargs["task_id"], e.args[0]) for e in errors.call_args_list],
+                             [("first", "INFERENCE_FAILED"), ("second", "INFERENCE_FAILED")])
+
     def test_missing_output_marks_the_batch_failed_without_stopping_later_tasks(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

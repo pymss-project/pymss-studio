@@ -55,6 +55,32 @@ class StudioOutputNamingTests(unittest.TestCase):
         separator.save_audio = mock.Mock(side_effect=save_audio)
         return separator
 
+    def test_batch_continues_when_the_next_source_disappears_after_preflight(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            paths = [root / f"{key}.wav" for key in "ABC"]
+            for path in paths:
+                path.touch()
+            processed = []
+            tasks = [{"taskId": p.stem, "input": str(p), "inputIndex": index}
+                     for index, p in enumerate(paths, 5)]
+
+            def process(separator, path):
+                processed.append((Path(path).stem, separator._studio_input_contexts[Path(path).stem][0]["input_index"]))
+                if path == str(paths[0]):
+                    paths[1].rename(root / "moved.wav")
+                return [Path(path).name]
+
+            with (mock.patch.object(worker_infer, "_prepare_separator", return_value=self._new_separator()),
+                  mock.patch.object(_OutputSeparatorBase, "process_folder", autospec=True, side_effect=process),
+                  mock.patch.object(worker_infer, "emit") as events,
+                  mock.patch.object(worker_infer, "emit_error", return_value=1) as errors):
+                result = worker_infer.cmd_infer_batch({"tasks": tasks, "output": str(root / "output")})
+            self.assertEqual(result, 1)
+            self.assertEqual(processed, [("A", 5), ("C", 7)])
+            self.assertEqual([(e.kwargs["task_id"], e.args[0]) for e in errors.call_args_list], [("B", "INPUT_NOT_FOUND")])
+            self.assertEqual([e.kwargs["task_id"] for e in events.call_args_list if e.args[0] == "task_done"], ["A", "C"])
+
     def test_capture_excludes_stale_files_and_preserves_stem_underscores(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -337,6 +363,51 @@ class StudioOutputNamingTests(unittest.TestCase):
             self.assertEqual(emit_error.call_count, 1)
             self.assertEqual(emit_error.call_args.kwargs["task_id"], "video")
             self.assertEqual([call.kwargs["task_id"] for call in emit.call_args_list if call.args[0] == "task_done"], ["audio"])
+
+    def test_selected_track_read_error_preserves_input_recovery_for_batch_and_single_tasks(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            paths = [root / f"{name}.mkv" for name in "ABC"]
+            for path in paths:
+                path.touch()
+            tasks = [{"taskId": path.stem, "input": str(path), "audioTracks": [1]} for path in paths]
+            payload = {"model": "model.pth", "output": str(root / "out")}
+
+            def read(path, *, audio_tracks):
+                if Path(path) == paths[1]:
+                    raise PermissionError(13, "Access denied", path)
+                return [{"index": 1, "success": True}]
+
+            with (mock.patch.object(_OutputSeparatorBase, "process_audio_tracks", side_effect=read),
+                  mock.patch.object(worker_infer, "_prepare_separator", side_effect=lambda **_: self._new_separator()),
+                  mock.patch.object(worker_infer, "_resolve_separator_device"),
+                  mock.patch.object(worker_infer, "separation_logging"),
+                  mock.patch.object(worker_infer, "emit") as events,
+                  mock.patch.object(worker_infer, "emit_error", return_value=1) as errors):
+                self.assertEqual(worker_infer.cmd_infer_batch({**payload, "tasks": tasks}), 1)
+                self.assertEqual([e.kwargs["task_id"] for e in events.call_args_list if e.args[0] == "task_done"], ["A", "C"])
+                self.assertEqual(worker_infer.cmd_infer({**payload, **tasks[1]}), 1)
+            self.assertEqual([(e.kwargs["task_id"], e.args[0]) for e in errors.call_args_list],
+                             [("B", "INPUT_READ_FAILED"), ("B", "INPUT_READ_FAILED")])
+
+    def test_selected_track_shared_output_error_still_stops_the_batch(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            output = str(root / "out")
+            paths = [root / "A.mkv", root / "B.mkv"]
+            for path in paths:
+                path.touch()
+            tasks = [{"taskId": path.stem, "input": str(path), "audioTracks": [1]} for path in paths]
+            with (mock.patch.object(_OutputSeparatorBase, "process_audio_tracks",
+                                    side_effect=PermissionError(13, "Access denied", output)) as process,
+                  mock.patch.object(worker_infer, "_prepare_separator", return_value=self._new_separator()),
+                  mock.patch.object(worker_infer, "separation_logging"),
+                  mock.patch.object(worker_infer, "emit"),
+                  mock.patch.object(worker_infer, "emit_error", return_value=1) as errors):
+                self.assertEqual(worker_infer.cmd_infer_batch({"tasks": tasks, "output": output}), 1)
+            process.assert_called_once()
+            self.assertEqual([(e.kwargs["task_id"], e.args[0]) for e in errors.call_args_list],
+                             [("A", "INFERENCE_FAILED"), ("B", "INFERENCE_FAILED")])
 
     def test_selected_track_requires_kernel_support_instead_of_falling_back(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

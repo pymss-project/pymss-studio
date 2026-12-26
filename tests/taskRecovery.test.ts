@@ -15,7 +15,9 @@ function failure(errorCode: string, runConfig: Record<string, unknown> = { runMo
 describe('task recovery actions', () => {
   it('maps failure codes to the setting that resolves them', () => {
     assert.equal(taskRecoveryAction(failure('INPUT_NOT_FOUND')), 'input')
+    assert.equal(taskRecoveryAction(failure('INPUT_READ_FAILED')), 'input')
     assert.equal(taskRecoveryAction(failure('MODEL_NOT_FOUND')), 'models')
+    assert.equal(taskRecoveryAction(failure('MODEL_DOWNLOAD_FAILED')), 'models')
     assert.equal(taskRecoveryAction(failure('INFERENCE_PARAMS_INVALID')), 'parameters')
     assert.equal(taskRecoveryAction(failure('ROCM_OUT_OF_MEMORY')), 'parameters')
     assert.equal(taskRecoveryAction(failure('RUNTIME_OUTDATED')), 'updates')
