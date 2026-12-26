@@ -5,6 +5,7 @@ import { useTaskStore } from '@/stores/task'
 import { useWorkbenchStore, type WorkflowWorkbenchSession } from '@/stores/workbench'
 import { useWorkflowStore } from '@/stores/workflow'
 import { cloneWorkflow } from '@/workflows/workbench'
+import { compactWorkbenchJob } from '@/features/tasks/workbenchBatch'
 import { createWorkbenchBridge, type WorkbenchAction } from '@/workflows/workbenchBridge'
 import { isMainTaskOwner } from '@/utils/taskOwner'
 import { isTauriRuntime } from '@/utils/appStore'
@@ -23,7 +24,7 @@ export function initializeWorkbenchBridge() {
     ...(isMainTaskOwner() ? { host: {
       snapshot: (key: string, includeSession: boolean) => cloneWorkflow({
         workflowKey: key,
-        jobs: tasks.allJobs.filter(job => job.primary.runConfig?.workbench && job.primary.runConfig.workflowId === key),
+        jobs: tasks.allJobs.filter(job => job.primary.runConfig?.workbench && job.primary.runConfig.workflowId === key).map(compactWorkbenchJob),
         ...(includeSession ? { session: workbench.session(key) } : {}),
       }),
       remember: (key: string, session: WorkflowWorkbenchSession) => {

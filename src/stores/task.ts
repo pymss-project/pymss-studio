@@ -44,6 +44,7 @@ import { findWorkflowModel, replayWorkflowParameters, resolveWorkflowNode, workf
 import type { ComfyExportParameterPlan } from '@/workflows/comfyExport'
 import { describeTaskReminder, showTaskNotification } from '@/features/tasks/reminders'
 import { failedTasksToRetry } from '@/features/tasks/recovery'
+import { compactWorkbenchTasks, copyWorkflowRunConfig, restoreWorkbenchBatch, withoutBatchInputs } from '@/features/tasks/workbenchBatch'
 
 const studioLog = createLogger('ui.stores.task')
 
@@ -872,7 +873,7 @@ export const useTaskStore = defineStore('task', () => {
     if (historySave?.version === historyVersion) return historySave.promise
     const version = historyVersion
     const promise = saveAppStore('task-history', {
-      tasks: tasks.value.map((task) => ({ ...task, logs: task.logs.slice(-120) })),
+      tasks: compactWorkbenchTasks(tasks.value).map(task => ({ ...task, logs: task.logs.slice(-120) })),
     } satisfies PersistedTaskState)
     historySave = { version, promise }
     try {
@@ -924,6 +925,7 @@ export const useTaskStore = defineStore('task', () => {
       loadAppStore<PersistedTaskState>('task-history'),
       loadAppStore<PersistedSeparateState>('separate-state'),
     ])
+    if (stored?.tasks) restoreWorkbenchBatch(stored.tasks)
     // Older versions retained result-page deletions as hidden task records.
     tasks.value = (stored?.tasks || []).filter(task => !task.resultHidden).map((task) => normalizeTask(task, windowsPaths.value))
     activeTaskId.value = tasks.value[0]?.id || null
@@ -1480,7 +1482,7 @@ export const useTaskStore = defineStore('task', () => {
       files: [],
       outputs: [],
       logs: [localLogRecord(`Queued workflow: ${workflow.name}`, 'task.queued', 'info', { taskId: id })],
-      runConfig: preparedConfig ? cloneWorkflow(preparedConfig) : buildWorkflowRunConfig(workflow, outputLayout, outputNaming),
+      runConfig: preparedConfig ? copyWorkflowRunConfig(preparedConfig) : buildWorkflowRunConfig(workflow, outputLayout, outputNaming),
     }
     tasks.value.unshift(task)
     rememberSessionTasks([task])
@@ -2649,11 +2651,10 @@ export const useTaskStore = defineStore('task', () => {
     base.workflowParameters = await prepareWorkflowParameterPlan(workflowParameterTargets(workflow.definition), base)
     const createdTasks = prepared.runs.map((run, batchIndex) => {
       const created = createQueuedWorkflowTask(run.input, runtimeEntry, jobId, directory, layout, undefined, batchIndex, base)
-      const config = tasks.value.find(task => task.id === created.id)!.runConfig!
-      config.workbench = {
+      created.runConfig!.workbench = {
         version: 1, ...(nativeGraph ? { nativeGraph: true as const } : {}), sourceUpdatedAt: workflow.updatedAt,
-        sourceDefinition: cloneWorkflow(workflow.definition), bindings: cloneWorkflow(bindings),
-        inputs: cloneWorkflow(run.inputs), outputs: cloneWorkflow(run.outputs),
+        sourceDefinition: workflow.definition, bindings,
+        inputs: run.inputs, outputs: run.outputs,
       }
       return created
     })
@@ -2666,7 +2667,7 @@ export const useTaskStore = defineStore('task', () => {
     const existing = tasks.value.find((t) => t.id === taskId)
     if (!existing) return
     if (existing.runConfig?.workbench && existing.runConfig.workflowDefinition) {
-      const config = cloneWorkflow(existing.runConfig)
+      const config = { ...existing.runConfig }
       if (config.workflowParameters) config.workflowParameters = replayWorkflowParameters(config.workflowParameters, existing.workflowParameterResults)
       const snapshot = config.workbench!
       const created = createQueuedWorkflowTask(existing.input, {
@@ -2741,7 +2742,7 @@ export const useTaskStore = defineStore('task', () => {
     const errors: { taskId: string; message: string }[] = []
     for (const previous of sortJobTasks(candidates)) {
       const key = JSON.stringify([taskJobId(previous), previous.model, previous.jobOutput,
-        previous.runConfig, previous.workflowParameterResults])
+        withoutBatchInputs(previous.runConfig), previous.workflowParameterResults])
       const group = groups.get(key) || { jobId: createRunId('job'), batchIndex: 0 }
       groups.set(key, group)
       try {

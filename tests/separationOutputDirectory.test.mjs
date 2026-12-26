@@ -227,6 +227,73 @@ for (const layout of ['flat', 'folders']) {
   })
 }
 
+test('workbench batches share one input list through history, remote selection and retries', async () => {
+  const values = storage()
+  const task = await newStore()
+  const files = ['one', 'two', 'three', 'four'].map(name => 'D:/Audio/' + name + '.wav')
+  const bindings = { inputs: { input: { files: [...files] } }, outputs: {}, primaryInput: 'input', outputLayout: 'flat' }
+  const submitted = await task.startWorkbenchInference(workflow, bindings)
+  bindings.inputs.input.files.reverse()
+  const snapshot = item => item.runConfig.workbench
+  assert.equal(snapshot(submitted.tasks[0]).bindings, snapshot(submitted.tasks[1]).bindings)
+  assert.deepEqual(snapshot(submitted.tasks[0]).bindings.inputs.input.files, files)
+  for (const item of task.tasks) item.status = 'failed'
+  task.removeTask(submitted.tasks[0].id)
+  await runWindowCloseGuards()
+  const history = JSON.parse(values.get('pymss-studio:task-history'))
+  assert.equal(history.tasks.length, 3)
+  const countPaths = items => items.reduce((n, item) => n + (snapshot(item).bindings.inputs.input?.files.length || 0), 0)
+  assert.equal(countPaths(history.tasks), files.length)
+
+  const restored = await newStore()
+  const job = restored.allJobs.find(item => item.id === submitted.jobId)
+  assert.deepEqual(job.tasks.map(item => item.input), files.slice(1))
+  const { compactWorkbenchJob } = await vite.ssrLoadModule('/src/features/tasks/workbenchBatch.ts')
+  const { useWorkbenchStore } = await vite.ssrLoadModule('/src/stores/workbench.ts')
+  const remote = JSON.parse(JSON.stringify(compactWorkbenchJob(job)))
+  assert.equal(countPaths([remote.primary, ...remote.tasks]), files.length)
+  const mirror = useWorkbenchStore()
+  mirror.applyRemoteState({ workflowKey: workflow.id, jobs: [remote] })
+  const mirrored = mirror.remoteJobs[workflow.id][0]
+  for (const item of mirrored.tasks) {
+    assert.equal(snapshot(item).bindings, snapshot(mirrored.primary).bindings)
+    assert.deepEqual(snapshot(item).bindings.inputs.input.files, files)
+  }
+  assert.deepEqual(snapshot(job.tasks.at(-1)).bindings.inputs.input.files, files)
+  const retries = restored.retryFailedTasks(job.tasks.map(item => item.id))
+  assert.deepEqual(retries.errors, [])
+  assert.deepEqual(retries.tasks.map(item => item.input), files.slice(1))
+  assert.equal(new Set(retries.tasks.map(item => item.jobId)).size, 1)
+  assert.deepEqual(snapshot(retries.tasks.at(-1)).bindings.inputs.input.files, files)
+  assert.equal(snapshot(retries.tasks[0]).bindings, snapshot(retries.tasks[1]).bindings)
+})
+
+test('old workbench history preserves each job and single-item retry after removing its stored representative', async () => {
+  const values = storage()
+  const task = await newStore()
+  for (const prefix of ['first', 'second']) {
+    const files = [1, 2, 3].map(i => 'D:/Audio/' + prefix + i + '.wav')
+    await task.startWorkbenchInference(workflow, {
+      inputs: { input: { files } }, outputs: {}, primaryInput: 'input', outputLayout: 'flat',
+    })
+  }
+  for (const item of task.tasks) item.status = 'failed'
+  await runWindowCloseGuards()
+  values.set('pymss-studio:task-history', JSON.stringify({ tasks: task.tasks }))
+  const legacy = await newStore()
+  legacy.removeTask(legacy.tasks[0].id)
+  await runWindowCloseGuards()
+  const restored = await newStore()
+  for (const job of restored.allJobs) {
+    const item = job.tasks.at(-1)
+    const retry = await restored.retryTask(item.id)
+    assert.equal(retry.input, item.input)
+    const prefix = item.input.includes('first') ? 'first' : 'second'
+    assert.deepEqual(retry.runConfig.workbench.bindings.inputs.input.files,
+      [1, 2, 3].map(i => 'D:/Audio/' + prefix + i + '.wav'))
+  }
+})
+
 test('clearing the simple workbench directory restores the default for new runs', async () => {
   storage()
   const task = await newStore()

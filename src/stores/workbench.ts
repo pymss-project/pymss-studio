@@ -1,5 +1,6 @@
 import { defineStore } from 'pinia'
 import { reactive } from 'vue'
+import { restoreWorkbenchBatch } from '../features/tasks/workbenchBatch.ts'
 import { createWorkflowBindings, type WorkflowRuntimeBindings } from '../workflows/workbench.ts'
 import type { SeparationJob } from './task.ts'
 import type { WorkbenchState } from '../workflows/workbenchBridge.ts'
@@ -24,6 +25,7 @@ export const useWorkbenchStore = defineStore('workbench', () => {
     }
   }
   function applyRemoteState(state: WorkbenchState, preserveInputs = false) {
+    for (const job of state.jobs) restoreWorkbenchBatch([job.primary, ...job.tasks])
     remoteJobs[state.workflowKey] = state.jobs
     const target = session(state.workflowKey)
     if (state.session) {
