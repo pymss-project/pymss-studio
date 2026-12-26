@@ -9,7 +9,7 @@ const descriptor = parse(readFileSync(new URL('../src/views/ResultsView.vue', im
 const source = ts.createSourceFile('results.ts', descriptor.scriptSetup.content, ts.ScriptTarget.Latest, true)
 const names = new Set(['removalItems', 'removeResultRecords', 'cleanupLinkedEditorProjects', 'ensureLinkedEditorProjectsClosed',
   'handleRemoveResult', 'handleRemoveSelected', 'handleClearResults', 'groupTaskIds', 'trashEmptyDirs',
-  'trashTargetsForItems', 'trashEmptyDirsForItems'])
+  'trashTargetsForItems', 'trashEmptyDirsForItems', 'confirmRemovalAfterTrashFailure', 'recycleAndRemoveResults'])
 const statements = source.statements.filter(statement => ts.isFunctionDeclaration(statement) && names.has(statement.name?.text))
 assert.equal(statements.length, names.size)
 const code = ts.transpileModule(statements.map(statement => statement.getText(source)).join('\n'), {
@@ -21,10 +21,10 @@ function environment({ open = false, cleanupFailed = false, writeFailed = false,
   const items = [{ id: 'success' }, { id: 'failed-sibling' }]
   const group = { id: 'run', items: [items[0]] }
   const state = {
-    Error, Set, ref: value => ({ value }), NCheckbox: 'checkbox',
+    Error, Set, ref: value => ({ value }), NCheckbox: 'checkbox', studioLog: { warn() {} },
     h(type, props) { if (type === 'checkbox') checks.push(props); return {} }, t: key => key,
     selectedResultIds: { value: ['run'] }, selecting: { value: true }, resultGroups: { value: [group] },
-    dialog: { warning(options) { dialogs.push(options); options.content() } },
+    dialog: { warning(options) { dialogs.push(options); if (typeof options.content === 'function') options.content() } },
     message: Object.fromEntries(['success', 'warning', 'error'].map(level => [level, message => messages.push([level, message])])),
     editor: {
       async listOpenProjectsForTasks() { calls.push('check-projects'); return open ? ['edit_success'] : [] },
@@ -52,6 +52,97 @@ function environment({ open = false, cleanupFailed = false, writeFailed = false,
 }
 
 for (const action of ['handleRemoveResult', 'handleRemoveSelected', 'handleClearResults']) {
+  test(`${action} distinguishes empty directory failures from files and shared outputs`, async () => {
+    for (const [failed, retained] of [[0, 0], [1, 0], [0, 1]]) {
+      for (const confirm of [true, false]) {
+        const env = environment({ retained })
+        const folder = 'D:/out/session'
+        const translations = []
+        env.state.t = (key, params) => {
+          translations.push({ key, params })
+          return key
+        }
+        env.state.task.resultTrashEmptyDirs = () => [folder]
+        env.state.task.trashResultPaths = async (paths, dirs) => {
+          assert.deepEqual(Array.from(dirs), [folder])
+          return { trashed: paths.slice(failed), failed: [...paths.slice(0, failed), folder] }
+        }
+        env.open(action)
+        const pending = env.confirm(true)
+        await new Promise(resolve => setImmediate(resolve))
+        const prompt = env.dialogs.at(-1)
+        const summary = failed ? 'results.trashFailureWithFolders' : 'results.trashFoldersOnlyConfirm'
+        assert.equal(prompt.content, summary)
+        const params = translations.find(item => item.key === summary).params
+        assert.deepEqual({ ...params }, failed ? { failed, total: 2 - retained, folders: 1 } : { count: 1 })
+        assert.equal(prompt.positiveText, 'results.deleteRecordsAndProjects')
+        if (confirm) prompt.onPositiveClick()
+        else prompt.onNegativeClick()
+        await pending
+        if (confirm) {
+          const files = failed + retained
+          const remaining = files ? 'results.removedWithFoldersRemaining' : 'results.removedOnlyFoldersRemaining'
+          assert.deepEqual({ ...translations.find(item => item.key === remaining).params }, files ? { files, folders: 1 } : { count: 1 })
+          assert.ok(!translations.some(item => item.key === 'results.removedWithFilesRemaining'))
+        } else {
+          assert.deepEqual(env.calls, ['check-projects'])
+          assert.equal(env.messages.at(-1)[1], 'results.recordsAndProjectsKept')
+        }
+      }
+    }
+  })
+
+  for (const outcome of ['partial', 'all', 'unknown']) {
+    test(`${action} requires explicit project deletion after ${outcome} trash failure`, async () => {
+      for (const confirm of [false, true]) {
+        const env = environment()
+        env.state.task.trashResultPaths = async paths => {
+          if (outcome === 'unknown') throw new Error('Trash operation interrupted')
+          return { failed: outcome === 'all' ? paths : paths.slice(0, 1) }
+        }
+        env.open(action)
+        const pending = env.confirm(true)
+        await new Promise(resolve => setImmediate(resolve))
+        const prompt = env.dialogs.at(-1)
+        assert.equal(prompt.positiveText, 'results.deleteRecordsAndProjects')
+        assert.equal(prompt.negativeText, 'results.keepRecordsAndProjects')
+        assert.equal(prompt.autoFocus, false)
+        assert.equal(prompt.content, outcome === 'unknown' ? 'results.trashOutcomeUnknown' : 'results.trashFailureConfirm')
+        if (confirm) prompt.onPositiveClick()
+        else prompt.onNegativeClick()
+        await pending
+        assert.deepEqual(env.calls.slice(1).map(call => call[0]), confirm ? ['projects', 'records'] : [])
+        const expected = outcome === 'unknown' ? 'results.removedTrashUnknown' : 'results.removedWithFilesRemaining'
+        assert.equal(env.messages.at(-1)[1], confirm ? expected : 'results.recordsAndProjectsKept')
+      }
+    })
+  }
+
+  test(`${action} dismisses the trash error safely by Escape, mask or close`, async () => {
+    for (const handler of ['onEsc', 'onMaskClick', 'onClose']) {
+      const env = environment()
+      env.state.task.trashResultPaths = async paths => ({ failed: paths })
+      env.open(action)
+      const pending = env.confirm(true)
+      await new Promise(resolve => setImmediate(resolve))
+      env.dialogs.at(-1)[handler]()
+      await pending
+      assert.deepEqual(env.calls, ['check-projects'])
+    }
+  })
+
+  test(`${action} retains records if project cleanup fails after the second confirmation`, async () => {
+    const env = environment({ cleanupFailed: true })
+    env.state.task.trashResultPaths = async paths => ({ failed: paths })
+    env.open(action)
+    const pending = env.confirm(true)
+    await new Promise(resolve => setImmediate(resolve))
+    env.dialogs.at(-1).onPositiveClick()
+    assert.equal(await pending, false)
+    assert.equal(env.messages.at(-1)[1], 'results.removeEditorProjectsFailed')
+    assert.ok(!env.calls.some(call => call[0] === 'records'))
+  })
+
   test(`${action} always removes projects and full batch records while retaining unchecked output files`, async () => {
     const env = environment()
     env.open(action)

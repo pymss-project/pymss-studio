@@ -3588,39 +3588,26 @@ fn is_link_metadata(metadata: &std::fs::Metadata) -> bool {
     metadata.file_type().is_symlink()
 }
 
-fn is_effectively_empty_dir(path: &Path) -> bool {
-    let Ok(metadata) = std::fs::symlink_metadata(path) else {
-        return false;
-    };
+fn is_effectively_empty_dir(path: &Path) -> std::io::Result<bool> {
+    let metadata = std::fs::symlink_metadata(path)?;
     if !metadata.is_dir() || is_link_metadata(&metadata) {
-        return false;
+        return Ok(false);
     }
-    let entries = match std::fs::read_dir(path) {
-        Ok(entries) => entries,
-        Err(_) => return false,
-    };
-    for entry in entries {
-        let Ok(entry) = entry else {
-            return false;
-        };
-        let child = entry.path();
-        let Ok(metadata) = std::fs::symlink_metadata(&child) else {
-            return false;
-        };
+    for entry in std::fs::read_dir(path)? {
+        let child = entry?.path();
+        let metadata = std::fs::symlink_metadata(&child)?;
         if is_link_metadata(&metadata) {
-            return false;
+            return Ok(false);
         }
         if metadata.is_dir() {
-            if !is_effectively_empty_dir(&child) {
-                return false;
+            if !is_effectively_empty_dir(&child)? {
+                return Ok(false);
             }
-            continue;
-        }
-        if !metadata.is_file() || !is_ignored_empty_dir_file(&child) {
-            return false;
+        } else if !metadata.is_file() || !is_ignored_empty_dir_file(&child) {
+            return Ok(false);
         }
     }
-    true
+    Ok(true)
 }
 
 fn normalize_trash_empty_dirs(paths: Vec<String>) -> Vec<String> {
@@ -3638,20 +3625,46 @@ fn normalize_trash_empty_dirs(paths: Vec<String>) -> Vec<String> {
 
 #[tauri::command]
 pub async fn move_paths_to_trash(paths: Vec<String>, empty_dirs: Option<Vec<String>>) -> AppResult<TrashResult> {
+    Ok(trash_targets(paths, empty_dirs.unwrap_or_default(), |path| path.metadata()))
+}
+
+fn trash_targets(
+    paths: Vec<String>,
+    empty_dirs: Vec<String>,
+    inspect: impl Fn(&Path) -> std::io::Result<std::fs::Metadata>,
+) -> TrashResult {
     let mut trashed = Vec::new();
     let mut failed = Vec::new();
-    for path in paths {
+    let files = paths.into_iter().map(|path| (path, false));
+    let folders = normalize_trash_empty_dirs(empty_dirs).into_iter().map(|path| (path, true));
+    for (path, folder) in files.chain(folders) {
         let target = Path::new(&path);
-        if !target.is_absolute() {
+        if !target.is_absolute() || (folder && target.parent().is_none()) {
             failed.push(path);
             continue;
         }
-        // 已不存在的路径视为已删除，无需报错
-        if !target.exists() {
-            trashed.push(path);
-            continue;
-        }
-        if !target.is_file() {
+        // Only a confirmed absence is equivalent to successful cleanup.
+        let metadata = match inspect(target) {
+            Ok(metadata) => metadata,
+            Err(error) => {
+                if error.kind() == std::io::ErrorKind::NotFound {
+                    trashed.push(path);
+                } else {
+                    failed.push(path);
+                }
+                continue;
+            }
+        };
+        if folder {
+            match is_effectively_empty_dir(target) {
+                Ok(true) => {}
+                Ok(false) => continue,
+                Err(_) => {
+                    failed.push(path);
+                    continue;
+                }
+            }
+        } else if !metadata.is_file() {
             failed.push(path);
             continue;
         }
@@ -3660,24 +3673,7 @@ pub async fn move_paths_to_trash(paths: Vec<String>, empty_dirs: Option<Vec<Stri
             Err(_) => failed.push(path),
         }
     }
-    for path in normalize_trash_empty_dirs(empty_dirs.unwrap_or_default()) {
-        let target = Path::new(&path);
-        if !target.exists() {
-            trashed.push(path);
-            continue;
-        }
-        if !target.is_absolute() || target.parent().is_none() || !target.is_dir() {
-            continue;
-        }
-        if !is_effectively_empty_dir(target) {
-            continue;
-        }
-        match trash::delete(target) {
-            Ok(()) => trashed.push(path),
-            Err(_) => failed.push(path),
-        }
-    }
-    Ok(TrashResult { trashed, failed })
+    TrashResult { trashed, failed }
 }
 
 #[cfg(test)]
@@ -3751,6 +3747,27 @@ mod tests {
     }
 
     #[test]
+    fn trash_reports_unreadable_targets_and_accepts_only_confirmed_absence() {
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("mix.wav");
+        let folder = root.path().join("output");
+        let missing = root.path().join("missing.wav");
+        fs::write(&file, b"audio").unwrap();
+        fs::create_dir(&folder).unwrap();
+        let result = trash_targets(
+            vec![path_to_string(&file), path_to_string(&missing)],
+            vec![path_to_string(&folder)],
+            |path| {
+                if path == missing { path.metadata() }
+                else { Err(std::io::ErrorKind::PermissionDenied.into()) }
+            },
+        );
+        assert_eq!(result.trashed, vec![path_to_string(&missing)]);
+        assert_eq!(result.failed, vec![path_to_string(&file), path_to_string(&folder)]);
+        assert!(file.is_file() && folder.is_dir());
+    }
+
+    #[test]
     fn effectively_empty_dir_allows_ds_store_and_empty_children() {
         let root = temp_test_dir("empty-dir-ds-store");
         let child = root.join("album").join("track");
@@ -3758,7 +3775,7 @@ mod tests {
         fs::write(root.join(".DS_Store"), b"finder metadata").expect("write ds store");
         fs::write(child.join(".DS_Store"), b"finder metadata").expect("write nested ds store");
 
-        assert!(is_effectively_empty_dir(&root));
+        assert!(is_effectively_empty_dir(&root).unwrap());
 
         fs::remove_dir_all(&root).expect("remove test dir");
     }
@@ -3769,7 +3786,7 @@ mod tests {
         fs::create_dir_all(&root).expect("create test dir");
         fs::write(root.join("vocals.wav"), b"audio").expect("write user file");
 
-        assert!(!is_effectively_empty_dir(&root));
+        assert!(!is_effectively_empty_dir(&root).unwrap());
 
         fs::remove_dir_all(&root).expect("remove test dir");
     }
@@ -3994,9 +4011,9 @@ mod tests {
     fn empty_directory_checks_do_not_follow_links_or_directory_cycles() {
         let root = temp_test_dir("empty-directory-links");
         fs::create_dir_all(&root).unwrap();
-        assert!(is_effectively_empty_dir(&root));
+        assert!(is_effectively_empty_dir(&root).unwrap());
         fs::write(root.join(".DS_Store"), b"metadata").unwrap();
-        assert!(is_effectively_empty_dir(&root));
+        assert!(is_effectively_empty_dir(&root).unwrap());
         let link = root.join("loop");
         #[cfg(unix)]
         std::os::unix::fs::symlink(&root, &link).unwrap();
@@ -4008,8 +4025,8 @@ mod tests {
                 .output().expect("create directory junction");
             assert!(status.status.success());
         }
-        assert!(!is_effectively_empty_dir(&link));
-        assert!(!is_effectively_empty_dir(&root));
+        assert!(!is_effectively_empty_dir(&link).unwrap());
+        assert!(!is_effectively_empty_dir(&root).unwrap());
         let result = remove_editor_project_dirs(&root, &["loop".to_string()], &["task".to_string()]);
         assert_eq!(result.failed_project_ids, vec!["loop".to_string()]);
         assert!(root.is_dir());
@@ -4017,7 +4034,7 @@ mod tests {
         fs::remove_file(&link).unwrap();
         #[cfg(windows)]
         fs::remove_dir(&link).unwrap();
-        assert!(is_effectively_empty_dir(&root));
+        assert!(is_effectively_empty_dir(&root).unwrap());
         fs::remove_dir_all(&root).unwrap();
     }
 

@@ -19,6 +19,7 @@ import { usePagedSelection } from '@/composables/usePagedSelection'
 import { segmentIntersectsRect, type SelectionPoint } from '@/utils/selection'
 import { resultType, RESULT_TYPE_KEYS, type ResultType } from '@/utils/resultType'
 import { isAudioOutput } from '@/utils/stemOutputs'
+import { createLogger } from '@/utils/logger'
 import { NCheckbox, useDialog, useMessage } from 'naive-ui'
 
 type ResultSort = 'time_desc' | 'time_asc' | 'name_asc' | 'name_desc'
@@ -28,6 +29,7 @@ const { t } = useI18n()
 const task = useTaskStore()
 const editor = useEditorStore()
 const message = useMessage()
+const studioLog = createLogger('ui.results')
 const dialog = useDialog()
 
 const search = ref('')
@@ -278,39 +280,65 @@ function trashTargetsForItems(items: SeparationTask[]) {
 }
 
 function trashEmptyDirsForItems(items: SeparationTask[]) {
-  const seen = new Set<string>()
-  return items.flatMap((item) => trashEmptyDirs(item)).filter((path) => {
-    if (seen.has(path)) return false
-    seen.add(path)
-    return true
-  })
+  return new Set(items.flatMap(item => trashEmptyDirs(item)))
 }
 
 type RemoveMessageMode = 'single' | 'multiple'
 
-function confirmRemoveListOnly(failedCount: number, totalCount: number, mode: RemoveMessageMode) {
+function confirmRemovalAfterTrashFailure(failed: number | null, total: number, folders: number) {
+  const content = failed === null ? t('results.trashOutcomeUnknown')
+    : folders && !failed ? t('results.trashFoldersOnlyConfirm', { count: folders })
+    : folders ? t('results.trashFailureWithFolders', { failed, total, folders })
+    : t('results.trashFailureConfirm', { failed, total })
   return new Promise<boolean>((resolve) => {
-    let settled = false
-    const finish = (value: boolean) => {
-      if (settled) return
-      settled = true
-      resolve(value)
-    }
     dialog.warning({
       title: t('results.removeFilesConfirmTitle'),
-      content: t(mode === 'single' ? 'results.removeFilesConfirmContentSingle' : 'results.removeFilesConfirmContentMultiple', {
-        failed: failedCount,
-        total: totalCount,
-      }),
-      positiveText: t('results.removeListOnlyAction'),
-      negativeText: t('results.keepResultAction'),
+      content,
+      positiveText: t('results.deleteRecordsAndProjects'),
+      negativeText: t('results.keepRecordsAndProjects'),
       positiveButtonProps: { type: 'error' },
       negativeButtonProps: { secondary: true },
-      onPositiveClick: () => finish(true),
-      onNegativeClick: () => finish(false),
-      onClose: () => finish(false),
+      autoFocus: false,
+      onPositiveClick: () => resolve(true),
+      onNegativeClick: () => resolve(false),
+      onClose: () => resolve(false),
+      onMaskClick: () => resolve(false),
+      onEsc: () => resolve(false),
     })
   })
+}
+
+async function recycleAndRemoveResults(items: SeparationTask[], mode: RemoveMessageMode, finish: () => Promise<boolean>) {
+  if (!await ensureLinkedEditorProjectsClosed(items)) return false
+  const { paths, retained } = trashTargetsForItems(items)
+  let failed: number | null = 0
+  let failedFolders = 0
+  if (paths.length) {
+    const folders = trashEmptyDirsForItems(items)
+    try {
+      const result = await task.trashResultPaths(paths, [...folders])
+      failedFolders = result.failed.filter(path => folders.has(path)).length
+      failed = result.failed.length - failedFolders
+    } catch (error) {
+      studioLog.warn('Could not confirm the result of moving output files to trash', error)
+      failed = null
+    }
+    if ((failed !== 0 || failedFolders > 0) && !await confirmRemovalAfterTrashFailure(failed, paths.length, failedFolders)) {
+      message.warning(t('results.recordsAndProjectsKept'))
+      return
+    }
+  }
+
+  if (!await finish()) return false
+  if (failed === null) message.warning(t('results.removedTrashUnknown'))
+  else if (failedFolders) {
+    const files = failed + retained
+    message.warning(files ? t('results.removedWithFoldersRemaining', { files, folders: failedFolders })
+      : t('results.removedOnlyFoldersRemaining', { count: failedFolders }))
+  } else if (failed) message.warning(t('results.removedWithFilesRemaining', { count: failed + retained }))
+  else if (retained) message.success(t('results.removeFilesRetained', { count: retained }))
+  else if (!paths.length) message.warning(t(mode === 'single' ? 'results.removeNoFilesSingle' : 'results.removeNoFilesMultiple'))
+  else message.success(t(mode === 'single' ? 'results.removeFilesSuccessSingle' : 'results.removeFilesSuccessMultiple'))
 }
 
 function handleRemoveResult(group: ResultGroup) {
@@ -340,45 +368,7 @@ function handleRemoveResult(group: ResultGroup) {
         message.success(t('results.removeSuccess'))
         return
       }
-      if (!await ensureLinkedEditorProjectsClosed(items)) return false
-
-      const { paths: targets, retained } = trashTargetsForItems(items)
-      if (!targets.length) {
-        if (!await finishRemove()) return false
-        if (retained) message.success(t('results.removeFilesRetained', { count: retained }))
-        else message.warning(t('results.removeNoFilesSingle'))
-        return
-      }
-
-      try {
-        const result = await task.trashResultPaths(targets, trashEmptyDirsForItems(items))
-        if (!result.failed.length) {
-          if (!await finishRemove()) return false
-          if (retained) message.success(t('results.removeFilesRetained', { count: retained }))
-          else message.success(t('results.removeFilesSuccessSingle'))
-          return
-        }
-
-        const removeListOnly = await confirmRemoveListOnly(result.failed.length, targets.length, 'single')
-        if (!removeListOnly) {
-          message.warning(t('results.removeFilesKeptSingle'))
-          return
-        }
-        if (!await finishRemove()) return false
-        if (result.failed.length === targets.length) {
-          message.warning(t('results.removeFilesAllFailedListOnly'))
-        } else {
-          message.warning(t('results.removeFilesPartialListOnly', { count: result.failed.length + retained }))
-        }
-      } catch (error) {
-        const removeListOnly = await confirmRemoveListOnly(targets.length, targets.length, 'single')
-        if (!removeListOnly) {
-          message.error(error instanceof Error ? error.message : t('results.removeFilesFailed'))
-          return
-        }
-        if (!await finishRemove()) return false
-        message.warning(t('results.removeFilesAllFailedListOnly'))
-      }
+      return recycleAndRemoveResults(items, 'single', finishRemove)
     },
   })
 }
@@ -418,45 +408,7 @@ function handleRemoveSelected() {
       if (!deleteFiles.value) {
         return await finishRemove() ? undefined : false
       }
-      if (!await ensureLinkedEditorProjectsClosed(items)) return false
-
-      const { paths: targets, retained } = trashTargetsForItems(items)
-      if (!targets.length) {
-        if (!await finishRemove(true)) return false
-        if (retained) message.success(t('results.removeFilesRetained', { count: retained }))
-        else message.warning(t('results.removeNoFilesMultiple'))
-        return
-      }
-
-      try {
-        const result = await task.trashResultPaths(targets, trashEmptyDirsForItems(items))
-        if (!result.failed.length) {
-          if (!await finishRemove(true)) return false
-          if (retained) message.success(t('results.removeFilesRetained', { count: retained }))
-          else message.success(t('results.removeFilesSuccessMultiple'))
-          return
-        }
-
-        const removeListOnly = await confirmRemoveListOnly(result.failed.length, targets.length, 'multiple')
-        if (!removeListOnly) {
-          message.warning(t('results.removeFilesKeptMultiple'))
-          return
-        }
-        if (!await finishRemove(true)) return false
-        if (result.failed.length === targets.length) {
-          message.warning(t('results.removeFilesAllFailedListOnly'))
-        } else {
-          message.warning(t('results.removeFilesPartialListOnly', { count: result.failed.length + retained }))
-        }
-      } catch (error) {
-        const removeListOnly = await confirmRemoveListOnly(targets.length, targets.length, 'multiple')
-        if (!removeListOnly) {
-          message.error(error instanceof Error ? error.message : t('results.removeFilesFailed'))
-          return
-        }
-        if (!await finishRemove(true)) return false
-        message.warning(t('results.removeFilesAllFailedListOnly'))
-      }
+      return recycleAndRemoveResults(items, 'multiple', () => finishRemove(true))
     },
   })
 }
@@ -494,45 +446,7 @@ function handleClearResults() {
       if (!deleteFiles.value) {
         return await finishClear() ? undefined : false
       }
-      if (!await ensureLinkedEditorProjectsClosed(items)) return false
-
-      const { paths: targets, retained } = trashTargetsForItems(items)
-      if (!targets.length) {
-        if (!await finishClear(true)) return false
-        if (retained) message.success(t('results.removeFilesRetained', { count: retained }))
-        else message.warning(t('results.removeNoFilesMultiple'))
-        return
-      }
-
-      try {
-        const result = await task.trashResultPaths(targets, trashEmptyDirsForItems(items))
-        if (!result.failed.length) {
-          if (!await finishClear(true)) return false
-          if (retained) message.success(t('results.removeFilesRetained', { count: retained }))
-          else message.success(t('results.removeFilesSuccessMultiple'))
-          return
-        }
-
-        const removeListOnly = await confirmRemoveListOnly(result.failed.length, targets.length, 'multiple')
-        if (!removeListOnly) {
-          message.warning(t('results.removeFilesKeptMultiple'))
-          return
-        }
-        if (!await finishClear(true)) return false
-        if (result.failed.length === targets.length) {
-          message.warning(t('results.removeFilesAllFailedListOnly'))
-        } else {
-          message.warning(t('results.removeFilesPartialListOnly', { count: result.failed.length + retained }))
-        }
-      } catch (error) {
-        const removeListOnly = await confirmRemoveListOnly(targets.length, targets.length, 'multiple')
-        if (!removeListOnly) {
-          message.error(error instanceof Error ? error.message : t('results.removeFilesFailed'))
-          return
-        }
-        if (!await finishClear(true)) return false
-        message.warning(t('results.removeFilesAllFailedListOnly'))
-      }
+      return recycleAndRemoveResults(items, 'multiple', () => finishClear(true))
     },
   })
 }
