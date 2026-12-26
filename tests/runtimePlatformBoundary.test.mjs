@@ -440,6 +440,30 @@ test('migration views distinguish a real zero byte count from an unavailable mea
   }
 })
 
+test('the close prompt names the actual action for a blocked recording deletion and a normal save', async () => {
+  for (const operation of ['delete-recording', 'save']) {
+    let prompt
+    const ask = componentFunction('../src/components/TitleBar.vue', 'confirmPersistenceFailure', {
+      t: key => key, NButton: 'button', closeDialogOpen: ref(false), closeRecoveryCancelled: false,
+      h: (tag, props, children) => ({ tag, props, children: children ?? props }),
+      dialog: { warning(options) { prompt = options; return { destroy() {} } } },
+    })
+    const expected = operation === 'delete-recording'
+      ? ['common.continueUsing', 'tasks.keepRecordingAndClose', 'tasks.retryRecordingDeleteAndClose']
+      : ['common.continueUsing', 'tasks.discardAndClose', 'tasks.retrySaveAndClose']
+    for (const [index, action] of ['cancel', 'discard', 'retry'].entries()) {
+      const decision = ask({ operation, message: 'File locked' })
+      const buttons = Array.from(prompt.action().children)
+      assert.deepEqual(buttons.map(button => button.children.default()), expected)
+      const content = Array.from(prompt.content().children).filter(Boolean).map(node => node.children)
+      assert.equal(content.includes('tasks.closeSaveFailedContent'), operation === 'save')
+      assert.ok(content.includes('File locked'))
+      buttons[index].props.onClick()
+      assert.equal(await decision, action)
+    }
+  }
+})
+
 test('the plugin log header keeps the disambiguated name after all tasks finish', () => {
   const file = '../src/features/plugin-marketplace/PluginLogDialog.vue'
   const latest = { id: 'b', name: 'addon', status: 'succeeded' }

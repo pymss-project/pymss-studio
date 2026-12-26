@@ -17,6 +17,7 @@ type UseEditorAssetsOptions = {
   t: ComposerTranslation
   session: ComputedRef<EditorSession | null>
   clearAssetPointerDrag: () => void
+  canRemoveSource: () => boolean
 }
 
 export function useEditorAssets(options: UseEditorAssetsOptions) {
@@ -74,6 +75,7 @@ export function useEditorAssets(options: UseEditorAssetsOptions) {
   }
 
   function removeSource(source: EditorSource) {
+    if (!options.canRemoveSource()) return
     if (source.role === 'stem') {
       message.warning(t('editor.assetLocalProtected'))
       return
@@ -83,6 +85,7 @@ export function useEditorAssets(options: UseEditorAssetsOptions) {
       track.sourceId === source.id || track.clips?.some((clip) => clip.assetId === source.id)
     )).length || 0
     const commitRemoval = () => {
+      if (!options.canRemoveSource()) return
       const result = editor.removeSource(source.id)
       if (!result.removedSource) return
 

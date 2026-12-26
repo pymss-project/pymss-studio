@@ -2,11 +2,13 @@ export type WindowCloseGuard = () => void | Promise<void>
 export type WindowCloseRecovery = 'retry' | 'discard' | 'cancel'
 
 export class WindowClosePersistenceError extends Error {
-  readonly discardAndRelease: () => Promise<void>
-  constructor(cause: unknown, discardAndRelease: () => Promise<void>) {
+  readonly discardAndRelease?: () => Promise<void>
+  readonly operation: 'save' | 'delete-recording'
+  constructor(cause: unknown, discardAndRelease?: () => Promise<void>, operation: 'save' | 'delete-recording' = 'save') {
     super(cause instanceof Error ? cause.message : String(cause))
     this.name = 'WindowClosePersistenceError'
     this.discardAndRelease = discardAndRelease
+    this.operation = operation
   }
 }
 
@@ -46,7 +48,7 @@ export async function runWindowCloseGuards(
           const action = await recover(error)
           if (action === 'retry') continue
           if (action !== 'discard') throw error
-          await error.discardAndRelease()
+          await error.discardAndRelease?.()
           break
         }
       }

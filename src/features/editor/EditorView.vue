@@ -126,6 +126,7 @@ const {
   t,
   session,
   clearAssetPointerDrag,
+  canRemoveSource: () => !recordingBusy.value,
 })
 const { isDraggingExternal, isDraggingExternalOnMixer, isImportingExternal, importAudioFiles } = useEditorProjectBridge({
   routeProjectId,
@@ -202,14 +203,14 @@ const {
   isBusy: recordingBusy,
   inputLevel: recordingInputLevel,
   elapsed: recordingElapsed,
-  startTime: recordingStartTime,
-  targetTrackId: recordingTargetTrackId,
+  preview: recordingPreview,
   error: recordingError,
   refreshDevices: refreshRecordingDevices,
   selectDevice: selectRecordingDevice,
   startRecording,
   stopRecording,
   cancelRecording,
+  keepRecordingFile,
 } = useEditorRecording({
   editor,
   currentTime: playbackCurrentTime,
@@ -219,16 +220,7 @@ const {
   },
   pausePlayback: () => playbackRequestPause(false),
   followPlayhead: () => playbackFollowPlayhead('recording'),
-})
-const recordingPreview = computed(() => {
-  if (!recordingTargetTrackId.value || recordingState.value === 'idle' || recordingState.value === 'preparing') {
-    return null
-  }
-  return {
-    trackId: recordingTargetTrackId.value,
-    start: recordingStartTime.value,
-    duration: Math.max(0.01, recordingElapsed.value),
-  }
+  onCaptureError: detail => message.error(t('editor.recordingFailed', { detail })),
 })
 useDiagnosticWindowState('editor', () => ({
   kind: 'editor', projectId: editor.session?.id || '', loading: editor.loading, saving: editor.saving,
@@ -328,13 +320,14 @@ const stopNativeShortcuts = observePluginTransport(request => {
 onScopeDispose(() => { nativeShortcutDisposed = true; stopNativeShortcuts() })
 
 async function handleRecordingToggle() {
+  if (recordingState.value === 'discard-failed') return handleRecordingCancel()
   if (recordingState.value === 'idle' && isImportingExternal.value) {
     message.warning(t('editor.recordingImportPending'))
     return
   }
-  const wasRecording = isRecording.value
-  const completed = wasRecording ? await stopRecording() : null
-  const ok = wasRecording ? completed !== null : await startRecording()
+  const savingTake = isRecording.value || recordingState.value === 'unsaved'
+  const completed = savingTake ? await stopRecording() : null
+  const ok = savingTake ? completed !== null : await startRecording()
   if (!ok && recordingError.value) {
     message.error(t('editor.recordingFailed', { detail: recordingError.value }))
     return
@@ -345,8 +338,11 @@ async function handleRecordingToggle() {
 }
 
 async function handleRecordingCancel() {
-  await cancelRecording()
-  message.info(t('editor.recordingCancelled'))
+  try {
+    if (await cancelRecording()) message.info(t('editor.recordingCancelled'))
+  } catch {
+    message.error(recordingError.value || t('editor.recordingDiscardFailed'))
+  }
 }
 
 async function handleRecordingDevicesRefresh() {
@@ -666,6 +662,10 @@ watch(() => editor.pluginStateError, error => {
 })
 
 onBeforeRouteLeave(async () => {
+  if (recordingBusy.value) {
+    message.warning(t('editor.recordingFinishFirst'))
+    return false
+  }
   // Plugins that are still loading have nothing to save; they are released in the background.
   if (preloadingPlugins.value) return true
   try {
@@ -783,6 +783,7 @@ watch(
         @relink-missing-assets="relinkMissingAssets"
         @toggle-recording="handleRecordingToggle"
         @cancel-recording="handleRecordingCancel"
+        @keep-recording-file="keepRecordingFile"
         @refresh-recording-devices="handleRecordingDevicesRefresh"
         @add-recording-track="handleAddRecordingTrack"
         @update:recording-device-id="selectRecordingDevice"
@@ -813,6 +814,7 @@ watch(
               :sources="librarySources"
               :track-colors="sourceTrackColors"
               :importing="isImportingExternal"
+              :removal-disabled="recordingBusy"
               :tree="editor.assetTree"
               :external-dragging="isDraggingExternal"
               @source-add="addSourceAsReference"

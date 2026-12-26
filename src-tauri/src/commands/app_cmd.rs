@@ -3461,6 +3461,15 @@ pub async fn finish_editor_recording(
 ) -> AppResult<EditorRecordingResult> {
     let recording_id = validate_recording_id(&recording_id)?;
     let recordings_dir = editor_recordings_dir(&app, &project_id)?;
+    finalize_recording(&recordings_dir, recording_id, sample_rate, channels)
+}
+
+fn finalize_recording(
+    recordings_dir: &Path,
+    recording_id: &str,
+    sample_rate: u32,
+    channels: u16,
+) -> AppResult<EditorRecordingResult> {
     let partial_path = recordings_dir.join(format!("{recording_id}.pcm.partial"));
     let data_len_u64 = std::fs::metadata(&partial_path)?.len();
     if data_len_u64 == 0 || data_len_u64 % 2 != 0 || data_len_u64 > u32::MAX as u64 - 36 {
@@ -3481,13 +3490,20 @@ pub async fn finish_editor_recording(
         output.sync_all()?;
         Ok(())
     })();
+    drop(input);
     drop(output);
-    if let Err(error) = write_result {
+    let published = write_result.and_then(|_| {
+        std::fs::rename(&output_partial_path, &output_path)?;
+        Ok(())
+    });
+    if let Err(error) = published {
         let _ = std::fs::remove_file(&output_partial_path);
         return Err(error);
     }
-    std::fs::rename(&output_partial_path, &output_path)?;
-    std::fs::remove_file(partial_path)?;
+    // The WAV is already usable. A busy PCM file must not cause a second publication.
+    if let Err(error) = std::fs::remove_file(partial_path) {
+        crate::session_log::early("WARN", "editor.recording", &format!("Could not remove temporary PCM: {error}"));
+    }
 
     let duration = data_len as f64 / (sample_rate as f64 * channels as f64 * 2.0);
     Ok(EditorRecordingResult {
@@ -3869,6 +3885,24 @@ mod tests {
         assert_eq!(u32::from_le_bytes(header[28..32].try_into().unwrap()), 96_000);
         assert_eq!(u16::from_le_bytes(header[34..36].try_into().unwrap()), 16);
         assert_eq!(u32::from_le_bytes(header[40..44].try_into().unwrap()), 96_000);
+    }
+
+    #[test]
+    fn recording_publication_can_retry_after_a_failed_rename() {
+        let directory = tempfile::tempdir().unwrap();
+        let pcm = directory.path().join("recording_1.pcm.partial");
+        let wav = directory.path().join("recording_1.wav");
+        let samples = [1u8, 0, 2, 0];
+        fs::write(&pcm, samples).unwrap();
+        fs::create_dir(&wav).unwrap();
+        assert!(finalize_recording(directory.path(), "recording_1", 48_000, 1).is_err());
+        assert_eq!(fs::read(&pcm).unwrap(), samples);
+        assert!(!directory.path().join("recording_1.wav.partial").exists());
+        fs::remove_dir(&wav).unwrap();
+        let result = finalize_recording(directory.path(), "recording_1", 48_000, 1).unwrap();
+        assert_eq!(result.name, "recording_1.wav");
+        assert_eq!(&fs::read(wav).unwrap()[44..], &samples);
+        assert!(!pcm.exists());
     }
 
     #[test]

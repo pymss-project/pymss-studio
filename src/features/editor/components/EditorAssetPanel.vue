@@ -21,6 +21,7 @@ const props = defineProps<{
   /** Colors of the tracks that use each source, keyed by source ID. */
   trackColors: Record<string, string[]>
   importing?: boolean
+  removalDisabled: boolean
 }>()
 
 const emit = defineEmits<{
@@ -74,6 +75,7 @@ const menuOptions = computed<DropdownOption[]>(() => {
     options.push({
       key: 'remove',
       label: t('editor.menuRemoveAsset'),
+      disabled: props.removalDisabled,
     })
   }
   return options

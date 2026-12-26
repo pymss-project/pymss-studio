@@ -27,6 +27,7 @@ import { formatTime } from '../utils/editorTime'
 import { formatVolumeDb } from '../utils/editorMeter'
 import type { TransportPendingAction, TransportVisualState } from '../stores/editorPlayback'
 import type { EditorPanel, EditorTimelineTool } from '../types'
+import type { RecordingState } from '../composables/useEditorRecording'
 import EditorParameterSlider from './EditorParameterSlider.vue'
 
 const timelineTools = [
@@ -60,7 +61,7 @@ const props = defineProps<{
   missingAssetCount?: number
   missingAssetPreview?: string[]
   relinkingMissingAssets?: boolean
-  recordingState?: 'idle' | 'preparing' | 'recording' | 'stopping'
+  recordingState?: RecordingState
   recordingStartDisabled?: boolean
   recordingDevices?: Array<{ deviceId: string; label: string }>
   recordingDeviceId?: string
@@ -92,6 +93,7 @@ const emit = defineEmits<{
   relinkMissingAssets: []
   toggleRecording: []
   cancelRecording: []
+  keepRecordingFile: []
   refreshRecordingDevices: []
   addRecordingTrack: []
   'update:recordingDeviceId': [value: string]
@@ -137,8 +139,14 @@ const missingPreviewText = computed(() => (props.missingAssetPreview || []).filt
 const offlineDetailsOpen = ref(false)
 const recordingPopoverOpen = ref(false)
 const recordingState = computed(() => props.recordingState || 'idle')
-const recordingActive = computed(() => recordingState.value === 'recording')
+const recordingUnsaved = computed(() => recordingState.value === 'unsaved')
+const discardFailed = computed(() => recordingState.value === 'discard-failed')
+const recordingActive = computed(() => recordingState.value === 'recording' || recordingUnsaved.value || discardFailed.value)
 const recordingPending = computed(() => recordingState.value === 'preparing' || recordingState.value === 'stopping')
+const recordAction = computed(() => discardFailed.value ? t('editor.recordingRetryDiscard')
+  : recordingUnsaved.value ? t('editor.recordingRetry')
+  : recordingActive.value ? t('editor.recordingStop') : t('editor.recordingStart'))
+watch([recordingUnsaved, discardFailed], ([unsaved, failed]) => { recordingPopoverOpen.value = unsaved || failed })
 const recordingDeviceOptions = computed(() => [
   { label: t('editor.recordingDefaultDevice'), value: '' },
   ...(props.recordingDevices || []).map((device, index) => ({
@@ -296,17 +304,17 @@ function clearTransportPressed() {
             @clickoutside="recordingPopoverOpen = false"
           >
             <template #trigger>
-              <div class="record-control" :class="{ 'record-control--active': recordingActive }">
+              <div class="record-control" :class="{ 'record-control--active': recordingState === 'recording' }">
                 <button
                   class="transport-record"
                   type="button"
-                  :class="{ 'transport-record--active': recordingActive }"
+                  :class="{ 'transport-record--active': recordingState === 'recording' }"
                   :disabled="disabled || recordingPending || (!recordingActive && recordingStartDisabled)"
-                  :aria-label="recordingActive ? t('editor.recordingStop') : t('editor.recordingStart')"
-                  :title="recordingActive ? t('editor.recordingStop') : t(recordingStartDisabled ? 'editor.recordingImportPending' : 'editor.recordingStart')"
+                  :aria-label="recordAction"
+                  :title="!recordingActive && recordingStartDisabled ? t('editor.recordingImportPending') : recordAction"
                   @click.stop="emit('toggleRecording')"
                 >
-                  <n-icon :component="recordingActive ? StopOutline : Mic" />
+                  <n-icon :component="recordingUnsaved || discardFailed ? RefreshOutline : recordingActive ? StopOutline : Mic" />
                 </button>
                 <button
                   class="record-control__settings"
@@ -347,17 +355,24 @@ function clearTransportPressed() {
               </div>
               <p v-if="recordingError" class="recording-popover__error">{{ recordingError }}</p>
               <p v-else class="recording-popover__hint">{{ t('editor.recordingHint') }}</p>
+              <p v-if="recordingUnsaved" class="recording-popover__hint">{{ t('editor.recordingUnsaved') }}</p>
               <div class="recording-popover__actions">
+                <n-button v-if="recordingUnsaved" size="tiny" type="primary" @click="emit('toggleRecording')">
+                  {{ t('editor.recordingRetry') }}
+                </n-button>
                 <n-button
-                  v-if="!recordingActive"
+                  v-if="!recordingActive && !recordingPending"
                   size="tiny"
                   secondary
                   @click="emit('addRecordingTrack'); recordingPopoverOpen = false"
                 >
                   {{ t('editor.recordingAddTrack') }}
                 </n-button>
-                <n-button v-else size="tiny" secondary type="error" @click="emit('cancelRecording')">
-                  {{ t('editor.recordingCancel') }}
+                <n-button v-if="discardFailed" size="tiny" secondary @click="emit('keepRecordingFile')">
+                  {{ t('editor.recordingKeepFile') }}
+                </n-button>
+                <n-button v-if="recordingActive" size="tiny" secondary type="error" @click="emit('cancelRecording')">
+                  {{ t(discardFailed ? 'editor.recordingRetryDiscard' : 'editor.recordingCancel') }}
                 </n-button>
               </div>
             </div>
@@ -1081,6 +1096,8 @@ function clearTransportPressed() {
 
 .recording-popover__actions {
   display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
   justify-content: flex-end;
   min-width: 0;
 }

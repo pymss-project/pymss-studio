@@ -6,7 +6,7 @@ import { pluginHostCapabilities } from '../utils/pluginHost'
 import type { EditorSession } from '../types'
 import type { useEditorStore } from '../stores/editor'
 import { useEditorPlaybackStore } from '../stores/editorPlayback'
-import { registerWindowCloseGuard } from '@/utils/windowCloseGuards'
+import { registerWindowCloseGuard, WindowClosePersistenceError } from '@/utils/windowCloseGuards'
 
 type EditorStore = ReturnType<typeof useEditorStore>
 
@@ -16,6 +16,7 @@ type RecordingOptions = {
   requestPlayback: (offset?: number) => Promise<boolean>
   pausePlayback: () => boolean | Promise<boolean>
   followPlayhead?: () => void
+  onCaptureError?: (detail: string) => void
 }
 
 type RecordingHandle = {
@@ -32,7 +33,7 @@ type RecordingResult = {
 
 type CompletedRecording = RecordingResult & { lockedOverlap: boolean }
 
-type RecordingState = 'idle' | 'preparing' | 'recording' | 'stopping'
+export type RecordingState = 'idle' | 'preparing' | 'recording' | 'stopping' | 'unsaved' | 'discard-failed'
 
 class RecordingStartCancelled extends Error {}
 
@@ -73,6 +74,11 @@ export function useEditorRecording(options: RecordingOptions) {
   const error = ref<string | null>(null)
   const isRecording = computed(() => state.value === 'recording')
   const isBusy = computed(() => state.value !== 'idle')
+  const preview = computed(() => isRecording.value && targetTrackId.value ? {
+    trackId: targetTrackId.value,
+    start: startTime.value,
+    duration: Math.max(0.01, elapsed.value),
+  } : null)
 
   let mediaStream: MediaStream | null = null
   let audioContext: AudioContext | null = null
@@ -88,6 +94,8 @@ export function useEditorRecording(options: RecordingOptions) {
   let pendingBytes = 0
   let appendChain = Promise.resolve()
   let appendError: unknown = null
+  let hasWrittenAudio = false
+  let pendingWave: RecordingResult | null = null
   let lifecycleGeneration = 0
   let allocationPromise: Promise<RecordingHandle> | null = null
   let stopTask: Promise<CompletedRecording | null> | null = null
@@ -178,6 +186,7 @@ export function useEditorRecording(options: RecordingOptions) {
           recordingId: activeRecordingId,
           dataBase64: bytesToBase64(payload),
         })
+        hasWrittenAudio = true
       } catch (cause) {
         failCapture(cause)
       } finally {
@@ -189,7 +198,10 @@ export function useEditorRecording(options: RecordingOptions) {
   function failCapture(cause: unknown) {
     appendError ||= new Error(recordingFailureMessage(cause))
     error.value = recordingFailureMessage(appendError)
-    if (state.value === 'recording') void stopRecording()
+    if (state.value !== 'recording') return
+    void stopRecording()
+    // Later failures open the unsaved-take controls. An empty take returns directly to idle.
+    if (!hasWrittenAudio) options.onCaptureError?.(error.value)
   }
 
   function updateRecordingTimer() {
@@ -226,14 +238,6 @@ export function useEditorRecording(options: RecordingOptions) {
     }).catch(() => undefined)
   }
 
-  async function discardFinalized(projectId: string, activeRecordingId: string) {
-    if (!activeRecordingId || !projectId) return
-    await invoke('discard_editor_recording', {
-      projectId,
-      recordingId: activeRecordingId,
-    }).catch(() => undefined)
-  }
-
   function assertStartCurrent(generation: number, projectId: string) {
     if (
       generation !== lifecycleGeneration
@@ -252,14 +256,14 @@ export function useEditorRecording(options: RecordingOptions) {
     if (context && context.state !== 'closed') void context.close().catch(() => undefined)
   }
 
-  function releaseRecordingTransport() {
+  function releaseRecordingTransport(keepSession = false) {
     if (ownsRecordingTransport && playback.recordingProjectId === recordingProjectId) {
       playback.setRecordingProjectId(null)
       playback.setLoop(previousLoop)
     }
     ownsRecordingTransport = false
     nativeRecording = false
-    recordingSession = null
+    if (!keepSession) recordingSession = null
   }
 
   async function startRecording() {
@@ -272,6 +276,7 @@ export function useEditorRecording(options: RecordingOptions) {
     state.value = 'preparing'
     error.value = null
     appendError = null
+    hasWrittenAudio = false
     appendChain = Promise.resolve()
     pendingChunks = []
     pendingBytes = 0
@@ -419,56 +424,65 @@ export function useEditorRecording(options: RecordingOptions) {
   }
 
   async function finishRecording() {
+    const retrying = state.value === 'unsaved'
     state.value = 'stopping'
-    stopCaptureGraph()
-    pausePlayback()
-    playback.setSuppressedTrackIds([])
-    queueFlush()
-    await appendChain
+    if (!retrying) {
+      stopCaptureGraph()
+      pausePlayback()
+      playback.setSuppressedTrackIds([])
+      queueFlush()
+      await appendChain
+    }
 
     const projectId = recordingProjectId
     const activeRecordingId = recordingId
-    let finalized = false
     let attached = false
     try {
-      if (appendError) throw appendError
+      if (appendError && !retrying) throw appendError
       const targetId = targetTrackId.value
       const targetStillExists = editor.session === recordingSession && editor.session?.id === projectId
         && editor.session.tracks.some((track) => track.id === targetId)
       if (!targetId || !targetStillExists) throw new Error(message('editor.recordingTargetMissing'))
-      const result = await invoke<RecordingResult>('finish_editor_recording', {
+      // After WAV publication a retry only needs to attach the existing audio.
+      const result = pendingWave ?? await invoke<RecordingResult>('finish_editor_recording', {
         projectId,
         recordingId: activeRecordingId,
         sampleRate: recordingSampleRate,
         channels: 1,
       })
-      finalized = true
+      pendingWave = result
       const targetStillCurrent = editor.session === recordingSession && editor.session?.id === projectId
         && editor.session.tracks.some((track) => track.id === targetId)
       if (!targetStillCurrent) throw new Error(message('editor.recordingTargetMissing'))
       const { lockedOverlap } = await editor.addRecordingClip(targetId, result, startTime.value)
       attached = true
+      pendingWave = null
       await editor.flushSave()
       playback.setCurrentTime(startTime.value + result.duration)
       error.value = null
       return { ...result, lockedOverlap }
     } catch (cause) {
-      if (finalized && !attached) await discardFinalized(projectId, activeRecordingId)
-      else if (!finalized) await cleanupPartial(projectId, activeRecordingId)
       error.value = cause instanceof Error ? cause.message : String(cause)
+      if (!attached) {
+        if (hasWrittenAudio || pendingWave) state.value = 'unsaved'
+        else await cleanupPartial(projectId, activeRecordingId)
+      }
       return null
     } finally {
-      releaseRecordingTransport()
-      state.value = 'idle'
-      recordingId = ''
-      recordingProjectId = ''
-      targetTrackId.value = null
+      const retained = state.value === 'unsaved'
+      releaseRecordingTransport(retained)
+      if (!retained) {
+        state.value = 'idle'
+        recordingId = ''
+        recordingProjectId = ''
+        targetTrackId.value = null
+      }
     }
   }
 
   async function stopRecording() {
     if (stopTask) return stopTask
-    if (state.value !== 'recording') return null
+    if (state.value !== 'recording' && state.value !== 'unsaved') return null
     const task = finishRecording()
     stopTask = task
     try {
@@ -495,38 +509,68 @@ export function useEditorRecording(options: RecordingOptions) {
     await appendChain
     playback.setSuppressedTrackIds([])
     releaseRecordingTransport()
-    await cleanupPartial(projectId, activeRecordingId)
+    if (activeRecordingId) {
+      // A requested discard must finish before a new take can reuse this control.
+      const command = pendingWave ? 'discard_editor_recording' : 'cancel_editor_recording'
+      try {
+        await invoke(command, { projectId, recordingId: activeRecordingId })
+      } catch (cause) {
+        state.value = 'discard-failed'
+        error.value = `${message('editor.recordingDiscardFailed')} ${recordingFailureMessage(cause)}`
+        throw new Error(error.value)
+      }
+    }
     if (allocatedHandle?.recordingId && allocatedHandle.recordingId !== activeRecordingId) {
       await cleanupPartial(projectId, allocatedHandle.recordingId)
     }
+    finishDiscard()
+  }
+
+  function finishDiscard() {
+    pendingWave = null
     state.value = 'idle'
     recordingId = ''
     recordingProjectId = ''
     targetTrackId.value = null
     elapsed.value = 0
+    error.value = null
+  }
+
+  function keepRecordingFile() {
+    if (state.value === 'discard-failed') finishDiscard()
   }
 
   async function cancelRecording() {
-    if (cancelTask) return cancelTask
-    if (stopTask) {
-      await stopTask
-      return
+    if (stopTask) await stopTask
+    if (cancelTask) {
+      await cancelTask
+      return false
     }
-    if (state.value === 'idle') return
+    if (state.value === 'idle') return false
     const task = discardRecording()
     cancelTask = task
     try {
       await task
+      return true
     } finally {
       if (cancelTask === task) cancelTask = null
     }
   }
 
   async function settleRecording(finalizeActive: boolean) {
-    if (stopTask) await stopTask
-    else if (finalizeActive && state.value === 'recording') await stopRecording()
-    else if (state.value !== 'idle') await cancelRecording()
-    if (cancelTask) await cancelTask
+    try {
+      if (stopTask) await stopTask
+      else if (finalizeActive && (state.value === 'recording' || state.value === 'unsaved')) await stopRecording()
+      else if (!finalizeActive && (state.value === 'unsaved' || state.value === 'discard-failed')) return
+      else if (state.value !== 'idle') await cancelRecording()
+      if (cancelTask) await cancelTask
+    } catch (cause) {
+      if (state.value !== 'discard-failed') throw cause
+      throw new WindowClosePersistenceError(cause, async () => keepRecordingFile(), 'delete-recording')
+    }
+    if (finalizeActive && state.value === 'unsaved') {
+      throw new WindowClosePersistenceError(error.value || message('editor.recordingUnsaved'), async () => { await cancelRecording() })
+    }
   }
 
   const handleDeviceChange = () => void refreshDevices(false)
@@ -545,7 +589,7 @@ export function useEditorRecording(options: RecordingOptions) {
       && nextProject !== previousProject
       && (state.value === 'recording' || state.value === 'preparing')
     ) {
-      void cancelRecording()
+      void cancelRecording().catch(() => undefined)
     }
   })
 
@@ -554,7 +598,7 @@ export function useEditorRecording(options: RecordingOptions) {
       navigator.mediaDevices?.removeEventListener?.('devicechange', handleDeviceChange)
     }
     if (state.value === 'idle' && !stopTask && !cancelTask) unregisterWindowCloseGuard()
-    else void settleRecording(false).finally(unregisterWindowCloseGuard)
+    else void settleRecording(false).catch(() => undefined).finally(unregisterWindowCloseGuard)
   })
 
   return {
@@ -563,6 +607,7 @@ export function useEditorRecording(options: RecordingOptions) {
     state,
     isRecording,
     isBusy,
+    preview,
     inputLevel,
     elapsed,
     startTime,
@@ -573,5 +618,6 @@ export function useEditorRecording(options: RecordingOptions) {
     startRecording,
     stopRecording,
     cancelRecording,
+    keepRecordingFile,
   }
 }
