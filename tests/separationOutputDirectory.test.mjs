@@ -50,6 +50,7 @@ const { useModelStore } = await vite.ssrLoadModule('/src/stores/model.ts')
 const { useAppStore } = await vite.ssrLoadModule('/src/stores/app.ts')
 const { selectQueuedJobGroups } = await vite.ssrLoadModule('/src/features/tasks/lifecycle.ts')
 const { describeTaskReminder } = await vite.ssrLoadModule('/src/features/tasks/reminders.ts')
+const { runWindowCloseGuards, registerWindowCloseGuard } = await vite.ssrLoadModule('/src/utils/windowCloseGuards.ts')
 const { default: i18n } = await vite.ssrLoadModule('/src/i18n/index.ts')
 const stores = []
 const waitForSave = () => new Promise(resolve => setTimeout(resolve, 180))
@@ -1430,6 +1431,174 @@ function queuedBatch(id, inputCount, mode = 'workflow', createdAt = 1) {
     runConfig: { ...task.runConfig, runMode: mode },
   }))
 }
+
+test('cancel all drains the queued batches before freeing a worker slot', async () => {
+  const { task, calls } = await resumeRestoredQueue([
+    ...queuedBatch('active', 1, 'model'), ...queuedBatch('waiting', 1, 'model', 10),
+  ])
+  const invoke = window.__TAURI_INTERNALS__.invoke
+  const cancellations = []
+  window.__TAURI_INTERNALS__.invoke = async (command, args) => {
+    if (command !== 'cancel_task') return invoke(command, args)
+    cancellations.push(args.taskId)
+    return true
+  }
+  assert.deepEqual(await task.cancelAllTasks(), { total: 4, cancelled: 4 })
+  assert.deepEqual(calls.map(call => call.taskId), ['active-0'])
+  assert.deepEqual(cancellations, ['active-0', 'active-1'])
+  assert.ok(task.tasks.every(item => item.status === 'cancelled'))
+  assert.ok(task.tasks.filter(item => item.jobId === 'waiting').every(item => !item.startedAt))
+})
+
+test('cancel all settles the entire metadata wait before yielding to node loading', async () => {
+  const snapshots = queuedWorkflowSnapshots(2, [0, 0], true)
+  for (const item of snapshots) item.runConfig.workflowDefinition = { nodes: [{ id: 1, type: 'plugin_file_writer' }], links: [] }
+  storage({ 'task-history': { tasks: snapshots } })
+  const task = await newStore()
+  const calls = []
+  let resolveMetadata
+  window.__TAURI_INTERNALS__ = {
+    metadata: { currentWindow: { label: 'main' } },
+    async invoke(command) {
+      if (command === 'list_nodes') return new Promise(resolve => { resolveMetadata = resolve })
+      calls.push(command)
+      return true
+    },
+  }
+  task.scheduleQueue()
+  await new Promise(resolve => setImmediate(resolve))
+  assert.ok(task.tasks.every(item => item.status === 'preparing'))
+  const pending = task.cancelAllTasks()
+  const statuses = task.tasks.map(item => item.status)
+  resolveMetadata({ nodes: [{ type: 'plugin_file_writer', registered: true, savesOutput: true }] })
+  await pending
+  await new Promise(resolve => setImmediate(resolve))
+  assert.deepEqual(statuses, ['cancelled', 'cancelled'])
+  assert.ok(!calls.includes('cancel_task') && !calls.includes('start_workflow_inference'))
+})
+
+test('cancel all preserves a refused worker cancellation and does not dispatch queued work', async () => {
+  const { task, calls } = await resumeRestoredQueue([
+    ...queuedBatch('active', 1, 'model'), ...queuedBatch('waiting', 1, 'model', 10),
+  ])
+  const invoke = window.__TAURI_INTERNALS__.invoke
+  window.__TAURI_INTERNALS__.invoke = (command, args) =>
+    command === 'cancel_task' ? Promise.resolve(args.taskId !== 'active-0') : invoke(command, args)
+  assert.deepEqual(await task.cancelAllTasks(), { total: 4, cancelled: 3 })
+  assert.deepEqual(task.runningTasks.map(item => item.id), ['active-0'])
+  assert.deepEqual(calls.map(call => call.taskId), ['active-0'])
+})
+
+test('individual cancellation still fills the released worker slot', async () => {
+  const { task, calls } = await resumeRestoredQueue([
+    ...queuedBatch('active', 1, 'model'), ...queuedBatch('waiting', 1, 'model', 10),
+  ])
+  await task.cancelTask('active-0')
+  assert.equal(calls.length, 1)
+  await task.cancelTask('active-1')
+  assert.deepEqual(calls.map(call => call.taskId), ['active-0', 'waiting-0'])
+})
+
+test('closing joins a pending write of the same history without submitting it twice', async () => {
+  const { task } = await resumeRestoredQueue(queuedBatch('active', 1, 'model'))
+  let release
+  let writes = 0
+  const blocked = new Promise(resolve => { release = resolve })
+  window.__TAURI_INTERNALS__.invoke = async (command, args) => {
+    if (command === 'save_app_store' && args.name === 'task-history') {
+      writes++
+      await blocked
+    }
+    return true
+  }
+  await task.cancelAllTasks()
+  await waitForSave()
+  let closed = false
+  const closing = runWindowCloseGuards().then(() => { closed = true })
+  await new Promise(resolve => setImmediate(resolve))
+  const stillWaiting = !closed
+  release()
+  await closing
+  assert.ok(stillWaiting)
+  assert.equal(writes, 1)
+})
+
+test('closing waits for the last cancellation snapshot behind a pending save', async () => {
+  const { task } = await resumeRestoredQueue(queuedBatch('active', 1, 'model'))
+  const writes = []
+  let release
+  const blocked = new Promise(resolve => { release = resolve })
+  window.__TAURI_INTERNALS__.invoke = async (command, args) => {
+    if (command === 'save_app_store' && args.name === 'task-history') {
+      writes.push(args.data)
+      if (writes.length === 1) await blocked
+    }
+    return true
+  }
+  await waitForSave()
+  assert.equal(writes.length, 1)
+  const unregister = registerWindowCloseGuard(async () => { await task.cancelAllTasks() }, 0)
+  let closed = false
+  const closing = runWindowCloseGuards().then(() => { closed = true })
+  await new Promise(resolve => setImmediate(resolve))
+  const closedBeforeWrite = closed
+  unregister()
+  release()
+  await closing
+  assert.equal(closedBeforeWrite, false)
+  assert.deepEqual(writes.map(snapshot => snapshot.tasks.map(item => item.status)),
+    [['preparing', 'preparing'], ['cancelled', 'cancelled']])
+  await runWindowCloseGuards()
+  assert.equal(writes.length, 2)
+  storage({ 'task-history': writes[1] })
+  const restored = await newStore()
+  assert.equal(restored.runningTasks.length, 0)
+  assert.ok(restored.tasks.every(item => item.status === 'cancelled'))
+})
+
+test('closing can retry a failed task history save or keep working after cancelling close', async () => {
+  const { task } = await resumeRestoredQueue(queuedBatch('active', 1, 'model'))
+  let attempts = 0
+  window.__TAURI_INTERNALS__.invoke = async (command, args) => {
+    if (command === 'save_app_store' && args.name === 'task-history' && ++attempts < 3) throw new Error('Disk full')
+    return true
+  }
+  await task.cancelAllTasks()
+  await assert.rejects(runWindowCloseGuards(async () => 'cancel'), /Disk full/)
+  await runWindowCloseGuards(async () => 'retry')
+  assert.equal(attempts, 3)
+  await runWindowCloseGuards()
+  assert.equal(attempts, 3)
+})
+
+test('discarding a failed history save requires an explicit choice', async () => {
+  const { task } = await resumeRestoredQueue(queuedBatch('active', 1, 'model'))
+  window.__TAURI_INTERNALS__.invoke = async (command, args) => {
+    if (command === 'save_app_store' && args.name === 'task-history') throw new Error('Disk full')
+    return true
+  }
+  await task.cancelAllTasks()
+  const prompts = []
+  await runWindowCloseGuards(async error => { prompts.push(error.message); return 'discard' })
+  assert.deepEqual(prompts, ['Disk full'])
+})
+
+test('a secondary window does not flush task history during close', async () => {
+  const writes = []
+  globalThis.window = { __TAURI_INTERNALS__: {
+    metadata: { currentWindow: { label: 'editor' } },
+    async invoke(command, args) {
+      if (command === 'load_app_store' && args.name === 'task-history') return { tasks: queuedBatch('waiting', 1, 'model') }
+      if (command === 'save_app_store') writes.push(args.name)
+      return null
+    },
+  } }
+  const task = await newStore()
+  await task.cancelAllTasks()
+  await runWindowCloseGuards()
+  await waitForSave()
+  assert.ok(!writes.includes('task-history'))
+})
 
 test('task notifications distinguish outcomes and mention only counts that occurred', t => {
   const outcomes = [

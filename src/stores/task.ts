@@ -1,6 +1,6 @@
 import { createLogger } from '@/utils/logger'
 import { defineStore } from 'pinia'
-import { computed, nextTick, ref, watch } from 'vue'
+import { computed, nextTick, onScopeDispose, ref, watch } from 'vue'
 import { invoke } from '@tauri-apps/api/core'
 import i18n from '@/i18n'
 import { isTauriRuntime, loadAppStore, saveAppStore } from '@/utils/appStore'
@@ -31,6 +31,7 @@ import {
 import { normalizeStemOutputs, stemFromOutputPath, type StemOutput } from '@/utils/stemOutputs'
 import { normalizeConcurrentSeparations } from '@/features/tasks/concurrency'
 import { isMainTaskOwner } from '@/utils/taskOwner'
+import { registerWindowCloseGuard, WindowClosePersistenceError } from '@/utils/windowCloseGuards'
 import { getSeparateWorkflowInputIssue } from '@/utils/workflowInputs'
 import { runtimeErrorSummary } from '@/utils/runtimeErrors'
 import { activeRuntimeEnvironment } from '@/utils/runtime'
@@ -727,6 +728,10 @@ export const useTaskStore = defineStore('task', () => {
 
   let saveTimer: ReturnType<typeof setTimeout> | null = null
   let progressPersistTimer: ReturnType<typeof setTimeout> | null = null
+  const ownsTaskHistory = isMainTaskOwner()
+  let historyVersion = 0
+  let savedHistoryVersion = 0
+  let historySave: { version: number; promise: Promise<void> } | undefined
   let separateStateSaveTimer: ReturnType<typeof setTimeout> | null = null
   let applyingModelDefaults = false
 
@@ -863,14 +868,24 @@ export const useTaskStore = defineStore('task', () => {
   }
 
   async function persistTasks() {
-    if (!initialized.value) return
-    await saveAppStore('task-history', {
+    if (!ownsTaskHistory || !initialized.value || savedHistoryVersion === historyVersion) return
+    if (historySave?.version === historyVersion) return historySave.promise
+    const version = historyVersion
+    const promise = saveAppStore('task-history', {
       tasks: tasks.value.map((task) => ({ ...task, logs: task.logs.slice(-120) })),
     } satisfies PersistedTaskState)
+    historySave = { version, promise }
+    try {
+      await promise
+      savedHistoryVersion = version
+    } finally {
+      if (historySave?.promise === promise) historySave = undefined
+    }
   }
 
   function queuePersist() {
     if (!initialized.value) return
+    historyVersion++
     if (saveTimer) clearTimeout(saveTimer)
     saveTimer = setTimeout(() => {
       saveTimer = null
@@ -880,11 +895,27 @@ export const useTaskStore = defineStore('task', () => {
 
   function queueProgressPersist() {
     if (!initialized.value) return
+    historyVersion++
     if (progressPersistTimer) return
     progressPersistTimer = setTimeout(() => {
       progressPersistTimer = null
       void persistTasks().catch(error => studioLog.warn('Failed to persist task history', error))
     }, 800)
+  }
+
+  if (ownsTaskHistory) {
+    // Cancellation and editor shutdown run first. Join an identical write or enqueue the newer snapshot.
+    onScopeDispose(registerWindowCloseGuard(async () => {
+      if (!initialized.value) return
+      if (saveTimer) clearTimeout(saveTimer)
+      if (progressPersistTimer) clearTimeout(progressPersistTimer)
+      saveTimer = progressPersistTimer = null
+      try {
+        await persistTasks()
+      } catch (error) {
+        throw new WindowClosePersistenceError(error)
+      }
+    }, -110))
   }
 
   async function initialize() {
@@ -2348,6 +2379,7 @@ export const useTaskStore = defineStore('task', () => {
     const removedIds = new Set(related.map(task => task.id))
     const previous = [...tasks.value]
     tasks.value = tasks.value.filter(task => !removedIds.has(task.id))
+    historyVersion++
     try {
       await persistTasks()
     } catch (error) {
@@ -2400,11 +2432,28 @@ export const useTaskStore = defineStore('task', () => {
     return removeResults(ids ?? resultTasks.value.map(task => task.id))
   }
 
+  function cancelBeforeExecution(task: SeparationTask) {
+    if (task.status !== 'queued' && !workflowMetadataWaits.has(task.id)) return false
+    task.status = 'cancelled'
+    task.message = 'Cancelled'
+    task.stageLabel = STAGE_META.cancelled.label
+    task.progress = 100
+    markTaskFinished(task)
+    appendTaskLogs(task, 'Cancelled before execution')
+    return true
+  }
+
   async function cancelAllTasks() {
     const currentRunning = [...runningTasks.value]
-    if (!currentRunning.length) return { total: 0, cancelled: 0 }
+    // Retire all local work before a worker cancellation can free a queue slot.
+    const workers: SeparationTask[] = []
     let cancelled = 0
-    for (const item of currentRunning) {
+    for (const task of currentRunning) {
+      if (cancelBeforeExecution(task)) cancelled++
+      else workers.push(task)
+    }
+    for (const item of workers) {
+      if (isTerminalTaskStatus(item.status)) continue
       // 串行取消，避免同时调用底层取消造成竞态
       // eslint-disable-next-line no-await-in-loop
       const ok = await cancelTask(item.id)
@@ -2416,14 +2465,7 @@ export const useTaskStore = defineStore('task', () => {
   async function cancelTask(id: string) {
     const task = tasks.value.find((item) => item.id === id)
     if (!task) return false
-    if (task.status === 'queued' || workflowMetadataWaits.has(id)) {
-      task.status = 'cancelled'
-      task.message = 'Cancelled'
-      task.stageLabel = STAGE_META.cancelled.label
-      task.progress = 100
-      markTaskFinished(task)
-      appendTaskLogs(task, 'Cancelled before execution')
-      queuePersist()
+    if (cancelBeforeExecution(task)) {
       scheduleQueue()
       return true
     }
