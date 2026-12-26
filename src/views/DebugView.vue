@@ -29,7 +29,7 @@ import { useUpdateStore } from '@/stores/update'
 import { usePluginDiagnostics } from '@/features/diagnostics/pluginDiagnostics'
 import { buildUpdateDiagnosticSnapshot } from '@/utils/updateDiagnostics'
 import { useOptionalRuntimePackage } from '@/features/runtime-packages/optionalRuntimePackage'
-import { buildDiagnosticChecks, isDiagnosticIssueEvent, summarizeDiagnosticChecks, type DiagnosticState } from '@/utils/diagnostics'
+import { buildDiagnosticChecks, formatDiagnosticSummaryLine, isDiagnosticIssueEvent, summarizeDiagnosticChecks, type DiagnosticState } from '@/utils/diagnostics'
 import { detectRuntimePlatform } from '@/utils/runtime'
 import { acceleratorLabel, availableAccelerators } from '@/utils/accelerators'
 import { isTauriRuntime } from '@/utils/appStore'
@@ -1090,7 +1090,9 @@ function copyDiagnosticSummary() {
     `Pymss Studio ${app.buildInfoVersion || '-'} (${app.buildInfoVariant || '-'})`,
     `${t('debug.envStatus')}: ${t(diagnosticStateLabels[diagnosticSummary.value.state])}`,
     `${t('debug.lastChecked')}: ${lastCheckedAt.value ? new Date(lastCheckedAt.value).toISOString() : t('debug.stateUnknown')}`,
-    ...diagnostics.value.map(check => `${te(check.label) ? t(check.label) : check.label}: ${t(diagnosticStateLabels[check.state])}${check.value ? ` · ${check.value}` : ''}${check.detail && check.state !== 'ok' ? `\n  ${check.detail.replace(/\n/g, '\n  ')}` : ''}`),
+    ...diagnostics.value.map(check => formatDiagnosticSummaryLine(
+      check, te(check.label) ? t(check.label) : check.label, t(diagnosticStateLabels[check.state]),
+    )),
     `${t('debug.activeWorkerTasks')}: ${activeWorkerTasks.value.length}; ${t('debug.queuedCount', { count: task.queuedTasks.length })}`,
     `${t('debug.workflowTasks')}: ${runningTasks.value.filter(item => item.runConfig?.runMode === 'workflow').length}`,
   ].join('\n')

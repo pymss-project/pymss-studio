@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import type { PluginDiagnosticSnapshot } from '../src/features/diagnostics/pluginDiagnostics.ts'
-import { buildDiagnosticChecks, isDiagnosticIssueEvent, summarizeDiagnosticChecks } from '../src/utils/diagnostics.ts'
+import { buildDiagnosticChecks, formatDiagnosticSummaryLine, isDiagnosticIssueEvent, summarizeDiagnosticChecks } from '../src/utils/diagnostics.ts'
 
 const ready = {
   env: { pythonVersion: '3.12.10', pymssAvailable: true, torchAvailable: true, torchBackend: 'cpu', cudaAvailable: false, accelerators: [], avAvailable: true, librosaAvailable: true, customModelsSupported: true },
@@ -66,6 +66,48 @@ test('plugin APIs and interpreter binding are checked independently from pymss i
   assert.equal(checks.find(check => check.key === 'pluginRuntime')?.state, 'warn')
   assert.equal(checks.find(check => check.key === 'pluginBinding')?.state, 'error')
   assert.equal(checks.find(check => check.key === 'pluginRuntime')?.detail, 'Missing plugin APIs')
+})
+
+test('shared summaries keep the interpreter name without changing local binding details', () => {
+  for (const path of ['C:\\Users\\Private Name\\Python\\python.exe', '/Users/private/env/python3', '/home/private/bin/python']) {
+    const check = { key: 'pluginBinding', group: 'runtime', label: 'Binding', action: 'plugins',
+      value: path, state: 'ok', detail: path } as const
+    assert.equal(formatDiagnosticSummaryLine(check, 'Binding', 'OK'), 'Binding: OK · ' + path.split(/[\\/]/).pop())
+    assert.equal(check.value, path)
+    assert.equal(check.detail, path)
+  }
+})
+
+test('shared error details remove credentials and home directories from every check', () => {
+  const detail = 'C:\\Users\\Private Name\\env\\lib.py\n/Users/private/a.py /home/private/b.py token=fixture-value'
+  for (const key of ['pluginBinding', 'pluginLoading', 'accelerator', 'connection']) {
+    const check = { key, group: 'runtime', label: key, action: 'runtime', detail, state: 'error' } as const
+    const text = formatDiagnosticSummaryLine(check, key, 'Error')
+    assert.doesNotMatch(text, /private|fixture-value|C:\\Users|\/Users\/|\/home\//i)
+    assert.match(text, /lib\.py\n  ~\/a\.py ~\/b\.py token=<redacted>/)
+  }
+  const unknown = buildDiagnosticChecks({ ...ready, pluginDiagnostics: null }).find(check => check.key === 'pluginBinding')!
+  assert.equal(formatDiagnosticSummaryLine(unknown, 'Binding', 'Unknown'), 'Binding: Unknown')
+})
+
+test('summary redacts the home directory itself and preserves adjacent error text', () => {
+  const check = { key: 'pluginLoading', group: 'runtime', label: 'Plugin', action: 'plugins', state: 'error' } as const
+  for (const home of ['C:\\Users\\Example Home', '/Users/Example Home', '/home/demo-user']) {
+    for (const quote of ["'", '"', '']) {
+      const tail = quote ? ' (permission denied)' : ''
+      const detail = `Unavailable: ${quote}${home}${quote}${tail}`
+      assert.equal(formatDiagnosticSummaryLine({ ...check, detail }, 'Plugin', 'Error'),
+        `Plugin: Error\n  Unavailable: ${quote}~${quote}${tail}`)
+    }
+  }
+})
+
+test('a bare home path keeps a trailing failure message without exposing a name with spaces', () => {
+  const check = { key: 'pluginLoading', group: 'runtime', label: 'Plugin', action: 'plugins', state: 'error' } as const
+  for (const home of ['C:\\Users\\alice', 'C:\\Users\\Private Name', '/Users/Private Name', '/home/demo']) {
+    const detail = 'Loading ' + home + ' failed'
+    assert.equal(formatDiagnosticSummaryLine({ ...check, detail }, 'Plugin', 'Error'), 'Plugin: Error\n  Loading ~ failed')
+  }
 })
 
 test('reading installed records does not imply plugin loading was verified', () => {

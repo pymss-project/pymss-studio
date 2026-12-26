@@ -1,5 +1,6 @@
 import type { EnvInfo, RuntimeInfo, WorkerEventConnectionStatus } from '../stores/app.ts'
 import { acceleratorProbeError, acceleratorSummary, availableAccelerators } from './accelerators.ts'
+import { redactDiagnosticText } from './logger.ts'
 import type { OptionalPackageStatus } from '../features/runtime-packages/optionalRuntimePackage.ts'
 import type { PluginDiagnosticSnapshot } from '../features/diagnostics/pluginDiagnostics.ts'
 
@@ -117,6 +118,15 @@ export function buildDiagnosticChecks(input: {
     detail: input.connectionError || undefined, hint: 'debug.hintConnection', action: 'events',
   })
   return checks
+}
+
+export function formatDiagnosticSummaryLine(check: DiagnosticCheck, label: string, state: string): string {
+  const value = check.key === 'pluginBinding' ? check.value?.split(/[\\/]/).pop() : check.value
+  const detail = check.state !== 'ok' && check.detail ? `\n  ${check.detail.replace(/\n/g, '\n  ')}` : ''
+  const line = `${label}: ${state}${value ? ` · ${value}` : ''}${detail}`
+  // A space can be part of a username. Only split off a recognizable trailing error.
+  const home = /(?:[a-z]:[\\/]+Users[\\/]+|\/(?:home|Users)\/)[^\\/\r\n]+?(?=[\\/]|['"](?=[\s.,:;)\]}]|$)|(?:[ \t]+(?:failed|not found|permission denied)[.!]?)?\r?$)/gim
+  return redactDiagnosticText(line).replace(home, '~')
 }
 
 export function summarizeDiagnosticChecks(checks: readonly DiagnosticCheck[]) {
