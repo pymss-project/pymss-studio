@@ -531,9 +531,10 @@ function clearTransportPressed() {
           type="warning"
           ghost
           :loading="relinkingMissingAssets"
+          :title="(missingAssetCount || 0) > 1 ? t('editor.assetRelinkByNameHint') : undefined"
           @click="emit('relinkMissingAssets')"
         >
-          {{ t('editor.assetRelink') }}
+          {{ t((missingAssetCount || 0) > 1 ? 'editor.assetRelinkByName' : 'editor.assetRelink') }}
         </n-button>
         <span v-if="offlineDetailsOpen" class="editor-offline-banner__detail-text">
           {{ missingPreviewText || t('editor.assetMissingHint') }}

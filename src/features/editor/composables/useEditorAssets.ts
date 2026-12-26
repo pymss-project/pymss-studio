@@ -46,15 +46,19 @@ export function useEditorAssets(options: UseEditorAssetsOptions) {
     void task.revealPath(source.path)
   }
 
+  function reportRelink(result: Awaited<ReturnType<EditorStore['relinkSource']>>) {
+    if (!result) return
+    const summary = result.unresolved.length
+      ? t('editor.assetRelinkPartial', { resolved: result.relinked, unresolved: result.unresolved.length })
+      : t('editor.assetRelinkSuccess', { count: result.relinked })
+    if (result.trimmed) message.warning(`${summary} ${t('editor.assetRelinkTrimmed')}`)
+    else if (result.unresolved.length) message.warning(summary)
+    else message.success(summary)
+  }
+
   async function relinkSource(source: EditorSource) {
     try {
-      const result = await editor.relinkSource(source.id)
-      if (!result) return
-      if (result.unresolved.length) {
-        message.warning(t('editor.assetRelinkPartial', { resolved: result.relinked, unresolved: result.unresolved.length }))
-        return
-      }
-      message.success(t('editor.assetRelinkSuccess', { count: result.relinked }))
+      reportRelink(await editor.relinkSource(source.id))
     } catch (error) {
       message.error(error instanceof Error ? error.message : t('editor.assetRelinkFailed'))
     }
@@ -117,6 +121,7 @@ export function useEditorAssets(options: UseEditorAssetsOptions) {
     addTrackFromAsset,
     revealSource,
     relinkSource,
+    reportRelink,
     revealTrackSource,
     openExportDir,
     removeSource,

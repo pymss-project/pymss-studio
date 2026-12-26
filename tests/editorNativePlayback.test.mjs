@@ -230,6 +230,7 @@ test('relinking an asset keeps the live project and its unsaved plugin chain', a
   const updatedSource = { ...source, path: 'C:/Audio/relinked.wav', missing: false, originRoot: 'C:/Audio' }
   window.__TAURI_INTERNALS__.invoke = async (command, args) => {
     if (command === 'relink_editor_sources') {
+      assert.equal(args.payload.matchByName, false)
       return { project: { ...saved, sources: [updatedSource] }, relinked: 1, unresolved: [] }
     }
     if (command === 'get_audio_metadata') return { ...updatedSource, name: 'Audio' }
@@ -243,6 +244,31 @@ test('relinking an asset keeps the live project and its unsaved plugin chain', a
   assert.equal(project.sources[0].path, updatedSource.path)
   assert.equal(project.sources[0].missing, false)
   assert.deepEqual(project.pluginChain.map(plugin => plugin.id), ['live'])
+  await editor.flushSave()
+})
+
+test('bulk relinking uses a search location without assigning the chosen file to the first missing source', async t => {
+  const editor = useEditorStore(createPinia())
+  t.after(() => editor.$dispose())
+  const source = { id: 'missing', role: 'reference', path: 'old.wav', missing: true, peaks: [], channelPeaks: [] }
+  const other = { ...source, id: 'second', path: 'missing.wav' }
+  editor.session = { id: 'project', sources: [source, other], tracks: [], pluginChain: [] }
+  let byName = true
+  window.__TAURI_INTERNALS__.invoke = async (command, args) => {
+    if (command === 'get_audio_metadata') return { duration: 2, channels: 1, sampleRate: 48000 }
+    if (command === 'relink_editor_sources') {
+      assert.deepEqual(args.payload, { projectId: 'project', sourceId: 'missing', pickedPath: 'other.wav', matchByName: byName })
+      return { project: editor.session, relinked: 0, unresolved: editor.session.sources.map(item => item.id) }
+    }
+    if (command === 'save_editor_project') return args.project
+    throw new Error(command)
+  }
+  const result = await editor.relinkMissingSources('other.wav')
+  assert.deepEqual(result.unresolved, ['missing', 'second'])
+  assert.equal(editor.session.sources[0].path, 'old.wav')
+  editor.session.sources.pop()
+  byName = false
+  await editor.relinkMissingSources('other.wav')
   await editor.flushSave()
 })
 

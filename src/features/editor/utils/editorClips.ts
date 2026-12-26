@@ -49,35 +49,52 @@ export function timelineDuration(tracks: EditorTrack[], sourceMap: Map<string, E
   return duration
 }
 
-/**
- * Keep clips inside their source after the source file became shorter. Clips that start past
- * the new end are removed. Returns whether any clip changed.
- */
-export function fitClipsToSource(tracks: EditorTrack[], source: Pick<EditorSource, 'id' | 'duration'>) {
-  const length = Math.max(0, Number(source.duration || 0))
+export function coversClipStarts(tracks: EditorTrack[], sourceId: string, duration: number) {
+  return !tracks.some(track => track.clips?.some(clip =>
+    clip.assetId === sourceId && duration - clip.offset <= TIMELINE_EPSILON,
+  ))
+}
+
+export function replaceTrackClips(track: EditorTrack, clips: EditorClip[]) {
+  track.clips = clips
+  // Empty legacy tracks fall back to sourceId in playback, export and reload.
+  if (!clips.some((clip) => clip.assetId === track.sourceId)) {
+    track.sourceId = clips.at(-1)?.assetId || ''
+  }
+  syncSingleClipFadeCompatibility(track)
+}
+
+export function fitClipToSource(clip: EditorClip, length: number) {
+  const offset = Math.min(Math.max(0, clip.offset), length)
+  const duration = Math.min(clip.duration, length - offset)
+  if (offset === clip.offset && duration === clip.duration) return clip
+  if (duration <= TIMELINE_EPSILON) return null
+  return { ...clip, offset, duration, fadeIn: Math.min(clip.fadeIn, duration), fadeOut: Math.min(clip.fadeOut, duration) }
+}
+
+/** Reconcile only clips with a known source length. A removed tail must not revive a legacy full track. */
+export function fitClipsToSources(tracks: EditorTrack[], durationFor: (assetId: string) => number | undefined) {
   let changed = false
   for (const track of tracks) {
-    if (!track.clips?.some(clip => clip.assetId === source.id)) continue
+    if (!track.clips?.length) continue
     const clips: EditorClip[] = []
+    let trackChanged = false
     for (const clip of track.clips) {
-      if (clip.assetId !== source.id) {
-        clips.push(clip)
-        continue
-      }
-      const offset = Math.min(Math.max(0, clip.offset), length)
-      const duration = Math.min(clip.duration, length - offset)
-      if (offset === clip.offset && duration === clip.duration) {
-        clips.push(clip)
-        continue
-      }
-      changed = true
-      if (duration <= TIMELINE_EPSILON) continue
-      clips.push({ ...clip, offset, duration, fadeIn: Math.min(clip.fadeIn, duration), fadeOut: Math.min(clip.fadeOut, duration) })
+      const length = durationFor(clip.assetId)
+      const fitted = length === undefined ? clip : fitClipToSource(clip, length)
+      if (fitted !== clip) trackChanged = true
+      if (fitted) clips.push(fitted)
     }
-    track.clips = clips
-    syncSingleClipFadeCompatibility(track)
+    if (!trackChanged) continue
+    replaceTrackClips(track, clips)
+    changed = true
   }
   return changed
+}
+
+export function fitClipsToSource(tracks: EditorTrack[], source: Pick<EditorSource, 'id' | 'duration'>) {
+  const length = Math.max(0, Number(source.duration || 0))
+  return fitClipsToSources(tracks, id => id === source.id ? length : undefined)
 }
 
 export function syncSingleClipFadeCompatibility(track: EditorTrack) {

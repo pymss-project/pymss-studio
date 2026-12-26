@@ -16,7 +16,6 @@ export type DetailBlockLookup = (index: number) => DetailBlock | null | undefine
 const cache = new Map<string, DetailBlock>()
 const failed = new Set<string>()
 const inflight = new Map<string, Promise<void>>()
-const generations = new Map<string, number>()
 
 const blockKey = (path: string, index: number) => `${index}\u0000${path}`
 
@@ -48,21 +47,27 @@ export function requestDetailBlocks(path: string, indexes: readonly number[]): P
     .slice(0, MAX_BLOCKS_PER_REQUEST)
   if (!missing.length) return Promise.all(waiting).then(() => undefined)
 
-  const generation = generations.get(path) ?? 0
-  const task = invoke<{ blocks?: Record<string, DetailBlock> }>('generate_waveform_peaks', {
+  // A relink can start a new request for these blocks before the previous one finishes.
+  const task: Promise<void> = invoke<{ blocks?: Record<string, DetailBlock> }>('generate_waveform_peaks', {
     payload: { path, detailBlocks: missing },
   }).then((result) => {
-    if ((generations.get(path) ?? 0) !== generation) return
     for (const index of missing) {
+      const key = blockKey(path, index)
+      if (inflight.get(key) !== task) continue
       const block = result.blocks?.[String(index)]
       // Blocks past the end of the file come back absent; they hold no audio to draw.
-      remember(blockKey(path, index), Array.isArray(block) ? block : [])
+      remember(key, Array.isArray(block) ? block : [])
     }
   }).catch(() => {
-    if ((generations.get(path) ?? 0) !== generation) return
-    for (const index of missing) failed.add(blockKey(path, index))
+    for (const index of missing) {
+      const key = blockKey(path, index)
+      if (inflight.get(key) === task) failed.add(key)
+    }
   }).finally(() => {
-    for (const index of missing) inflight.delete(blockKey(path, index))
+    for (const index of missing) {
+      const key = blockKey(path, index)
+      if (inflight.get(key) === task) inflight.delete(key)
+    }
   })
   for (const index of missing) inflight.set(blockKey(path, index), task)
   return Promise.all([task, ...waiting]).then(() => undefined)
@@ -70,10 +75,10 @@ export function requestDetailBlocks(path: string, indexes: readonly number[]): P
 
 /** Forgets the blocks of a file that was replaced on disk. */
 export function invalidateWaveformDetail(path: string) {
-  generations.set(path, (generations.get(path) ?? 0) + 1)
   const suffix = `\u0000${path}`
-  for (const key of [...cache.keys()]) if (key.endsWith(suffix)) cache.delete(key)
-  for (const key of [...failed]) if (key.endsWith(suffix)) failed.delete(key)
+  for (const key of cache.keys()) if (key.endsWith(suffix)) cache.delete(key)
+  for (const key of failed) if (key.endsWith(suffix)) failed.delete(key)
+  for (const key of inflight.keys()) if (key.endsWith(suffix)) inflight.delete(key)
 }
 
 /**

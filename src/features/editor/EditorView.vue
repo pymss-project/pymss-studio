@@ -115,6 +115,7 @@ const {
   addTrackFromAsset,
   revealSource,
   relinkSource,
+  reportRelink,
   revealTrackSource,
   openExportDir,
   removeSource,
@@ -256,13 +257,7 @@ const {
 async function relinkMissingAssets() {
   try {
     relinkingMissingAssets.value = true
-    const result = await editor.relinkMissingSources()
-    if (!result) return
-    if (result.unresolved.length) {
-      message.warning(t('editor.assetRelinkPartial', { resolved: result.relinked, unresolved: result.unresolved.length }))
-      return
-    }
-    message.success(t('editor.assetRelinkSuccess', { count: result.relinked }))
+    reportRelink(await editor.relinkMissingSources())
   } catch (error) {
     message.error(error instanceof Error ? error.message : t('editor.assetRelinkFailed'))
   } finally {

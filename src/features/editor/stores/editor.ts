@@ -12,9 +12,13 @@ import i18n, { getCurrentLocale } from '@/i18n'
 import {
   clipColor,
   clipsForTrack,
+  coversClipStarts,
+  fitClipToSource,
   fitClipsToSource,
+  fitClipsToSources,
   hasLockedClipInRange,
   overwriteClipsInRange,
+  replaceTrackClips,
   syncSingleClipFadeCompatibility,
   timelineDuration,
 } from '../utils/editorClips'
@@ -52,6 +56,7 @@ export type {
 
 type HistorySnapshot = {
   tracks: EditorTrack[]
+  sourceChange?: { id: string; index: number; source?: EditorSource }
   masterVolume: number
   masterPan: number
   masterLimiter?: EditorMasterLimiter
@@ -359,7 +364,7 @@ function normalizeSource(source: Partial<EditorSource>): EditorSource {
 }
 
 function normalizePathKey(value: string) {
-  return value.replace(/\\/g, '/').toLowerCase()
+  return /^(?:[a-z]:[\\/]|\\\\)/i.test(value) ? value.replace(/\\/g, '/').toLowerCase() : value
 }
 
 function sourceDisplayGroup(source: EditorSource) {
@@ -601,7 +606,10 @@ export const useEditorStore = defineStore('editor', () => {
   const interactionDepth = ref(0)
   let interactionStart: HistorySnapshot | null = null
   let lastHistoryMerge: { key: string; time: number } | null = null
-  const pendingPeaks = new Map<string, Promise<EditorSource | null>>()
+  // Reimport can reuse an ID while an older waveform request is still running.
+  const pendingPeaks = new Map<EditorSource, Promise<EditorSource | null>>()
+  // Reserve the source while the picker is open, then its target while metadata is loading.
+  const manualRelinks = new Map<EditorSource, string | null>()
   let pendingExport: PendingEditorExport | null = null
   let exportUnlisten: UnlistenFn | null = null
   let exportListenerPromise: Promise<void> | null = null
@@ -635,9 +643,15 @@ export const useEditorStore = defineStore('editor', () => {
 
   const canCopyClip = computed(() => !!selectedClip.value && !interactionDepth.value)
   const canCutClip = computed(() => canCopyClip.value && !selectedClip.value?.locked)
+  const pasteableClip = computed(() => {
+    const clip = clipClipboard.value
+    if (!clip) return null
+    const source = sourceMap.value.get(clip.assetId)
+    if (!source) return null
+    return source.duration > 0 ? fitClipToSource(clip, source.duration) : clip
+  })
   const canPasteClip = computed(() => (
-    interactionDepth.value === 0 && selectedTrack.value !== null
-    && clipClipboard.value !== null && sourceMap.value.has(clipClipboard.value.assetId)
+    interactionDepth.value === 0 && selectedTrack.value !== null && pasteableClip.value !== null
   ))
 
   const selectedSource = computed(() => {
@@ -709,10 +723,14 @@ export const useEditorStore = defineStore('editor', () => {
     return session.value ? timelineDuration(session.value.tracks, sourceMap.value) : 0
   })
 
-  function snapshot(): HistorySnapshot | null {
+  function snapshot(sourceId?: string): HistorySnapshot | null {
     if (!session.value) return null
+    // A removal changes one asset. Keep unrelated imports, relinks and waveform caches live.
+    const sources = session.value.sources
+    const index = sourceId ? sources.findIndex(source => source.id === sourceId) : -1
     return {
       tracks: cloneTracks(session.value.tracks),
+      sourceChange: sourceId ? { id: sourceId, index, source: sources[index] } : undefined,
       masterVolume: session.value.masterVolume,
       masterPan: session.value.masterPan,
       masterLimiter: session.value.masterLimiter ? { ...session.value.masterLimiter } : undefined,
@@ -724,13 +742,23 @@ export const useEditorStore = defineStore('editor', () => {
 
   function applySnapshot(next: HistorySnapshot) {
     if (!session.value) return
-    session.value.tracks = cloneTracks(next.tracks)
+    const change = next.sourceChange
+    if (change) {
+      const sources = session.value.sources
+      if (change.source) sources.splice(change.index, 0, change.source)
+      else session.value.sources = sources.filter(source => source.id !== change.id)
+    }
+    // Relinking keeps the new source live when an earlier edit is undone or redone.
+    const tracks = cloneTracks(next.tracks)
+    const sources = sourceMap.value
+    fitClipsToSources(tracks, id => sources.get(id)?.duration || undefined)
+    session.value.tracks = tracks
     session.value.masterVolume = next.masterVolume
     session.value.masterPan = next.masterPan
     session.value.masterLimiter = next.masterLimiter ? { ...next.masterLimiter } : undefined
     session.value.pluginChain = clonePluginChain(next.pluginChain)
     selectedTrackId.value = next.selectedTrackId
-    selectedClipId.value = next.selectedClipId
+    selectedClipId.value = selectedTrack.value?.clips?.some(clip => clip.id === next.selectedClipId) ? next.selectedClipId : null
   }
 
   function recordHistory(previous: HistorySnapshot) {
@@ -753,8 +781,8 @@ export const useEditorStore = defineStore('editor', () => {
 
   function undo() {
     if (!session.value || !canUndo.value) return
-    const current = snapshot()
     const previous = undoStack.value.pop()!
+    const current = snapshot(previous.sourceChange?.id)
     lastHistoryMerge = null
     if (current) redoStack.value.push(current)
     applySnapshot(previous)
@@ -763,8 +791,8 @@ export const useEditorStore = defineStore('editor', () => {
 
   function redo() {
     if (!session.value || !canRedo.value) return
-    const current = snapshot()
     const next = redoStack.value.pop()!
+    const current = snapshot(next.sourceChange?.id)
     lastHistoryMerge = null
     if (current) undoStack.value.push(current)
     applySnapshot(next)
@@ -1319,7 +1347,7 @@ export const useEditorStore = defineStore('editor', () => {
       }
     }
 
-    const pending = pendingPeaks.get(sourceId)
+    const pending = pendingPeaks.get(source)
     if (pending) return pending
     const projectId = session.value.id
     const task = (async () => {
@@ -1333,7 +1361,7 @@ export const useEditorStore = defineStore('editor', () => {
         })
         if (!session.value || session.value.id !== projectId) return source
         const current = session.value.sources.find((item) => item.id === sourceId)
-        if (!current) return source
+        if (current !== source) return source
         current.peaks = result.peaks?.length ? result.peaks : [-1]
         current.channelPeaks = result.channelPeaks || []
         current.peaksPath = result.peaksPath
@@ -1344,10 +1372,10 @@ export const useEditorStore = defineStore('editor', () => {
       } catch {
         return source
       } finally {
-        pendingPeaks.delete(sourceId)
+        pendingPeaks.delete(source)
       }
     })()
-    pendingPeaks.set(sourceId, task)
+    pendingPeaks.set(source, task)
     return task
   }
 
@@ -1499,6 +1527,21 @@ export const useEditorStore = defineStore('editor', () => {
     return source
   }
 
+  function referenceIdForImport(pathKey: string) {
+    // Reimport makes the reference live independently of its previous removal.
+    // Keep its ID for older track snapshots, but undo/redo must now only change tracks.
+    for (let index = undoStack.value.length - 1; index >= 0; index--) {
+      const snapshot = undoStack.value[index]
+      const removed = snapshot.sourceChange?.source
+      if (removed?.role === 'reference' && normalizePathKey(removed.path) === pathKey) {
+        invalidateWaveformDetail(removed.path)
+        delete snapshot.sourceChange
+        return removed.id
+      }
+    }
+    return makeId('source')
+  }
+
   async function ensureSourceByPath(path: string, options?: Partial<EditorSource>) {
     if (!session.value) throw new Error('Editor session is not loaded')
     const targetSession = session.value
@@ -1529,7 +1572,7 @@ export const useEditorStore = defineStore('editor', () => {
     const concurrentSource = targetSession.sources.find((source) => normalizePathKey(source.path) === normalized)
     if (concurrentSource) return concurrentSource
     const source: EditorSource = {
-      id: makeId('source'),
+      id: referenceIdForImport(normalized),
       role: 'reference',
       stemKey: null,
       path,
@@ -1785,46 +1828,115 @@ export const useEditorStore = defineStore('editor', () => {
     return invoke<PickFileResult>('pick_single_audio_file')
   }
 
-  async function relinkSource(sourceId: string, pickedPath?: string | null) {
+  async function relinkSource(sourceId: string, pickedPath?: string | null, matchByName = false) {
     const project = session.value
     if (!project) throw new Error('Editor session is not loaded')
-    if (!project.sources.some((source) => source.id === sourceId)) throw new Error('Source asset not found')
-    const resolvedPath = pickedPath ?? await pickRelinkFile()
-    if (!resolvedPath || session.value !== project) return null
+    const source = project.sources.find(item => item.id === sourceId)
+    if (!source) throw new Error('Source asset not found')
+    if (!source.missing || (!matchByName && manualRelinks.has(source))) return null
+    if (!matchByName) manualRelinks.set(source, null)
+    try {
+      const resolvedPath = pickedPath ?? await pickRelinkFile()
+      if (!resolvedPath || session.value !== project || sourceMap.value.get(sourceId) !== source) return null
+      if (!matchByName) manualRelinks.set(source, normalizePathKey(resolvedPath))
+      return await applyRelink(project, source, resolvedPath, matchByName)
+    } finally {
+      if (!matchByName) manualRelinks.delete(source)
+    }
+  }
+
+  async function applyRelink(project: EditorSession, source: EditorSource, resolvedPath: string, matchByName: boolean) {
+    const sourceId = source.id
+    const offline = (matchByName ? missingSources() : [source]).map(item => ({ item, path: item.path }))
+    const selected = matchByName ? null : await getMetadata(resolvedPath)
+    if (session.value !== project) return null
+    if (!matchByName && !hasUsableAudioMetadata(selected)) throw new Error(String(i18n.global.t('editor.assetMetadataInvalid')))
+    if (selected && !coversClipStarts(project.tracks, sourceId, selected.duration)) {
+      throw new Error(String(i18n.global.t('editor.assetRelinkTooShort')))
+    }
+    // The Rust matcher reads project.json. Finish pending edits (including undo) before it looks up IDs.
+    if (saveDrainTask || pendingProjectSaves.has(project.id)) {
+      await drainPendingSaves()
+      if (session.value !== project) return null
+    }
     const result = await invoke<RelinkEditorSourcesResult>('relink_editor_sources', {
       payload: {
         projectId: project.id,
         sourceId,
         pickedPath: resolvedPath,
+        matchByName,
       },
     })
     if (session.value !== project) return null
-    // Relinking changes source records. The saved project may predate live edits.
-    const sources = new Map(result.project.sources.map(source => [source.id, source]))
-    project.sources = project.sources.map(source => {
-      const linked = sources.get(source.id)
-      if (!linked) return source
-      return {
-        ...source,
+    const sources = new Map(result.project.sources.map(item => [item.id, item]))
+    // Manual selection and removal are available while batch probes are queued or running.
+    const pending = ({ item, path }: typeof offline[number]) =>
+      session.value === project && sourceMap.value.get(item.id) === item && item.missing && item.path === path
+      && (!matchByName || !manualRelinks.has(item))
+    const verified = new Map<EditorSource, AudioMetadata>()
+    await runLimited(offline, 4, async entry => {
+      const linked = sources.get(entry.item.id)
+      if (!linked || linked.missing || !pending(entry)) return
+      const metadata = selected ?? await getMetadata(linked.path).catch(() => null)
+      if (metadata && hasUsableAudioMetadata(metadata)) verified.set(entry.item, metadata)
+    })
+    if (session.value !== project) return null
+
+    // Recheck ownership once after all reads. A manual relink may have claimed a candidate.
+    const occupied = new Set<string>()
+    if (matchByName) {
+      for (const item of project.sources) {
+        const path = item.missing ? manualRelinks.get(item) : normalizePathKey(item.path)
+        if (path) occupied.add(path)
+      }
+    }
+    let trimmed = false
+    let relinked = 0
+    for (const entry of offline) {
+      const { item } = entry
+      const linked = sources.get(item.id)
+      const metadata = verified.get(item)
+      if (!linked || !metadata || !pending(entry) || occupied.has(normalizePathKey(linked.path))) continue
+      if (!coversClipStarts(project.tracks, item.id, metadata.duration)) {
+        if (matchByName) continue
+        throw new Error(String(i18n.global.t('editor.assetRelinkTooShort')))
+      }
+      // Relinking can replace a file in place or reuse a path viewed in a previous session.
+      if (entry.path !== linked.path) invalidateWaveformDetail(entry.path)
+      invalidateWaveformDetail(linked.path)
+      Object.assign(item, {
         path: linked.path,
-        missing: Boolean(linked.missing),
+        missing: false,
         originKind: linked.originKind,
         originRoot: linked.originRoot,
         relativePath: linked.relativePath,
-        ...(linked.path !== source.path ? { peaksPath: null, peaks: [], channelPeaks: [] } : {}),
-      }
-    })
-    project.updatedAt = Math.max(project.updatedAt, Number(result.project.updatedAt || 0))
-    scheduleSave()
-    await hydratePeaksFromCache(project.id)
-    if (session.value === project) hydrateSessionSourcesInBackground(project.id)
-    return result
+        name: metadata.name || item.name,
+        duration: metadata.duration,
+        sampleRate: metadata.sampleRate,
+        channels: metadata.channels,
+        peaksPath: null,
+        peaks: [],
+        channelPeaks: [],
+      })
+      relinked++
+      if (fitClipsToSource(project.tracks, item)) trimmed = true
+    }
+    const unresolved = offline.filter(pending).map(({ item }) => item.id)
+    if (!relinked && !unresolved.length) return null
+    if (relinked) {
+      await saveProject()
+      if (session.value !== project) return null
+      void ensurePeaksForAllSources(project.id).then(() => {
+        if (session.value === project) scheduleSave()
+      })
+    }
+    return { relinked, unresolved, trimmed }
   }
 
   async function relinkMissingSources(pickedPath?: string | null) {
-    const firstMissing = missingSources()[0]
-    if (!firstMissing) return null
-    return relinkSource(firstMissing.id, pickedPath)
+    const missing = missingSources()
+    if (!missing.length) return null
+    return relinkSource(missing[0].id, pickedPath, missing.length > 1)
   }
 
   function renameTrack(trackId: string, name: string, commit = true) {
@@ -1986,15 +2098,6 @@ export const useEditorStore = defineStore('editor', () => {
     scheduleSave()
   }
 
-  function replaceTrackClips(track: EditorTrack, clips: EditorClip[]) {
-    track.clips = clips
-    // Empty legacy tracks fall back to sourceId in playback, export and reload.
-    if (!clips.some((clip) => clip.assetId === track.sourceId)) {
-      track.sourceId = clips.at(-1)?.assetId || ''
-    }
-    syncSingleClipFadeCompatibility(track)
-  }
-
   function dropClip(drop: EditorClipDrop) {
     if (!session.value || interactionDepth.value || !Number.isFinite(drop.start) || drop.start < 0) return
     const origin = session.value.tracks.find((track) => track.id === drop.fromTrackId)
@@ -2075,7 +2178,7 @@ export const useEditorStore = defineStore('editor', () => {
 
   function pasteClipAt(time: number) {
     const track = selectedTrack.value
-    const copied = clipClipboard.value
+    const copied = pasteableClip.value
     if (!track || !copied || !canPasteClip.value || !Number.isFinite(time) || time < 0) return null
 
     const clip = { ...copied, id: makeId('clip'), start: time }
@@ -2163,12 +2266,13 @@ export const useEditorStore = defineStore('editor', () => {
   }
 
   function removeSource(sourceId: string) {
-    if (!session.value) return { removedSource: false, removedTracks: 0 }
+    if (!session.value || interactionDepth.value) return { removedSource: false, removedTracks: 0 }
     const source = session.value.sources.find((item) => item.id === sourceId)
     if (!source) return { removedSource: false, removedTracks: 0 }
     if (source.role === 'stem') return { removedSource: false, removedTracks: 0 }
 
-    pushHistory()
+    const previous = snapshot(sourceId)
+    if (previous) recordHistory(previous)
     const removedTrackIds: string[] = []
     session.value.tracks = session.value.tracks.flatMap((track) => {
       const nextClips = (track.clips || []).filter((clip) => clip.assetId !== sourceId)

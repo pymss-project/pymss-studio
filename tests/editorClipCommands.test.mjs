@@ -74,6 +74,659 @@ function environment(t) {
   return { editor, clip, exports, nativeRenders }
 }
 
+for (const role of ['reference', 'recording']) {
+  test(`undoing removal restores the ${role} source and every linked clip`, async t => {
+    const { editor, exports } = environment(t)
+    editor.session.sources[0].role = role
+    editor.session.sources.unshift({ ...editor.session.sources[0], id: 'other', path: 'other.wav' })
+    editor.selectClip('a', 'clip')
+    assert.equal(editor.removeSource('source').removedTracks, 2)
+    editor.undo()
+    assert.deepEqual(editor.session.sources.map(source => source.id), ['other', 'source'])
+    assert.equal(editor.selectedClipId, 'clip')
+    assert.equal(editor.session.tracks.length, 2)
+    for (const track of editor.session.tracks) assert.equal(editor.sourceMap.get(track.clips[0].assetId)?.path, 'keys.wav')
+    editor.session.sources[1].path = 'relinked.wav'
+    editor.redo()
+    assert.equal(editor.sourceMap.has('source'), false)
+    assert.equal(editor.session.tracks.length, 0)
+    editor.undo()
+    await editor.flushSave()
+    await editor.loadProject('project')
+    assert.equal(editor.sourceMap.get('source')?.path, 'relinked.wav')
+    assert.ok(editor.session.tracks.every(track => track.clips.every(clip => editor.sourceMap.has(clip.assetId))))
+    await editor.exportMix('wav')
+    const project = exports[0].project
+    assert.equal(project.tracks.length, 2)
+    const asset = project.assets.find(source => source.id === 'source')
+    assert.equal(asset?.path, 'relinked.wav')
+    for (const track of project.tracks) assert.equal(track.clips[0].assetId, asset.id)
+  })
+}
+
+function relinkFixture(t, duration) {
+  const context = environment(t)
+  const { editor } = context
+  const original = editor.session.sources[0]
+  Object.assign(original, { role: 'reference', missing: true, duration: 10 })
+  for (const track of editor.session.tracks) {
+    Object.assign(track.clips[0], { offset: 0, duration: 10, fadeIn: 2, fadeOut: 4 })
+  }
+  const saved = []
+  const invoke = window.__TAURI_INTERNALS__.invoke
+  window.__TAURI_INTERNALS__.invoke = async (command, args) => {
+    if (command === 'relink_editor_sources') {
+      const sources = editor.session.sources.map(source => ({ ...source, path: args.payload.pickedPath, missing: false }))
+      return { project: { sources }, relinked: sources.length, unresolved: [] }
+    }
+    if (command === 'get_audio_metadata' || command === 'generate_waveform_peaks') {
+      return { path: args.payload.path, name: 'take.wav', duration, sampleRate: 48000, channels: 1, peaks: [0.2] }
+    }
+    if (command === 'save_editor_project') saved.push(JSON.parse(JSON.stringify(args.project)))
+    return invoke(command, args)
+  }
+  return { ...context, saved }
+}
+
+for (const bulk of [false, true]) {
+  test(`${bulk ? 'bulk' : 'manual'} relink immediately after undo includes restored sources in the saved project`, async t => {
+    const { editor, saved } = relinkFixture(t, 10)
+    if (bulk) editor.session.sources.unshift({ ...editor.session.sources[0], id: 'anchor', path: 'old/anchor.wav' })
+    editor.removeSource('source')
+    await editor.flushSave()
+    assert.ok(!saved.at(-1).sources.some(item => item.id === 'source'))
+    const invoke = window.__TAURI_INTERNALS__.invoke
+    window.__TAURI_INTERNALS__.invoke = async (command, args) => {
+      if (command !== 'relink_editor_sources') return invoke(command, args)
+      const sources = saved.at(-1).sources
+      assert.equal(args.payload.matchByName, bulk)
+      if (!sources.some(item => item.id === args.payload.sourceId)) throw Error('source not found')
+      return { project: { sources: sources.map(item => ({ ...item, path: item.id + '.wav', missing: false })) } }
+    }
+    editor.undo()
+    const result = bulk ? await editor.relinkMissingSources('anchor.wav') : await editor.relinkSource('source', 'source.wav')
+    assert.equal(result.relinked, bulk ? 2 : 1)
+    assert.deepEqual(result.unresolved, [])
+    assert.equal(saved.at(-1).sources.find(item => item.id === 'source').path, 'source.wav')
+    await editor.loadProject('project')
+    assert.equal(editor.sourceMap.get('source').path, 'source.wav')
+    assert.equal(editor.session.tracks.length, 2)
+  })
+}
+
+test('a pending save failure stops relinking before the disk project is read', async t => {
+  const { editor } = relinkFixture(t, 10)
+  editor.setClipMuted('a', 'clip', true)
+  const invoke = window.__TAURI_INTERNALS__.invoke
+  let reads = 0
+  window.__TAURI_INTERNALS__.invoke = async (command, args) => {
+    if (command === 'save_editor_project') throw Error('Project is read-only')
+    if (command === 'relink_editor_sources') reads++
+    return invoke(command, args)
+  }
+  try {
+    await assert.rejects(editor.relinkSource('source', 'new.wav'), /read-only/)
+    assert.equal(reads, 0)
+    assert.equal(editor.sourceMap.get('source').missing, true)
+    assert.equal(editor.session.tracks[0].clips[0].muted, true)
+  } finally {
+    window.__TAURI_INTERNALS__.invoke = invoke
+  }
+})
+
+for (const queued of [false, true]) {
+  test(`manual relink wins while a batch candidate is ${queued ? 'queued' : 'being read'}`, async t => {
+    const { editor, exports } = relinkFixture(t, 10)
+    const others = queued ? 8 : 1
+    for (let i = 0; i < others; i++) {
+      editor.session.sources.unshift({ ...editor.session.sources[0], id: 's' + i, path: 'old/' + i + '.wav' })
+    }
+    const started = Promise.withResolvers()
+    const resume = Promise.withResolvers()
+    const invoke = window.__TAURI_INTERNALS__.invoke
+    let batchReads = 0
+    window.__TAURI_INTERNALS__.invoke = async (command, args) => {
+      if (command === 'relink_editor_sources' && args.payload.matchByName) {
+        const sources = editor.session.sources.map(s => ({ ...s, missing: false, path: 'auto-' + s.id + '.wav' }))
+        return { project: { sources } }
+      }
+      if (command === 'get_audio_metadata' && args.payload.path.startsWith('auto-')) {
+        const target = args.payload.path === 'auto-source.wav'
+        if (target) batchReads++
+        if (queued !== target) {
+          started.resolve()
+          await resume.promise
+        }
+        if (target) return { duration: 3, sampleRate: 48000, channels: 1 }
+      }
+      return invoke(command, args)
+    }
+    const batch = editor.relinkMissingSources('auto-s0.wav')
+    await started.promise
+    try {
+      await editor.relinkSource('source', 'manual.wav')
+    } finally {
+      resume.resolve()
+    }
+    const outcome = await batch
+    assert.equal(outcome.relinked, others)
+    assert.deepEqual(outcome.unresolved, [])
+    assert.equal(outcome.trimmed, false)
+    assert.equal(batchReads, queued ? 0 : 1)
+    await editor.flushSave()
+    await editor.loadProject('project')
+    assert.equal(editor.sourceMap.get('source').path, 'manual.wav')
+    await editor.exportMix('wav')
+    assert.deepEqual(exports.at(-1).project.tracks.map(track => track.clips[0].duration), [10, 10])
+  })
+}
+
+for (const selection of ['manual.wav', null]) {
+  test(`opening the file picker reserves a source until ${selection ? 'selection' : 'cancellation'}`, async t => {
+    const { editor } = relinkFixture(t, 10)
+    editor.session.sources.push({ ...editor.session.sources[0], id: 'other', path: 'other.wav' })
+    const invoke = window.__TAURI_INTERNALS__.invoke
+    const reading = Promise.withResolvers()
+    const resume = Promise.withResolvers()
+    const picker = Promise.withResolvers()
+    window.__TAURI_INTERNALS__.invoke = async (command, args) => {
+      if (command === 'pick_single_audio_file') return picker.promise
+      if (command === 'get_audio_metadata' && args.payload.path === 'batch.wav') {
+        reading.resolve()
+        await resume.promise
+        return { duration: 3, channels: 1, sampleRate: 48000 }
+      }
+      return invoke(command, args)
+    }
+    const batch = editor.relinkMissingSources('batch.wav')
+    await reading.promise
+    const manual = editor.relinkSource('source')
+    resume.resolve()
+    await batch
+    picker.resolve(selection)
+    await manual
+    if (!selection) {
+      assert.equal(editor.sourceMap.get('source').missing, true)
+      await editor.relinkSource('source', 'manual.wav')
+    }
+    assert.equal(editor.sourceMap.get('source').path, 'manual.wav')
+    assert.equal(editor.session.tracks[0].clips[0].duration, 10)
+  })
+}
+
+for (const batchFirst of [false, true]) {
+  test(`manual selection claims its file even when the ${batchFirst ? 'batch' : 'manual probe'} finishes first`, async t => {
+    const { editor, exports } = relinkFixture(t, 3)
+    editor.session.sources.push({ ...editor.session.sources[0], id: 'other', path: 'old/take.wav' })
+    const otherTrack = editor.session.tracks[1]
+    otherTrack.sourceId = otherTrack.clips[0].assetId = 'other'
+    const invoke = window.__TAURI_INTERNALS__.invoke
+    const batchRead = Promise.withResolvers()
+    const manualRead = Promise.withResolvers()
+    const resumeBatch = Promise.withResolvers()
+    const resumeManual = Promise.withResolvers()
+    window.__TAURI_INTERNALS__.invoke = async (command, args) => {
+      if (command === 'relink_editor_sources' && args.payload.matchByName) {
+        return { project: { sources: [{ id: 'other', path: 'c:/new/take.wav', missing: false }] } }
+      }
+      if (command === 'get_audio_metadata') {
+        if (args.payload.path === 'c:/new/take.wav') {
+          batchRead.resolve()
+          await resumeBatch.promise
+        } else if (args.payload.path === 'C:/new/take.wav') {
+          manualRead.resolve()
+          await resumeManual.promise
+        }
+      }
+      return invoke(command, args)
+    }
+    const batch = editor.relinkMissingSources('c:/new/take.wav')
+    await batchRead.promise
+    const manual = editor.relinkSource('source', 'C:/new/take.wav')
+    await manualRead.promise
+    if (batchFirst) {
+      resumeBatch.resolve()
+      await batch
+    }
+    resumeManual.resolve()
+    await manual
+    resumeBatch.resolve()
+    const result = await batch
+    assert.deepEqual(result.unresolved, ['other'])
+    assert.equal(result.relinked, 0)
+    assert.equal(editor.sourceMap.get('other').missing, true)
+    assert.equal(editor.sourceMap.get('source').path, 'C:/new/take.wav')
+    assert.equal(otherTrack.clips[0].duration, 10)
+    await assert.rejects(editor.exportMix('wav'), /Missing assets/)
+    assert.equal(exports.length, 0)
+    await editor.relinkSource('other', 'C:/correct/take.wav')
+    await editor.flushSave()
+    await editor.loadProject('project')
+    await editor.exportMix('wav')
+    assert.deepEqual(exports[0].project.assets.map(asset => asset.path), ['C:/new/take.wav', 'C:/correct/take.wav'])
+  })
+}
+
+test('a rejected manual file is available for a later batch', async t => {
+  const { editor } = relinkFixture(t, 10)
+  editor.session.sources.push({ ...editor.session.sources[0], id: 'other', path: 'old/take.wav' })
+  const invoke = window.__TAURI_INTERNALS__.invoke
+  let reject = true
+  window.__TAURI_INTERNALS__.invoke = async (command, args) => {
+    if (command === 'get_audio_metadata' && reject) throw Error('unreadable')
+    if (command === 'relink_editor_sources') {
+      return { project: { sources: [{ id: 'other', path: 'new/take.wav', missing: false }] } }
+    }
+    return invoke(command, args)
+  }
+  await assert.rejects(editor.relinkSource('source', 'new/take.wav'), /unreadable/)
+  reject = false
+  const result = await editor.relinkMissingSources('new/take.wav')
+  assert.deepEqual(result.unresolved, ['source'])
+  assert.equal(editor.sourceMap.get('other').path, 'new/take.wav')
+})
+
+test('reimporting a replaced file refreshes cached and pending zoomed waveform blocks', async t => {
+  const { editor } = environment(t)
+  const { requestDetailBlocks, detailBlock } = await vite.ssrLoadModule('/src/features/editor/utils/editorWaveformDetail.ts')
+  const source = editor.session.sources[0]
+  Object.assign(source, { role: 'reference', path: 'replaced.wav' })
+  const invoke = window.__TAURI_INTERNALS__.invoke
+  const delayed = Promise.withResolvers()
+  let replaced = false
+  window.__TAURI_INTERNALS__.invoke = async (command, args) => {
+    if (command === 'generate_waveform_peaks' && args.payload.detailBlocks) {
+      if (!replaced && args.payload.detailBlocks.includes(1)) return delayed.promise
+      return { blocks: Object.fromEntries(args.payload.detailBlocks.map(i => [i, [[replaced ? 0.7 : 0.1]]])) }
+    }
+    if (command === 'import_editor_assets') return { files: [{ path: source.path }], warnings: [] }
+    if (command === 'generate_waveform_peaks') return { ...source, peaks: [0.7] }
+    return invoke(command, args)
+  }
+  await requestDetailBlocks(source.path, [0])
+  assert.deepEqual(detailBlock(source.path, 0), [[0.1]])
+  const stale = requestDetailBlocks(source.path, [1])
+  editor.removeSource(source.id)
+  replaced = true
+  await editor.scanAssets([source.path], { addTracks: false })
+  editor.undo()
+  const current = requestDetailBlocks(source.path, [0, 1])
+  delayed.resolve({ blocks: { 1: [[0.1]] } })
+  await Promise.all([current, stale])
+  assert.deepEqual(editor.sourceMap.get(source.id).peaks, [0.7])
+  assert.deepEqual(detailBlock(source.path, 0), [[0.7]])
+  assert.deepEqual(detailBlock(source.path, 1), [[0.7]])
+})
+
+test('a late waveform from a removed source cannot replace reimported metadata', async t => {
+  const { editor } = environment(t)
+  const source = editor.session.sources[0]
+  source.role = 'reference'
+  const oldWave = Promise.withResolvers()
+  const invoke = window.__TAURI_INTERNALS__.invoke
+  let probes = 0
+  window.__TAURI_INTERNALS__.invoke = async (command, args) => {
+    if (command === 'generate_waveform_peaks' && ++probes === 1) return oldWave.promise
+    if (command === 'generate_waveform_peaks' || command === 'get_audio_metadata') {
+      return { ...source, duration: 4, peaks: [0.4] }
+    }
+    return invoke(command, args)
+  }
+  const old = editor.ensurePeaks(source.id, { refresh: true })
+  editor.removeSource(source.id)
+  const fresh = await editor.ensureSourceByPath(source.path)
+  oldWave.resolve({ duration: 12, sampleRate: 48000, channels: 1, peaks: [0.1] })
+  await old
+  await editor.ensurePeaks(fresh.id)
+  editor.undo()
+  assert.equal(fresh.id, source.id)
+  assert.equal(editor.sourceMap.get(fresh.id).duration, 4)
+  assert.deepEqual(editor.sourceMap.get(fresh.id).peaks, [0.4])
+})
+
+test('undo retains distinct POSIX references that differ only by case', async t => {
+  const { editor } = environment(t)
+  Object.assign(editor.session.sources[0], { role: 'reference', path: '/audio/take.wav' })
+  editor.removeSource('source')
+  await editor.ensureSourceByPath('/audio/Take.wav')
+  editor.undo()
+  assert.deepEqual(editor.session.sources.map(s => s.path), ['/audio/take.wav', '/audio/Take.wav'])
+  assert.equal(editor.sourceMap.get(editor.session.tracks[0].clips[0].assetId).path, '/audio/take.wav')
+})
+
+test('a removed batch candidate is neither revived nor counted as a successful relink', async t => {
+  const { editor } = relinkFixture(t, 10)
+  const source = editor.session.sources[0]
+  editor.session.sources.push({ ...source, id: 'other', path: 'other.wav' })
+  const invoke = window.__TAURI_INTERNALS__.invoke
+  const started = Promise.withResolvers()
+  const resume = Promise.withResolvers()
+  window.__TAURI_INTERNALS__.invoke = async (command, args) => {
+    if (command === 'get_audio_metadata') {
+      started.resolve()
+      await resume.promise
+    }
+    return invoke(command, args)
+  }
+  const batch = editor.relinkMissingSources('new.wav')
+  await started.promise
+  editor.removeSource(source.id)
+  resume.resolve()
+  const outcome = await batch
+  assert.equal(outcome.relinked, 1)
+  assert.deepEqual(outcome.unresolved, [])
+  editor.undo()
+  assert.equal(editor.sourceMap.get(source.id).missing, true)
+  assert.equal(editor.sourceMap.get(source.id).path, 'keys.wav')
+})
+
+test('undo after library reimport reuses the reference and keeps the new file metadata across redo', async t => {
+  const { editor, exports } = environment(t)
+  const source = editor.session.sources[0]
+  source.role = 'reference'
+  const invoke = window.__TAURI_INTERNALS__.invoke
+  window.__TAURI_INTERNALS__.invoke = async (command, args) => {
+    if (command === 'import_editor_assets') return { files: [{ path: source.path }], warnings: [] }
+    if (command === 'get_audio_metadata' || command === 'generate_waveform_peaks') {
+      return { ...source, duration: 4, name: 'new take', peaks: [0.7] }
+    }
+    return invoke(command, args)
+  }
+  editor.setClipMuted('a', 'clip', true)
+  editor.removeSource(source.id)
+  await editor.scanAssets([source.path], { addTracks: false })
+  const fresh = editor.session.sources[0]
+  const check = () => {
+    assert.equal(editor.session.sources.length, 1)
+    assert.equal(editor.session.sources[0], fresh)
+    assert.equal(fresh.duration, 4)
+    assert.equal(fresh.name, 'new take')
+    for (const track of editor.session.tracks) {
+      assert.equal(track.clips[0].assetId, fresh.id)
+      assert.equal(track.clips[0].duration, 3)
+    }
+  }
+  editor.undo()
+  check()
+  editor.undo()
+  check()
+  editor.redo()
+  editor.redo()
+  assert.equal(editor.session.tracks.length, 0)
+  check()
+  editor.undo()
+  check()
+  await editor.flushSave()
+  await editor.loadProject('project')
+  await editor.exportMix('wav')
+  const project = exports.at(-1).project
+  assert.equal(project.assets.length, 1)
+  assert.equal(project.tracks.length, 2)
+  assert.ok(project.tracks.every(track => track.clips[0].assetId === project.assets[0].id))
+})
+
+test('manual relink only accepts the specified asset and exports independent paths after reload', async t => {
+  const { editor, exports } = relinkFixture(t, 10)
+  editor.session.sources.push({ ...editor.session.sources[0], id: 'backing', path: 'old/take.wav' })
+  const track = editor.session.tracks[1]
+  track.sourceId = track.clips[0].assetId = 'backing'
+  const first = await editor.relinkSource('source', 'chosen/take.wav')
+  assert.equal(first.relinked, 1)
+  assert.equal(editor.sourceMap.get('backing').missing, true)
+  assert.equal(editor.sourceMap.get('backing').path, 'old/take.wav')
+  await editor.relinkSource('backing', 'music/take.wav')
+  await editor.flushSave()
+  await editor.loadProject('project')
+  await editor.exportMix('wav')
+  const mix = exports.at(-1).project
+  const paths = mix.tracks.map(track => mix.assets.find(source => source.id === track.clips[0].assetId).path)
+  assert.deepEqual(paths, ['chosen/take.wav', 'music/take.wav'])
+})
+
+for (const duration of [3, 10, 15]) {
+  test(`relink to ${duration}s preserves clip bounds, offsets and fades across saving and export`, async t => {
+    const { editor, saved, exports } = relinkFixture(t, duration)
+    Object.assign(editor.session.tracks[1].clips[0], { offset: 1.5, duration: 7 })
+    const result = await editor.relinkSource('source', 'new/take.wav')
+    const summary = project => project.tracks.map(({ clips: [clip] }) => [clip.offset, clip.duration, clip.fadeIn, clip.fadeOut])
+    const expected = duration === 3 ? [[0, 3, 2, 3], [1.5, 1.5, 1.5, 1.5]] : [[0, 10, 2, 4], [1.5, 7, 2, 4]]
+    assert.deepEqual(summary(editor.session), expected)
+    assert.equal(result.trimmed, duration === 3)
+    assert.deepEqual(summary(saved.at(-1)), expected)
+    await editor.loadProject('project')
+    assert.deepEqual(summary(editor.session), expected)
+    await editor.exportMix('wav')
+    assert.deepEqual(summary(exports.at(-1).project), expected)
+  })
+}
+
+for (const relinkAfterUndo of [false, true]) {
+  test(`shorter relinks keep edits and clip bounds when replaying ${relinkAfterUndo ? 'redo' : 'undo'} and pasting`, async t => {
+    const { editor, exports } = relinkFixture(t, 3)
+    editor.selectClip('a', 'clip')
+    editor.copySelectedClip()
+    editor.setClipMuted('a', 'clip', true)
+    if (relinkAfterUndo) editor.undo()
+    await editor.relinkSource('source', 'short.wav')
+    const check = muted => {
+      assert.equal(editor.sourceMap.get('source').path, 'short.wav')
+      assert.equal(editor.selectedClip.muted, muted)
+      assert.deepEqual(editor.session.tracks.map(track => [track.clips[0].duration, track.clips[0].fadeOut, track.fadeOut]),
+        [[3, 3, 3], [3, 3, 3]])
+    }
+    if (relinkAfterUndo) {
+      editor.redo()
+      check(true)
+    }
+    editor.undo()
+    check(false)
+    editor.redo()
+    check(true)
+    const pasted = editor.pasteClipAt(8)
+    assert.deepEqual([pasted.duration, pasted.fadeOut], [3, 3])
+    await editor.flushSave()
+    await editor.loadProject('project')
+    await editor.exportMix('wav')
+    assert.deepEqual(exports.at(-1).project.tracks[0].clips.map(clip => [clip.start, clip.duration, clip.muted]),
+      [[2, 3, true], [8, 3, false]])
+  })
+}
+
+test('undoing a cut after relinking cannot turn an unavailable tail into a full source', async t => {
+  const { editor } = relinkFixture(t, 3)
+  Object.assign(editor.session.tracks[0].clips[0], { offset: 4, duration: 6 })
+  editor.selectClip('a', 'clip')
+  editor.cutSelectedClip()
+  await editor.relinkSource('source', 'short.wav')
+  assert.equal(editor.canPasteClip, false)
+  editor.undo()
+  assert.equal(editor.selectedClipId, null)
+  assert.equal(editor.session.tracks[0].sourceId, '')
+  assert.deepEqual(editor.session.tracks[0].clips, [])
+  await editor.flushSave()
+  await editor.loadProject('project')
+  assert.deepEqual(editor.session.tracks[0].clips, [])
+  assert.equal(editor.session.tracks[1].clips[0].duration, 3)
+})
+
+test('a replacement ending before a clip starts leaves all references and edits intact', async t => {
+  const { editor, saved } = relinkFixture(t, 3)
+  Object.assign(editor.session.tracks[1].clips[0], { offset: 4, duration: 3 })
+  await assert.rejects(editor.relinkSource('source', 'short.wav'), /short|start|offset/i)
+  assert.equal(editor.session.sources[0].path, 'keys.wav')
+  assert.equal(editor.session.sources[0].missing, true)
+  assert.deepEqual(editor.session.tracks.map(track => track.clips[0].duration), [10, 3])
+  assert.equal(saved.length, 0)
+})
+
+test('bulk matching leaves an asset offline if a clip starts past the proposed replacement', async t => {
+  const { editor } = relinkFixture(t, 3)
+  editor.session.sources.push({ ...editor.session.sources[0], id: 'other', path: 'old/other.wav' })
+  const track = editor.session.tracks[1]
+  track.sourceId = track.clips[0].assetId = 'other'
+  Object.assign(track.clips[0], { offset: 3, duration: 5 })
+  const result = await editor.relinkMissingSources('take.wav')
+  assert.deepEqual(result.unresolved, ['other'])
+  assert.equal(result.relinked, 1)
+  assert.equal(editor.sourceMap.get('other').missing, true)
+  assert.equal(track.clips[0].duration, 5)
+  assert.equal(editor.session.tracks[0].clips[0].duration, 3)
+})
+
+test('manual relink validates audio before replacing a missing or unreadable source', async t => {
+  const { editor } = environment(t)
+  const source = editor.session.sources[0]
+  source.missing = true
+  const writes = []
+  const invoke = window.__TAURI_INTERNALS__.invoke
+  window.__TAURI_INTERNALS__.invoke = async (command, args) => {
+    if (command === 'get_audio_metadata') {
+      if (args.payload.path === 'broken.wav') throw Error('No audio stream')
+      if (args.payload.path === 'empty.wav') return { duration: 0, channels: 1, sampleRate: 48000 }
+    }
+    if (command === 'relink_editor_sources') {
+      writes.push(args.payload.pickedPath)
+      const linked = { ...source, path: args.payload.pickedPath, missing: false }
+      return { project: { sources: [linked] }, relinked: 1, unresolved: [] }
+    }
+    return invoke(command, args)
+  }
+  await assert.rejects(editor.relinkSource('source', 'broken.wav'))
+  await assert.rejects(editor.relinkSource('source', 'empty.wav'))
+  assert.deepEqual(writes, [])
+  assert.equal(source.path, 'keys.wav')
+  assert.equal(source.missing, true)
+  await editor.relinkSource('source', 'valid.wav')
+  assert.deepEqual(writes, ['valid.wav'])
+  assert.equal(editor.sourceMap.get('source').path, 'valid.wav')
+  assert.equal(await editor.relinkSource('source', 'other.wav'), null)
+  assert.deepEqual(writes, ['valid.wav'])
+  await editor.flushSave()
+})
+
+test('bulk relink counts only readable files and leaves existing undecodable sources available for manual repair', async t => {
+  const { editor } = environment(t)
+  const first = editor.session.sources[0]
+  first.missing = true
+  editor.session.sources.push({ ...first, id: 'bad', path: 'broken.wav' }, { ...first, id: 'other', path: 'second.wav' })
+  const invoke = window.__TAURI_INTERNALS__.invoke
+  window.__TAURI_INTERNALS__.invoke = async (command, args) => {
+    if (command === 'relink_editor_sources') {
+      const sources = editor.session.sources.map(source => ({ ...source, missing: false }))
+      sources[0].path = 'recovered.wav'
+      return { project: { sources }, relinked: 1, unresolved: [] }
+    }
+    if (command === 'get_audio_metadata' && args.payload.path !== 'recovered.wav') throw Error('Cannot decode')
+    return invoke(command, args)
+  }
+  const result = await editor.relinkMissingSources('recovered.wav')
+  assert.equal(result.relinked, 1)
+  assert.deepEqual(result.unresolved, ['bad', 'other'])
+  assert.equal(editor.sourceMap.get('source').missing, false)
+  assert.equal(editor.sourceMap.get('bad').missing, true)
+  assert.equal(editor.sourceMap.get('other').missing, true)
+  await editor.flushSave()
+})
+
+for (const samePath of [true, false]) {
+  test(`relink refreshes zoomed peaks for ${samePath ? 'a repaired file' : 'both the old and chosen paths'}`, async t => {
+    const { editor } = relinkFixture(t, 10)
+    const { detailBlock, requestDetailBlocks } = await vite.ssrLoadModule('/src/features/editor/utils/editorWaveformDetail.ts')
+    const source = editor.session.sources[0]
+    source.path = samePath ? 'repair.wav' : 'old-zoom.wav'
+    const target = samePath ? source.path : 'new-zoom.wav'
+    const paths = new Set([source.path, target])
+    const invoke = window.__TAURI_INTERNALS__.invoke
+    let peak = 0.1
+    window.__TAURI_INTERNALS__.invoke = async (command, args) => {
+      if (command === 'generate_waveform_peaks' && args.payload.detailBlocks) return { blocks: { 0: [[peak]] } }
+      return invoke(command, args)
+    }
+    for (const path of paths) await requestDetailBlocks(path, [0])
+    peak = 0.8
+    await editor.relinkSource(source.id, target)
+    for (const path of paths) assert.equal(detailBlock(path, 0), undefined)
+    await requestDetailBlocks(target, [0])
+    assert.deepEqual(detailBlock(target, 0), [[0.8]])
+  })
+}
+
+test('an old detail failure cannot invalidate or release a new request after relinking', async t => {
+  const { editor } = relinkFixture(t, 10)
+  const { detailBlock, requestDetailBlocks } = await vite.ssrLoadModule('/src/features/editor/utils/editorWaveformDetail.ts')
+  const path = 'pending-repair.wav'
+  editor.session.sources[0].path = path
+  const old = Promise.withResolvers()
+  const fresh = Promise.withResolvers()
+  const invoke = window.__TAURI_INTERNALS__.invoke
+  let reads = 0
+  window.__TAURI_INTERNALS__.invoke = async (command, args) => {
+    if (command === 'generate_waveform_peaks' && args.payload.detailBlocks) return ++reads === 1 ? old.promise : fresh.promise
+    return invoke(command, args)
+  }
+  const previous = requestDetailBlocks(path, [0])
+  await editor.relinkSource('source', path)
+  const current = requestDetailBlocks(path, [0])
+  old.reject(Error('old file no longer exists'))
+  await previous
+  assert.equal(detailBlock(path, 0), undefined)
+  const joined = requestDetailBlocks(path, [0])
+  fresh.resolve({ blocks: { 0: [[0.65]] } })
+  await Promise.all([current, joined])
+  assert.equal(reads, 2)
+  assert.deepEqual(detailBlock(path, 0), [[0.65]])
+})
+
+test('removal cannot split an active clip interaction into conflicting undo records', async t => {
+  const { editor } = environment(t)
+  editor.session.sources[0].role = 'reference'
+  editor.beginInteraction()
+  assert.equal(editor.removeSource('source').removedSource, false)
+  editor.commitInteraction(true)
+  assert.equal(editor.removeSource('source').removedSource, true)
+  editor.undo()
+  assert.equal(editor.session.tracks.length, 2)
+  assert.equal(editor.sourceMap.get('source').path, 'keys.wav')
+})
+
+test('relinking a renamed file invalidates old waveform data and persists the selected path', async t => {
+  const { editor } = environment(t)
+  const source = editor.session.sources[0]
+  Object.assign(source, { missing: true, peaksPath: 'old-peaks', peaks: [0.9] })
+  const invoke = window.__TAURI_INTERNALS__.invoke
+  window.__TAURI_INTERNALS__.invoke = async (command, args) => {
+    if (command === 'relink_editor_sources') {
+      assert.equal(args.payload.sourceId, 'source')
+      assert.equal(args.payload.matchByName, false)
+      const linked = { ...source, path: args.payload.pickedPath, relativePath: 'take.wav', missing: false }
+      return { project: { sources: [linked] }, relinked: 1, unresolved: [] }
+    }
+    return invoke(command, args)
+  }
+  await editor.relinkSource('source', 'audio/take.wav')
+  assert.notEqual(editor.sourceMap.get('source').peaksPath, 'old-peaks')
+  assert.notDeepEqual(editor.sourceMap.get('source').peaks, [0.9])
+  await editor.flushSave()
+  await editor.loadProject('project')
+  assert.equal(editor.sourceMap.get('source').path, 'audio/take.wav')
+  assert.equal(editor.sourceMap.get('source').relativePath, 'take.wav')
+})
+
+test('undoing source removal preserves later imports and does not undo unrelated relinks', t => {
+  const { editor } = environment(t)
+  assert.equal(editor.removeSource('source').removedSource, false)
+  assert.equal(editor.canUndo, false)
+  const original = editor.session.sources[0]
+  editor.session.sources.push({ ...original, id: 'extra', role: 'reference', path: 'extra.wav' })
+  editor.removeSource('extra')
+  original.path = 'relinked.wav'
+  editor.session.sources.push({ ...original, id: 'later', path: 'later.wav' })
+  editor.undo()
+  assert.deepEqual(editor.session.sources.map(source => source.path), ['relinked.wav', 'extra.wav', 'later.wav'])
+  editor.redo()
+  assert.deepEqual(editor.session.sources.map(source => source.path), ['relinked.wav', 'later.wav'])
+})
+
 test('mutes only the targeted unlocked clip and preserves its state through history and reload', async t => {
   const { editor, clip } = environment(t)
   editor.selectClip('a', clip.id)

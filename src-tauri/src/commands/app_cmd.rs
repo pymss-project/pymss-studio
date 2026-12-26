@@ -2398,6 +2398,18 @@ pub async fn relink_editor_sources(
         .get_mut("sources")
         .and_then(Value::as_array_mut)
         .ok_or_else(|| AppError::Worker("editor project has no sources".into()))?;
+    let match_by_name = payload.get("matchByName").and_then(Value::as_bool).unwrap_or(false);
+    let (relinked, unresolved) = relink_missing_sources(sources, source_id, picked_path, match_by_name)?;
+    // The live editor verifies metadata and saves the accepted paths and clips together.
+    Ok(RelinkEditorSourcesResult { project, relinked, unresolved })
+}
+
+fn relink_missing_sources(
+    sources: &mut [Value],
+    source_id: &str,
+    picked_path: &str,
+    match_by_name: bool,
+) -> AppResult<(usize, Vec<String>)> {
     let anchor_source = sources
         .iter()
         .find(|source| source.get("id").and_then(Value::as_str) == Some(source_id))
@@ -2406,77 +2418,48 @@ pub async fn relink_editor_sources(
 
     let anchor_relative = anchor_source.get("relativePath").and_then(Value::as_str);
     let picked_path_buf = PathBuf::from(picked_path);
-    if !picked_path_buf.is_file() {
-        return Err(AppError::Worker("picked relink file does not exist".into()));
+    if !picked_path_buf.is_file() || !is_audio_file(&picked_path_buf) {
+        return Err(AppError::Worker("selected audio file is missing or unsupported".into()));
     }
 
     let relink_root = derive_relink_root(&picked_path_buf, anchor_relative)
         .or_else(|| picked_path_buf.parent().map(PathBuf::from))
         .ok_or_else(|| AppError::Worker("failed to resolve relink root".into()))?;
-    let file_name_index = build_file_name_index(&relink_root);
-
+    let mut candidates = match_by_name.then(|| bulk_relink_candidates(sources, &relink_root));
     let mut relinked = 0usize;
     let mut unresolved = Vec::new();
 
-    for source in sources.iter_mut() {
+    for (index, source) in sources.iter_mut().enumerate() {
         let Some(source_object) = source.as_object_mut() else {
             continue;
         };
-        // Only attempt to repoint sources that are actually missing.
-        // Healthy sources must keep their existing path/originRoot untouched,
-        // otherwise a bulk relink could silently steal them into the relink root.
-        if !source_object
-            .get("missing")
-            .and_then(Value::as_bool)
-            .unwrap_or(false)
-        {
-            continue;
-        }
-        let relative_path = source_object.get("relativePath").and_then(Value::as_str);
-        let fallback_name = source_object
-            .get("path")
-            .and_then(Value::as_str)
-            .and_then(|value| Path::new(value).file_name().and_then(|name| name.to_str()));
-        let candidate = build_relink_candidate(&relink_root, relative_path, &file_name_index)
-            .or_else(|| {
-                let file_name = fallback_name?.to_ascii_lowercase();
-                let candidates = file_name_index.get(&file_name)?;
-                if candidates.len() == 1 {
-                    candidates.first().cloned()
-                } else {
-                    preferred_match_by_relative_path(candidates, relative_path).cloned()
-                }
-            });
+        let candidate = if let Some(candidates) = &mut candidates {
+            if source_object.get("missing").and_then(Value::as_bool) != Some(true) {
+                continue;
+            }
+            candidates[index].take()
+        } else {
+            // A manually selected offline source may exist on disk but fail to decode.
+            if source_object.get("id").and_then(Value::as_str) != Some(source_id) {
+                continue;
+            }
+            Some(picked_path_buf.clone())
+        };
 
         let Some(next_path) = candidate else {
-            if source_object.get("missing").and_then(Value::as_bool).unwrap_or(false) {
-                unresolved.push(
-                    source_object
-                        .get("id")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default()
-                        .to_string(),
-                );
-            }
+            unresolved.push(source_object.get("id").and_then(Value::as_str).unwrap_or_default().to_string());
             continue;
         };
 
-        let next_path_string = path_to_string(&next_path);
-        let current_path = source_object
-            .get("path")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_string();
-        let current_missing = source_object
-            .get("missing")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-
-        if current_path != next_path_string || current_missing {
-            source_object.insert("path".into(), Value::String(next_path_string));
-            source_object.insert("missing".into(), Value::Bool(false));
-            relinked += 1;
+        source_object.insert("path".into(), Value::String(path_to_string(&next_path)));
+        source_object.insert("missing".into(), Value::Bool(false));
+        if let Some(relative) = relative_path_from_root(&relink_root, &next_path) {
+            source_object.insert("relativePath".into(), Value::String(relative));
         }
+        source_object.insert("peaksPath".into(), Value::Null);
+        source_object.insert("peaks".into(), serde_json::json!([]));
+        source_object.insert("channelPeaks".into(), serde_json::json!([]));
+        relinked += 1;
 
         source_object.insert(
             "originRoot".into(),
@@ -2494,13 +2477,7 @@ pub async fn relink_editor_sources(
 
     }
 
-    enrich_editor_project_sources(&mut project);
-    let saved = write_editor_project(&app, &project)?;
-    Ok(RelinkEditorSourcesResult {
-        project: saved,
-        relinked,
-        unresolved,
-    })
+    Ok((relinked, unresolved))
 }
 
 #[tauri::command]
@@ -2991,15 +2968,100 @@ fn build_file_name_index(root: &Path) -> std::collections::HashMap<String, Vec<P
     index
 }
 
-fn preferred_match_by_relative_path<'a>(candidates: &'a [PathBuf], relative_path: Option<&str>) -> Option<&'a PathBuf> {
+// Only components below the selected search root identify a source within the moved folder.
+fn relink_tail_matches(root: &Path, candidate: &Path, relative: &str) -> bool {
+    candidate.strip_prefix(root).is_ok_and(|path| path_tail_matches(path, relative))
+}
+
+fn preferred_match_by_relative_path<'a>(root: &Path, candidates: &'a [PathBuf], relative_path: Option<&str>) -> Option<&'a PathBuf> {
     let relative_path = relative_path?;
-    let mut filtered = candidates.iter().filter(|path| path_tail_matches(path, relative_path));
+    let mut filtered = candidates.iter().filter(|path| relink_tail_matches(root, path, relative_path));
     let first = filtered.next()?;
     if filtered.next().is_some() {
         None
     } else {
         Some(first)
     }
+}
+
+// Decide ownership for the whole batch before changing any paths. A unique filename on disk
+// can still be ambiguous when several independent sources have the same name.
+fn bulk_relink_candidates(sources: &[Value], root: &Path) -> Vec<Option<PathBuf>> {
+    use std::collections::{HashMap, HashSet};
+
+    let files = build_file_name_index(root);
+    let mut candidates = vec![None; sources.len()];
+    let mut occupied = HashSet::new();
+    let mut claims = HashMap::<PathBuf, Vec<usize>>::new();
+    // The same directory entry may accept several spellings. Use the filesystem's
+    // spelling for ownership only, and keep the user's path in the project.
+    let mut resolved = HashMap::new();
+    let mut file_key = |path: &Path| {
+        resolved.entry(path.to_path_buf())
+            .or_insert_with(|| path.canonicalize().unwrap_or_else(|_| path.to_path_buf()))
+            .clone()
+    };
+    for (index, source) in sources.iter().enumerate() {
+        let Some(previous) = source["path"].as_str() else { continue };
+        if source["missing"].as_bool() != Some(true) {
+            occupied.insert(file_key(Path::new(previous)));
+            continue;
+        }
+        let relative = source["relativePath"].as_str();
+        let path = build_relink_candidate(root, relative, &files).or_else(|| {
+            let name = Path::new(previous).file_name()?.to_str()?.to_ascii_lowercase();
+            let matches = files.get(&name)?;
+            if matches.len() == 1 {
+                matches.first().cloned()
+            } else {
+                preferred_match_by_relative_path(root, matches, relative).cloned()
+            }
+        });
+        if let Some(path) = path {
+            claims.entry(file_key(&path)).or_default().push(index);
+            candidates[index] = Some(path);
+        }
+    }
+
+    for (path, indices) in claims {
+        if occupied.contains(&path) {
+            for index in indices {
+                candidates[index] = None;
+            }
+            continue;
+        }
+        if indices.len() == 1 { continue; }
+
+        // Prefer the most specific matching relative path. A bare name only counts
+        // as an exact match at the search root. Never break ties by source order.
+        let mut best_depth = 0;
+        let mut originals = HashSet::new();
+        for &index in &indices {
+            let source = &sources[index];
+            let Some(candidate) = candidates[index].as_deref() else { continue };
+            let depth = source["relativePath"].as_str()
+                .filter(|relative| relink_tail_matches(root, candidate, relative))
+                .map(|relative| source_relative_parts(relative).len())
+                .filter(|&depth| depth > 1 || candidate.parent() == Some(root))
+                .unwrap_or(0);
+            if depth > best_depth {
+                best_depth = depth;
+                originals.clear();
+            }
+            if depth == best_depth {
+                if let Some(previous) = source["path"].as_str() {
+                    originals.insert(normalize_path_key(previous));
+                }
+            }
+        }
+        for index in indices {
+            let original = sources[index]["path"].as_str().map(normalize_path_key);
+            if originals.len() != 1 || !original.is_some_and(|key| originals.contains(&key)) {
+                candidates[index] = None;
+            }
+        }
+    }
+    candidates
 }
 
 fn build_relink_candidate(
@@ -3023,7 +3085,7 @@ fn build_relink_candidate(
         .and_then(|value| source_relative_parts(value).last().cloned())
         .map(|value| value.to_ascii_lowercase())?;
     let candidates = file_name_index.get(&file_name)?;
-    if let Some(preferred) = preferred_match_by_relative_path(candidates, relative_path) {
+    if let Some(preferred) = preferred_match_by_relative_path(relink_root, candidates, relative_path) {
         return Some(preferred.clone());
     }
     if candidates.len() == 1 {
@@ -3885,6 +3947,192 @@ mod tests {
         assert_eq!(u32::from_le_bytes(header[28..32].try_into().unwrap()), 96_000);
         assert_eq!(u16::from_le_bytes(header[34..36].try_into().unwrap()), 16);
         assert_eq!(u32::from_le_bytes(header[40..44].try_into().unwrap()), 96_000);
+    }
+
+    #[test]
+    fn relink_bulk_reserves_exact_paths_before_filename_fallbacks() {
+        let root = tempfile::tempdir().unwrap();
+        let a = root.path().join("A").join("take.wav");
+        let b = root.path().join("B").join("take.wav");
+        fs::create_dir_all(a.parent().unwrap()).unwrap();
+        fs::write(&a, b"one").unwrap();
+        let first = serde_json::json!({"id":"a","path":"old/A/take.wav","relativePath":"A/take.wav","missing":true});
+        let second = serde_json::json!({"id":"b","path":"old/B/take.wav","relativePath":"B/take.wav","missing":true});
+        for mut sources in [vec![first.clone(), second.clone()], vec![second.clone(), first.clone()]] {
+            let result = relink_missing_sources(&mut sources, "a", a.to_str().unwrap(), true).unwrap();
+            assert_eq!(result, (1, vec!["b".to_string()]));
+            assert_eq!(sources.iter().find(|s| s["id"] == "b").unwrap(), &second);
+            assert_eq!(sources.iter().find(|s| s["id"] == "a").unwrap()["path"], path_to_string(&a));
+        }
+
+        fs::create_dir_all(b.parent().unwrap()).unwrap();
+        fs::write(&b, b"two").unwrap();
+        let mut sources = vec![first, second];
+        assert_eq!(relink_missing_sources(&mut sources, "a", a.to_str().unwrap(), true).unwrap().0, 2);
+        assert_eq!(sources[0]["path"], path_to_string(&a));
+        assert_eq!(sources[1]["path"], path_to_string(&b));
+    }
+
+    #[test]
+    fn relink_bulk_distinguishes_a_root_file_from_a_missing_subfolder_file() {
+        let temp = tempfile::tempdir().unwrap();
+        for name in ["ordinary", "B"] {
+            let root = temp.path().join(name);
+            fs::create_dir(&root).unwrap();
+            let path = root.join("take.wav");
+            fs::write(&path, b"one").unwrap();
+            let nested = serde_json::json!({"id":"nested","path":"old/B/take.wav","relativePath":"B/take.wav","missing":true});
+            let direct = serde_json::json!({"id":"root","path":"old/take.wav","relativePath":"take.wav","missing":true});
+            for mut sources in [vec![direct.clone(), nested.clone()], vec![nested.clone(), direct.clone()]] {
+                let result = relink_missing_sources(&mut sources, "root", path.to_str().unwrap(), true).unwrap();
+                assert_eq!(result, (1, vec!["nested".to_string()]));
+                assert_eq!(sources.iter().find(|s| s["id"] == "nested").unwrap(), &nested);
+                assert_eq!(sources.iter().find(|s| s["id"] == "root").unwrap()["path"], path_to_string(&path));
+            }
+
+            // The search directory's name cannot break a tie between two filename matches.
+            fs::create_dir(root.join("C")).unwrap();
+            fs::write(root.join("C").join("take.wav"), b"two").unwrap();
+            let mut sources = vec![serde_json::json!({"id":"anchor","path":"old/anchor.wav","relativePath":"anchor.wav","missing":true}), nested.clone()];
+            assert_eq!(relink_missing_sources(&mut sources, "anchor", path.to_str().unwrap(), true).unwrap().0, 0);
+            assert_eq!(sources[1], nested);
+        }
+    }
+
+    #[test]
+    fn relink_bulk_uses_the_filesystems_case_rules_for_candidates_and_occupied_files() {
+        let root = tempfile::tempdir().unwrap();
+        let lower = root.path().join("écho.wav");
+        let upper = root.path().join("Écho.wav");
+        fs::write(&lower, b"one").unwrap();
+        let alias = upper.is_file();
+        if !alias {
+            fs::write(&upper, b"two").unwrap();
+        }
+        let mut sources = vec![
+            serde_json::json!({"id":"a","path":"old/A/Écho.wav","relativePath":"Écho.wav","missing":true}),
+            serde_json::json!({"id":"b","path":"old/B/écho.wav","relativePath":"écho.wav","missing":true}),
+        ];
+        let path = lower.to_str().unwrap();
+        let mut batch = sources.clone();
+        let result = relink_missing_sources(&mut batch, "b", path, true).unwrap();
+        if alias {
+            assert_eq!(result, (0, vec!["a".to_owned(), "b".to_owned()]));
+            assert_eq!(batch, sources);
+        } else {
+            assert_eq!(result.0, 2);
+            assert_eq!(batch[0]["path"], path_to_string(&upper));
+            assert_eq!(batch[1]["path"], path_to_string(&lower));
+        }
+
+        // An already linked asset owns the file even if the stored spelling differs.
+        sources[0]["path"] = serde_json::json!(upper);
+        sources[0]["missing"] = serde_json::json!(false);
+        let result = relink_missing_sources(&mut sources, "b", path, true).unwrap();
+        assert_eq!(result.0, usize::from(!alias));
+        assert_eq!(sources[1]["missing"], alias);
+    }
+
+    #[test]
+    fn relink_bulk_leaves_contested_files_offline_but_allows_an_explicit_choice() {
+        let root = tempfile::tempdir().unwrap();
+        let picked = root.path().join("take.wav");
+        fs::write(&picked, b"one").unwrap();
+        let mut sources = vec![
+            serde_json::json!({"id":"a","path":"old/A/take.wav","relativePath":"take.wav","missing":true}),
+            serde_json::json!({"id":"b","path":"old/B/take.wav","relativePath":"take.wav","missing":true}),
+        ];
+        let old = sources.clone();
+        let path = picked.to_str().unwrap();
+        let result = relink_missing_sources(&mut sources, "a", path, true).unwrap();
+        assert_eq!(result, (0, vec!["a".to_string(), "b".to_string()]));
+        assert_eq!(sources, old);
+        assert_eq!(relink_missing_sources(&mut sources, "a", path, false).unwrap().0, 1);
+        assert_eq!(relink_missing_sources(&mut sources, "b", path, true).unwrap().0, 0);
+        assert_eq!(sources[1], old[1]);
+        assert_eq!(relink_missing_sources(&mut sources, "b", path, false).unwrap().0, 1);
+        assert_eq!(sources[0]["path"], sources[1]["path"]);
+
+        let mut shared = old;
+        shared[1]["path"] = shared[0]["path"].clone();
+        assert_eq!(relink_missing_sources(&mut shared, "a", path, true).unwrap().0, 2);
+    }
+
+    #[test]
+    fn relink_manual_selection_does_not_claim_the_same_file_for_a_second_asset() {
+        let root = tempfile::tempdir().unwrap();
+        let picked = root.path().join("take.wav");
+        fs::write(&picked, b"renamed voice").unwrap();
+        let mut sources = vec![
+            serde_json::json!({"id":"voice", "path":"voice.wav", "relativePath":"voice.wav", "missing":true}),
+            serde_json::json!({"id":"backing", "path":"take.wav", "relativePath":"take.wav", "missing":true}),
+        ];
+        let backing = sources[1].clone();
+        let (count, _) = relink_missing_sources(&mut sources, "voice", picked.to_str().unwrap(), false).unwrap();
+        assert_eq!(count, 1);
+        assert_eq!(sources[0]["path"], path_to_string(&picked));
+        assert_eq!(sources[1], backing);
+    }
+
+    #[test]
+    fn relink_uses_the_selected_audio_only_for_the_requested_missing_source() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let picked = root.join("take.wav");
+        fs::write(&picked, b"take").unwrap();
+        fs::write(root.join("other.wav"), b"other").unwrap();
+        for folder in ["a", "b"] {
+            fs::create_dir(root.join(folder)).unwrap();
+            fs::write(root.join(folder).join("same.wav"), b"audio").unwrap();
+        }
+        let original = vec![
+            serde_json::json!({"id":"anchor", "path":"voice.wav", "relativePath":"voice.wav",
+                "missing":true, "peaksPath":"old.json", "peaks":[1]}),
+            serde_json::json!({"id":"other", "path":"other.wav", "missing":true}),
+            serde_json::json!({"id":"healthy", "path":"existing.wav", "missing":false}),
+            serde_json::json!({"id":"ambiguous", "path":"same.wav", "missing":true}),
+        ];
+        for old_name_exists in [false, true] {
+            if old_name_exists {
+                fs::write(root.join("voice.wav"), b"different").unwrap();
+            }
+            let mut sources = original.clone();
+            let result = relink_missing_sources(&mut sources, "anchor", picked.to_str().unwrap(), false).unwrap();
+            assert_eq!(result, (1, Vec::new()));
+            assert_eq!(sources[0]["path"], path_to_string(&picked));
+            assert_eq!(sources[0]["relativePath"], "take.wav");
+            assert!(sources[0]["peaksPath"].is_null());
+            assert_eq!(sources[0]["peaks"], serde_json::json!([]));
+            assert_eq!(&sources[1..], &original[1..]);
+        }
+        let mut bulk = original;
+        let result = relink_missing_sources(&mut bulk, "anchor", picked.to_str().unwrap(), true).unwrap();
+        assert_eq!(result, (2, vec!["ambiguous".into()]));
+        assert_eq!(bulk[0]["path"], path_to_string(&root.join("voice.wav")));
+        assert_eq!(bulk[1]["path"], path_to_string(&root.join("other.wav")));
+        assert_eq!(bulk[2]["path"], "existing.wav");
+    }
+
+    #[test]
+    fn relink_allows_manual_replacement_of_an_existing_unreadable_file_only() {
+        let folder = tempfile::tempdir().unwrap();
+        let original = folder.path().join("broken.wav");
+        let replacement = folder.path().join("replacement.wav");
+        fs::write(&original, b"invalid").unwrap();
+        fs::write(&replacement, b"replacement").unwrap();
+        let mut project = serde_json::json!({ "sources": [
+            {"id": "chosen", "path": original, "missing": true},
+            {"id": "healthy", "path": replacement, "missing": false}
+        ] });
+        enrich_editor_project_sources(&mut project);
+        let sources = project["sources"].as_array_mut().unwrap();
+        let other = sources[1].clone();
+        let picked = replacement.to_str().unwrap();
+        assert_eq!(sources[0]["missing"], false);
+        assert_eq!(relink_missing_sources(sources, "chosen", picked, true).unwrap().0, 0);
+        assert_eq!(relink_missing_sources(sources, "chosen", picked, false).unwrap().0, 1);
+        assert_eq!(sources[0]["path"], path_to_string(&replacement));
+        assert_eq!(sources[1], other);
     }
 
     #[test]
