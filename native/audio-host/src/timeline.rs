@@ -60,6 +60,9 @@ pub struct PluginSlot {
 pub struct SourceSpec {
     pub id: String,
     pub path: String,
+    /// Changed by an explicit reimport or relink, even when metadata is identical.
+    #[serde(default)]
+    pub audio_revision: u64,
     #[serde(default)]
     pub name: String,
     pub duration: f64,
@@ -548,6 +551,7 @@ pub(crate) fn same_sources(previous: &SessionSpec, next: &SessionSpec) -> bool {
             .all(|(old, new)| {
                 old.id == new.id
                     && old.path == new.path
+                    && old.audio_revision == new.audio_revision
                     && old.duration == new.duration
                     && old.sample_rate == new.sample_rate
                     && old.channels == new.channels
@@ -1247,11 +1251,9 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    fn fixture(duration: f64) -> (tempfile::TempDir, SessionSpec) {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("source.wav");
+    fn write_source(path: &Path, duration: f64, sample: i16) {
         let mut writer = hound::WavWriter::create(
-            &path,
+            path,
             hound::WavSpec {
                 channels: 1,
                 sample_rate: 8000,
@@ -1261,9 +1263,15 @@ mod tests {
         )
         .unwrap();
         for _ in 0..frame_at(duration, 8000) {
-            writer.write_sample(8192_i16).unwrap();
+            writer.write_sample(sample).unwrap();
         }
         writer.finalize().unwrap();
+    }
+
+    fn fixture(duration: f64) -> (tempfile::TempDir, SessionSpec) {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("source.wav");
+        write_source(&path, duration, 8192);
         let spec = serde_json::from_value(json!({
             "id": "session", "name": "Session", "sources": [{
                 "id": "source", "path": path, "name": "Audio", "duration": duration,
@@ -1713,6 +1721,19 @@ mod tests {
     }
 
     #[test]
+    fn same_path_reimport_invalidates_ready_audio_even_with_identical_metadata() {
+        let (_directory, spec) = fixture(0.02);
+        let mut timeline = cached(spec.clone(), 0.25, 0.25);
+        let mut changed = serde_json::to_value(&spec).unwrap();
+        changed["sources"][0]["audioRevision"] = json!(1);
+        let replacement: SessionSpec = serde_json::from_value(changed).unwrap();
+        assert!(!same_sources(&spec, &replacement));
+        timeline.update(replacement).unwrap();
+        assert!(timeline.ready.is_empty());
+        assert_eq!(timeline.generation.load(Ordering::Acquire), 1);
+    }
+
+    #[test]
     fn prepared_update_does_not_revalidate_files_and_preserves_decoded_cache() {
         let (_directory, spec) = fixture(0.01);
         let mut timeline = cached(spec.clone(), 1.0, 1.0);
@@ -1792,7 +1813,7 @@ mod tests {
     }
 
     #[test]
-    fn ffmpeg_decode_is_async_duplicates_mono_and_reuses_ready_chunk() {
+    fn ffmpeg_decodes_mono_as_stereo_and_reuses_ready_chunks_until_reimport() {
         let ffmpeg = std::env::var_os("PYMSS_TEST_FFMPEG")
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("ffmpeg"));
@@ -1808,28 +1829,31 @@ mod tests {
             );
             return;
         }
-        let (_directory, spec) = fixture(0.02);
-        let mut timeline = Timeline::new(spec, ffmpeg, 8000).unwrap();
+        let (directory, mut spec) = fixture(0.02);
+        let mut timeline = Timeline::new(spec.clone(), ffmpeg, 8000).unwrap();
         let mut buses = output(1, 16);
-        assert!(!timeline.render_dry(0, 16, &mut buses).unwrap());
-        let deadline = Instant::now() + Duration::from_secs(15);
-        while !timeline.render_dry(0, 16, &mut buses).unwrap() {
-            assert!(
-                Instant::now() < deadline,
-                "FFmpeg decoder did not become ready"
-            );
-            thread::sleep(Duration::from_millis(10));
-        }
-        assert!(
-            buses[0][0]
-                .iter()
-                .all(|sample| (*sample - 0.25).abs() < 1e-6)
-        );
-        assert_eq!(buses[0][0], buses[0][1]);
-        assert!(timeline.pending.is_empty());
-        assert!(timeline.render_dry(16, 16, &mut buses).unwrap());
-        assert!(timeline.pending.is_empty());
-        assert_eq!(timeline.ready.len(), 1);
+        let mut check_decode = |timeline: &mut Timeline, expected: f32| {
+            assert!(!timeline.render_dry(0, 16, &mut buses).unwrap());
+            let deadline = Instant::now() + Duration::from_secs(15);
+            while !timeline.render_dry(0, 16, &mut buses).unwrap() {
+                assert!(
+                    Instant::now() < deadline,
+                    "FFmpeg decoder did not become ready"
+                );
+                thread::sleep(Duration::from_millis(10));
+            }
+            assert!(buses[0][0].iter().all(|sample| (*sample - expected).abs() < 1e-6));
+            assert_eq!(buses[0][0], buses[0][1]);
+            assert!(timeline.pending.is_empty());
+            assert!(timeline.render_dry(16, 16, &mut buses).unwrap());
+            assert!(timeline.pending.is_empty());
+            assert_eq!(timeline.ready.len(), 1);
+        };
+        check_decode(&mut timeline, 0.25);
+        write_source(&directory.path().join("source.wav"), 0.02, -8192);
+        spec.sources[0].audio_revision += 1;
+        timeline.update(spec).unwrap();
+        check_decode(&mut timeline, -0.25);
     }
 
     #[test]

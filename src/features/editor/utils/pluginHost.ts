@@ -105,7 +105,12 @@ function observeResponse(request: Record<string, unknown>, value: unknown) {
     current.interactionRequired = false; current.error = null; changed = true
   }
   if (typeof response.sessionId === 'string' && response.sessionId !== current.sessionId) {
-    current.sessionId = response.sessionId; current.revision = 0; current.capturedRevision = -1; current.dirty = true; current.error = null; changed = true
+    current.sessionId = response.sessionId
+    current.revision = 0
+    current.capturedRevision = -1
+    current.dirty = projectPluginSlots(current.project).length > 0
+    current.error = null
+    changed = true
   }
   if (Number.isSafeInteger(response.stateRevision) && Number(response.stateRevision) > current.revision) {
     current.revision = Number(response.stateRevision); current.dirty = true; changed = true

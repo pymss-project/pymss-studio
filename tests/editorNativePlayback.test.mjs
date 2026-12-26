@@ -309,9 +309,12 @@ function setupPreload(t) {
   const open = id => ({ id, name: id, masterVolume: 1, masterPan: 0, pluginChain: [{ ...slot('first'), state: 'saved' }],
     sources: [], tracks: [], createdAt: 1, updatedAt: 1 })
   editor.session = open('one')
-  const mount = () => {
+  const mount = (tempoOnly = false) => {
     let native
-    const app = renderer.createApp({ setup() { native = useEditorNativePlayback(editor, () => {}); return () => null } })
+    const app = renderer.createApp({ setup() {
+      native = useEditorNativePlayback(editor, () => {}, () => tempoOnly ? 1.25 : 1, () => tempoOnly)
+      return () => null
+    } })
     app.use(pinia).mount({})
     return { native, app }
   }
@@ -320,6 +323,43 @@ function setupPreload(t) {
     editor.$dispose()
   })
   return { editor, ops, open, mount, hold() { let release; gate = new Promise(resolve => { release = resolve }); return release } }
+}
+
+for (const tempoOnly of [true, false]) {
+  test(`same-path reimport updates the native ${tempoOnly ? 'tempo preview' : 'plugin session'} without persisting a revision`, async t => {
+    const { editor, ops, mount } = setupPreload(t)
+    const source = { id: 'asset', name: 'Audio', role: 'reference', path: 'C:/Music/song.wav',
+      duration: 2, sampleRate: 48000, channels: 1, peaks: [0.1] }
+    editor.session.sources = [source]
+    if (tempoOnly) editor.session.pluginChain = []
+    const invoke = window.__TAURI_INTERNALS__.invoke
+    let saved, updated
+    window.__TAURI_INTERNALS__.invoke = async (command, args) => {
+      if (command === 'get_audio_metadata') return source
+      if (command === 'generate_waveform_peaks') return { ...source, peaks: [0.8] }
+      if (command === 'save_editor_project') saved = args.project.sources[0]
+      if (args?.request?.op === 'update') updated = args.request
+      const result = await invoke(command, args)
+      return command === 'plugin_host_request' && updated ? { ...result, sessionId: 'rebuilt' } : result
+    }
+    const { native, app } = mount(tempoOnly)
+    try {
+      assert.equal(await native.play(0), true)
+      assert.equal(await native.pause(), true)
+      await editor.ensureSourceByPath(source.path)
+      await editor.ensurePeaks(source.id)
+      await waitFor(() => currentPluginSession()?.sessionId === 'rebuilt')
+      assert.equal(updated?.project.sources[0].audioRevision, 1)
+      assert.equal(ops.filter(op => op === 'load:one').length, 1)
+      assert.equal(ops.filter(op => op === 'update:one').length, 1)
+      assert.equal(currentPluginSession().dirty, !tempoOnly)
+      await editor.flushSave()
+      assert.equal('audioRevision' in saved, false)
+      if (!tempoOnly) assert.equal(editor.session.pluginChain[0].state, 'captured')
+    } finally {
+      app.unmount()
+    }
+  })
 }
 
 test('opening a project loads its plugins without a notice or a save', async t => {

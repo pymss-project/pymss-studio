@@ -1,6 +1,7 @@
 import { defineStore } from 'pinia'
 import { masterLimiterRenderRate, normalizeMasterLimiter } from '../utils/masterLimiter'
 import { invalidateWaveformDetail } from '../utils/editorWaveformDetail'
+import { advanceAudioRevision, audioRevisionFor, normalizePathKey } from '../utils/editorSourceRevision'
 import { createLogger } from '@/utils/logger'
 import { normalizeTrackHeight } from '../utils/editorTrackHeight'
 import { clonePluginChain, hasEditorPlugins, neutralPluginRenderProject, normalizePluginChain, pluginProcessingProject, projectPluginSlots, pluginProjectVersion } from '../utils/editorPlugins'
@@ -363,10 +364,6 @@ function normalizeSource(source: Partial<EditorSource>): EditorSource {
   }
 }
 
-function normalizePathKey(value: string) {
-  return /^(?:[a-z]:[\\/]|\\\\)/i.test(value) ? value.replace(/\\/g, '/').toLowerCase() : value
-}
-
 function sourceDisplayGroup(source: EditorSource) {
   if (source.role === 'recording') return String(i18n.global.t('editor.assetGroupRecordings'))
   if (source.originKind === 'task-result' || source.role === 'stem') {
@@ -608,15 +605,14 @@ export const useEditorStore = defineStore('editor', () => {
   let lastHistoryMerge: { key: string; time: number } | null = null
   // Reimport can reuse an ID while an older waveform request is still running.
   const pendingPeaks = new Map<EditorSource, Promise<EditorSource | null>>()
-  // File contents can change without changing project metadata. Revisions are session-local.
-  const audioRevisions = ref(new Map<string, number>())
+
   function sourceAudioRevision(path: string) {
-    return audioRevisions.value.get(normalizePathKey(path)) ?? 0
+    return audioRevisionFor(session.value, path)
   }
 
   function invalidateSourceAudio(path: string) {
     invalidateWaveformDetail(path)
-    audioRevisions.value.set(normalizePathKey(path), sourceAudioRevision(path) + 1)
+    if (session.value) advanceAudioRevision(session.value, path)
   }
 
   // Reserve the source while the picker is open, then its target while metadata is loading.
@@ -912,10 +908,7 @@ export const useEditorStore = defineStore('editor', () => {
       schedulePluginStateSave(host.project)
     }
   })
-  watch(() => session.value?.id, () => {
-    clipClipboard.value = null
-    audioRevisions.value.clear()
-  }, { flush: 'sync' })
+  watch(() => session.value?.id, () => { clipClipboard.value = null }, { flush: 'sync' })
   watch(() => session.value?.id, () => {
     pendingDialogMessage = null
     if (pluginSaveTimer) clearTimeout(pluginSaveTimer)

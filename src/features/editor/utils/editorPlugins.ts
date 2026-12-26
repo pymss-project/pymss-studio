@@ -1,4 +1,5 @@
 import type { EditorPluginSlot, EditorSession } from '../types'
+import { audioRevisionFor } from './editorSourceRevision.ts'
 
 export function clonePluginChain(chain?: EditorPluginSlot[]) {
   return chain?.map(slot => JSON.parse(JSON.stringify(slot)) as EditorPluginSlot)
@@ -183,6 +184,10 @@ export function applyPluginStates(project: EditorSession, states: Record<string,
 export function pluginProcessingProject(project: EditorSession): EditorSession {
   return {
     ...project,
+    sources: project.sources.map(source => {
+      const audioRevision = audioRevisionFor(project, source.path)
+      return audioRevision ? { ...source, audioRevision } : source
+    }),
     // Row height is timeline layout only and must not reach the audio host.
     tracks: project.tracks.map(({ effects: _effects, height: _height, ...track }) => track),
   }
