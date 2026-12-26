@@ -15,7 +15,20 @@ export type WorkbenchAction = {
   jobId?: string
   taskId?: string
 }
-type Request = WorkbenchAction & { requestId?: string; windowLabel: string }
+type Dispatch = WorkbenchAction | { action: 'check-run'; workflowKey: string }
+type Request = Dispatch & { requestId?: string; windowLabel: string }
+type RunReceipt = { workflowKey: string; requestId: string; reply?: Pick<Response, 'result' | 'error'> }
+
+export class WorkbenchRunUnconfirmed extends Error {
+  readonly workflowKey: string
+  readonly requestId: string
+
+  constructor(workflowKey: string, requestId: string) {
+    super('workbench.runUnconfirmed')
+    this.workflowKey = workflowKey
+    this.requestId = requestId
+  }
+}
 export type WorkbenchActionResult = { jobId?: string; taskId?: string; total?: number }
 type Response = { requestId?: string; state?: WorkbenchState; result?: WorkbenchActionResult; error?: string }
 type Transport = {
@@ -53,9 +66,46 @@ export async function createWorkbenchBridge(options: {
   }
   try {
     if (host) {
+      // Each editor serializes submissions. Keep only its latest receipt, never a job snapshot.
+      const runs = new Map<string, RunReceipt>()
+      function detach(target: string) {
+        subscribers.delete(target)
+        runs.delete(target)
+      }
+      const sendReceipt = async (target: string, receipt: RunReceipt) => {
+        if (!receipt.reply) return // The original handler will answer when preparation finishes.
+        const response: Response = { requestId: receipt.requestId, ...receipt.reply }
+        try {
+          response.state = host.snapshot(receipt.workflowKey, false)
+        } catch {
+          // A failed mirror refresh must not hide the result of an already queued job.
+        }
+        await send(target, response)
+      }
       removers.push(await transport.listen(WORKBENCH_REQUEST, async (request: Request) => {
         if (disposed || !request.windowLabel || request.windowLabel === label) return
-        if (request.action === 'detach') { subscribers.delete(request.windowLabel); return }
+        if (request.action === 'detach') { detach(request.windowLabel); return }
+        if (request.action === 'run' || request.action === 'check-run') {
+          const { requestId, windowLabel, workflowKey } = request
+          if (!requestId) return
+          const previous = runs.get(windowLabel)
+          if (previous?.requestId === requestId && previous.workflowKey === workflowKey) {
+            if (!subscribers.has(windowLabel)) subscribers.set(windowLabel, workflowKey)
+            return sendReceipt(windowLabel, previous)
+          }
+          if (request.action === 'check-run') {
+            return send(windowLabel, { requestId, error: 'workbench.runUnknown' })
+          }
+          const receipt: RunReceipt = { requestId, workflowKey }
+          runs.set(windowLabel, receipt)
+          try {
+            receipt.reply = { result: await host.perform(request) }
+          } catch (error) {
+            receipt.reply = { error: error instanceof Error ? error.message : String(error) }
+          }
+          if (!disposed && runs.get(windowLabel) === receipt) await sendReceipt(windowLabel, receipt)
+          return
+        }
         if (request.action === 'remember') {
           if (request.session) host.remember(request.workflowKey, request.session)
           return
@@ -70,7 +120,7 @@ export async function createWorkbenchBridge(options: {
       }))
       for (const kind of ['node', 'simple']) {
         removers.push(await transport.listen(`pymss://workflow-${kind}-editor-closed`, (payload: { label?: string }) => {
-          if (payload.label) subscribers.delete(payload.label)
+          if (payload.label) detach(payload.label)
         }))
       }
       removers.push(host.watchTasks(() => {
@@ -101,13 +151,14 @@ export async function createWorkbenchBridge(options: {
     removers.splice(0).forEach(remove => remove())
     throw error
   }
-  async function request(action: WorkbenchAction) {
+  async function dispatch(action: Dispatch, requestId = `${label}:${clientId}:${++sequence}`) {
     if (disposed) throw new Error('workbench.hostUnavailable')
-    const requestId = `${label}:${clientId}:${++sequence}`
     return new Promise<WorkbenchActionResult>((resolve, reject) => {
       const timer = setTimeout(() => {
         pending.delete(requestId)
-        reject(new Error('workbench.hostUnavailable'))
+        reject(action.action === 'run' || action.action === 'check-run'
+          ? new WorkbenchRunUnconfirmed(action.workflowKey, requestId)
+          : new Error('workbench.hostUnavailable'))
       }, options.timeoutMs ?? 30000)
       pending.set(requestId, { resolve, reject, timer,
         ...(action.action === 'attach' ? { bindingFingerprint: options.bindingFingerprint?.(action.workflowKey) } : {}),
@@ -115,13 +166,27 @@ export async function createWorkbenchBridge(options: {
       transport.emitTo('main', WORKBENCH_REQUEST, { ...action, requestId, windowLabel: label }).catch(error => {
         clearTimeout(timer)
         pending.delete(requestId)
-        reject(error)
+        reject(action.action === 'check-run' ? new WorkbenchRunUnconfirmed(action.workflowKey, requestId) : error)
       })
     })
   }
   async function attach(workflowKey: string) {
     activeKey = workflowKey
-    return request({ action: 'attach', workflowKey })
+    return dispatch({ action: 'attach', workflowKey })
+  }
+  function checkRun({ workflowKey, requestId }: WorkbenchRunUnconfirmed) {
+    return dispatch({ action: 'check-run', workflowKey }, requestId)
+  }
+  async function request(action: WorkbenchAction) {
+    if (action.action !== 'run') return dispatch(action)
+    await attach(action.workflowKey)
+    try {
+      return await dispatch(action)
+    } catch (error) {
+      // Query once using the original ID. Never replay a possibly accepted run.
+      if (error instanceof WorkbenchRunUnconfirmed) return checkRun(error)
+      throw error
+    }
   }
   function remember(workflowKey: string, session: WorkflowWorkbenchSession) {
     return transport.emitTo('main', WORKBENCH_REQUEST, { action: 'remember', workflowKey, session, windowLabel: label })
@@ -135,5 +200,5 @@ export async function createWorkbenchBridge(options: {
     pending.clear()
     if (!host) await transport.emitTo('main', WORKBENCH_REQUEST, { action: 'detach', workflowKey: activeKey, windowLabel: label }).catch(() => undefined)
   }
-  return { request, attach, remember, dispose }
+  return { request, checkRun, attach, remember, dispose }
 }

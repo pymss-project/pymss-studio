@@ -162,7 +162,7 @@ const modelAdvisory = computed(() => {
 })
 const canSave = computed(() => loaded.value && !loadError.value && Boolean(name.value.trim())
   && analyzeSimpleWorkflow(currentDefinition.value).editable)
-const canRun = computed(() => !formError.value && !closing.value)
+const canRun = computed(() => !closing.value && (Boolean(workbench.unconfirmedRun.value) || !formError.value))
 
 function hydrateStepModelTypes(value: SimpleDraft) {
   value.steps.forEach((step) => {
@@ -534,7 +534,7 @@ useDiagnosticWindowState('workflow', () => ({
       <template #execution-progress><WorkflowExecutionProgress :job="workbench.focusedJob.value" :task="workbench.focusedTask.value" /></template>
       <template #run-controls>
         <WorkflowRunPanel :workflow-key="workflowKey" v-model:job-id="selectedJobId" size="small" :run-primary="true"
-          :submitting="submitting" :can-run="canRun" :show-status="false"
+          :submitting="submitting" :check-submission="!!workbench.unconfirmedRun.value" :can-run="canRun" :show-status="false"
           @run="runWorkflow" @cancel="workbench.cancel">
 
         </WorkflowRunPanel>

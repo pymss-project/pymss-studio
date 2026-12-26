@@ -10,6 +10,7 @@ import type { WorkflowEntry } from '@/stores/workflow'
 import { isMainTaskOwner } from '@/utils/taskOwner'
 import { detectWorkflowFormat } from '@/workflows/formats'
 import { initializeWorkbenchBridge, requestWorkbenchAction } from '@/utils/workbenchBridge'
+import { WorkbenchRunUnconfirmed, type WorkbenchActionResult } from '@/workflows/workbenchBridge'
 import { cloneWorkflow, prepareWorkbenchRun, visibleWorkflowNodeStates, workbenchOutputDirectory, workflowBindingsEqual, workflowExecutionSignature, workflowInputNodes, workflowOutputNodes } from '@/workflows/workbench'
 import { visibleWorkflowNodeLogs } from '@/workflows/nodeLogs'
 import { activeWorkflowTask, selectedWorkflowJob, workflowBatchExecution } from '@/workflows/batchExecution'
@@ -25,6 +26,7 @@ export function useWorkflowWorkbench(options: {
   const { t } = useI18n()
   const message = useMessage()
   const submitting = ref(false)
+  const unconfirmedRun = ref<WorkbenchRunUnconfirmed | null>(null)
   const session = computed(() => store.session(options.workflowKey.value))
   const viewMode = computed({ get: () => session.value.viewMode, set: value => { session.value.viewMode = value } })
   const selectedJobId = computed({ get: () => session.value.selectedJobId, set: value => { session.value.selectedJobId = value } })
@@ -132,31 +134,44 @@ export function useWorkflowWorkbench(options: {
     store.adopt(options.workflowKey.value, key)
     adoptedKey = key
   }
+  function selectSubmittedRun(key: string, result: WorkbenchActionResult) {
+    const target = store.session(key)
+    target.selectedJobId = result.jobId || ''
+    target.selectedTaskId = ''
+    target.viewMode = 'edit'
+    message.success(t('workbench.submitted', { count: result.total }))
+  }
   async function run() {
     if (submitting.value) return
     submitting.value = true
     try {
+      // A new draft may be incomplete. Checking a receipt must not save or submit it.
+      const previous = unconfirmedRun.value
+      if (previous) {
+        const connected = await initializeWorkbenchBridge()
+        if (!connected) throw previous
+        const result = await connected.checkRun(previous)
+        unconfirmedRun.value = null
+        selectSubmittedRun(previous.workflowKey, result)
+        return
+      }
       const originalKey = options.workflowKey.value
       const bindings = cloneWorkflow(session.value.bindings)
       prepareWorkbenchRun(options.definition(), bindings, settings.outputDir)
       const entry = await options.save()
       if (!entry) return
       store.adopt(originalKey, entry.id)
-      let result: { jobId?: string; total?: number }
+      let result: WorkbenchActionResult
       if (owner) result = await tasks.startWorkbenchInference(entry, bindings)
       else {
         const connected = await initializeWorkbenchBridge()
         if (!connected) throw new Error('workbench.hostUnavailable')
         await connected.remember(entry.id, cloneWorkflow(store.session(entry.id)))
-        await connected.attach(entry.id)
         result = await requestWorkbenchAction({ action: 'run', workflowKey: entry.id, entry: cloneWorkflow(entry), bindings })
       }
-      const target = store.session(entry.id)
-      target.selectedJobId = result.jobId || ''
-      target.selectedTaskId = ''
-      target.viewMode = 'edit'
-      message.success(t('workbench.submitted', { count: result.total }))
+      selectSubmittedRun(entry.id, result)
     } catch (error) {
+      unconfirmedRun.value = error instanceof WorkbenchRunUnconfirmed ? error : null
       const text = error instanceof Error ? error.message : String(error)
       message.error(/^(workbench|workflows)\./.test(text) ? t(text) : text)
     } finally { submitting.value = false }
@@ -168,5 +183,5 @@ export function useWorkflowWorkbench(options: {
       else await requestWorkbenchAction({ action: 'cancel', workflowKey: options.workflowKey.value, jobId: focusedJob.value.id })
     } catch (error) { message.error(String(error)) }
   }
-  return { session, viewMode, selectedJobId, focusedJob, focusedTask, executionDefinition, executionNodeSummaries, nodeStates, liveNodeStates, nodeLogs, liveNodeLogs, executionMatchesDraft, nodeSummaries, running, submitting, run, cancel, adoptWorkflowKey }
+  return { session, viewMode, selectedJobId, focusedJob, focusedTask, executionDefinition, executionNodeSummaries, nodeStates, liveNodeStates, nodeLogs, liveNodeLogs, executionMatchesDraft, nodeSummaries, running, submitting, unconfirmedRun, run, cancel, adoptWorkflowKey }
 }

@@ -155,7 +155,7 @@ async function runWorkflow() {
   try { await operation }
   finally { if (runPromise === operation) runPromise = null; scheduleAutosave() }
 }
-const canRun = computed(() => !formError.value && !closing.value)
+const canRun = computed(() => !closing.value && (Boolean(workbench.unconfirmedRun.value) || !formError.value))
 let confirmedClose = false
 onBeforeRouteLeave(async () => {
   if (confirmedClose || !loaded.value) return true
@@ -604,7 +604,7 @@ useDiagnosticWindowState('workflow', () => ({
       <template #execution-progress><WorkflowExecutionProgress :job="workbench.focusedJob.value" :task="workbench.focusedTask.value" /></template>
       <template #run-controls>
         <WorkflowRunPanel :workflow-key="workflowKey" v-model:job-id="selectedJobId" size="small"
-          :submitting="submitting" :can-run="canRun" :run-primary="true" :show-status="false"
+          :submitting="submitting" :check-submission="!!workbench.unconfirmedRun.value" :can-run="canRun" :run-primary="true" :show-status="false"
           @run="runWorkflow" @cancel="workbench.cancel">
 
         </WorkflowRunPanel>

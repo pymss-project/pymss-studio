@@ -123,6 +123,108 @@ test('a missing main window rejects the action without reporting submission', as
   await assert.rejects(editor.attach('a'), /hostUnavailable/)
 })
 
+test('a slow run stays pending after connection, while a late connection never starts a run', async t => {
+  const channel = bus()
+  let starts = 0
+  let finish!: () => void
+  const gate = new Promise<void>(resolve => { finish = resolve })
+  const host = await createWorkbenchBridge({ label: 'main', transport: channel.transport('main'), host: {
+    snapshot: workflowKey => ({ workflowKey, jobs: [] }),
+    remember() {},
+    watchTasks: () => () => {},
+    async perform() {
+      const id = ++starts
+      await gate
+      return { jobId: 'job-' + id }
+    },
+  } })
+  const label = 'workflow-simple-editor-a'
+  const editor = await createWorkbenchBridge({ label, transport: channel.transport(label), timeoutMs: 15 })
+  t.after(async () => { finish(); await editor.dispose(); await host.dispose() })
+  const action = { action: 'run' as const, workflowKey: 'a' }
+  const release = channel.holdResponses()
+  await assert.rejects(editor.request(action), /hostUnavailable/)
+  release()
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(starts, 0)
+
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const running = editor.request(action)
+  await new Promise(resolve => setImmediate(resolve))
+  t.mock.timers.tick(15)
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(channel.messages.at(-1)?.payload.action, 'check-run')
+  assert.equal(starts, 1)
+  finish()
+  assert.equal((await running).jobId, 'job-1')
+  assert.equal((await editor.request(action)).jobId, 'job-2')
+})
+
+async function lostReceipts(t: any, dropCount: number) {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const channel = bus()
+  const main = channel.transport('main')
+  let starts = 0, notify!: () => void
+  const states: number[] = []
+  const host = await createWorkbenchBridge({ label: 'main', transport: {
+    ...main,
+    async emitTo(target, event, payload: any) {
+      if (payload.result?.jobId && dropCount-- > 0) throw new Error('Window delivery failed')
+      await main.emitTo(target, event, payload)
+    },
+  }, host: {
+    snapshot: workflowKey => ({ workflowKey, jobs: [] }),
+    remember() {},
+    watchTasks(fn) { notify = fn; return () => {} },
+    async perform() { return { jobId: 'job-' + (++starts), total: 1 } },
+  } })
+  const editor = await createWorkbenchBridge({ label: 'child', transport: channel.transport('child'), timeoutMs: 30,
+    applyState: () => { states.push(starts) } })
+  t.after(async () => { await editor.dispose(); await host.dispose() })
+  const tick = async (ms: number) => {
+    await new Promise(resolve => setImmediate(resolve))
+    t.mock.timers.tick(ms)
+    await new Promise(resolve => setImmediate(resolve))
+  }
+  const run = () => editor.request({ action: 'run', workflowKey: 'a' })
+  return { editor, channel, run, tick, states, notify, starts: () => starts }
+}
+
+test('a lost final receipt is recovered by request ID and restores progress broadcasts', async t => {
+  const env = await lostReceipts(t, 1)
+  const result = env.run()
+  await env.tick(30)
+  const sent = env.channel.messages.filter(message => message.target === 'main').map(message => message.payload)
+  assert.deepEqual(sent.map(action => action.action), ['attach', 'run', 'check-run'])
+  assert.equal(sent[1].requestId, sent[2].requestId)
+  assert.equal((await result).jobId, 'job-1')
+  env.notify()
+  await env.tick(100)
+  assert.deepEqual(env.states, [0, 1, 1])
+  assert.equal((await env.run()).jobId, 'job-2')
+})
+
+test('an unanswered status check releases the submitter and can be repeated without another run', async t => {
+  const env = await lostReceipts(t, 2)
+  const unresolved = env.run().catch(error => error)
+  await env.tick(30)
+  await env.tick(30)
+  const pending = await unresolved
+  assert.equal(pending.message, 'workbench.runUnconfirmed')
+  assert.equal((await env.editor.checkRun(pending)).jobId, 'job-1')
+  assert.equal(env.starts(), 1)
+})
+
+test('clearing a closed window receipt cannot restart its old submission', async t => {
+  const env = await lostReceipts(t, 1)
+  const result = env.run().catch(error => error)
+  await env.tick(0)
+  await env.channel.transport('child').emitTo('main', 'pymss://workflow-simple-editor-closed', { label: 'child' })
+  await env.tick(30)
+  assert.equal((await result).message, 'workbench.runUnknown')
+  assert.equal(env.starts(), 1)
+})
+
 test('a delayed session reply preserves files chosen while the editor is connecting', async t => {
   const env = await environment(t)
   const release = env.channel.holdResponses()

@@ -15,7 +15,7 @@ import { requestWorkbenchAction } from '@/utils/workbenchBridge'
 import { isTerminalTaskStatus, resolveJobStatus, type TaskStatus } from '@/features/tasks/lifecycle'
 
 const props = withDefaults(defineProps<{
-  workflowKey: string; submitting?: boolean; canRun?: boolean; size?: 'small' | 'medium'; runPrimary?: boolean; showStatus?: boolean
+  workflowKey: string; submitting?: boolean; checkSubmission?: boolean; canRun?: boolean; size?: 'small' | 'medium'; runPrimary?: boolean; showStatus?: boolean
 }>(), { canRun: true, size: 'medium', runPrimary: false, showStatus: true })
 const jobId = defineModel<string>('jobId', { default: '' })
 const emit = defineEmits<{ run: []; cancel: [] }>()
@@ -108,7 +108,7 @@ function removeCurrentRun() {
     </n-button>
     <span class="run-actions">
       <n-button v-if="active" secondary type="error" :size="size" @click="emit('cancel')">{{ t('tasks.cancelAction') }}</n-button>
-      <n-button :size="size" :type="runPrimary ? 'primary' : 'default'" :disabled="!canRun || submitting" :loading="submitting" @click="emit('run')">{{ t('workflows.runWorkflowAction') }}</n-button>
+      <n-button :size="size" :type="runPrimary ? 'primary' : 'default'" :disabled="!canRun || submitting" :loading="submitting" @click="emit('run')">{{ checkSubmission ? t('workbench.checkSubmission') : t('workflows.runWorkflowAction') }}</n-button>
     </span>
     <n-modal :aria-label="t('workbench.details')" v-model:show="showDetails" preset="card" :title="t('workbench.details')" class="workflow-run-details-modal" style="width: min(960px, calc(100vw - 48px))">
       <div class="run-details" data-workbench-details>
