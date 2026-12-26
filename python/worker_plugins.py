@@ -23,7 +23,7 @@ from threading import RLock
 from pathlib import Path
 from typing import Any, Iterable, Iterator
 
-from worker_protocol import emit, emit_error, isolate_protocol_stdout
+from worker_protocol import debug_log, emit, emit_error, isolate_protocol_stdout
 from worker_plugin_contract import (
     PluginCompatibilityError, catalog_requirements, compatibility, read_requirements,
     require_compatible, runtime_profile,
@@ -1299,7 +1299,16 @@ def cmd_manage_plugin(payload: dict[str, Any]) -> int:
         _stage(task_id, "Refreshing plugin status", "refreshing")
         # Update checks share the runtime with running operations; their result refresh
         # must not attempt to recover or replace the plugin binding.
-        snapshot = _inventory(root, default_policy=payload.get("defaultPolicy"), recover=action != "check_updates")
+        try:
+            snapshot = _inventory(root, default_policy=payload.get("defaultPolicy"), recover=action != "check_updates")
+        except Exception as error:
+            if action == "check_updates":
+                raise
+            detail = error.strerror if isinstance(error, OSError) and error.strerror else str(error)
+            debug_log("plugin.inventory_refresh_failed", action=action, error_type=type(error).__name__, detail=detail)
+            # The writer has committed. Re-read inventory without repeating the operation.
+            emit("plugin_manage_result", {"inventoryRefreshFailed": True}, task_id=task_id)
+            return 0
         snapshot["updates"] = outcome["updates"]
         emit("plugin_manage_result", snapshot, task_id=task_id)
         return 0

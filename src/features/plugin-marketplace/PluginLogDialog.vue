@@ -5,7 +5,7 @@ import { useMessage } from 'naive-ui'
 import { CopyOutline, SearchOutline, ListOutline, CheckmarkCircleOutline, AlertCircleOutline, StopCircleOutline } from '@vicons/ionicons5'
 import TaskLogConsole from '@/components/TaskLogConsole.vue'
 import PluginTaskStatus from './PluginTaskStatus.vue'
-import { pluginLogName } from './presentation'
+import { pluginLogLabels, pluginLogName } from './presentation'
 import { logClock, type LogRecord } from '@/utils/logRecord'
 import { getLogLineLevels } from '@/utils/taskLog'
 import { pluginPhases, type PluginActivity, type PluginPhase } from './composable'
@@ -25,11 +25,19 @@ watch([() => props.show, () => props.initialTaskId], ([show]) => {
 function displayTask(task: PluginActivity) {
   return { ...task, name: pluginLogName(task.name) }
 }
-const tasks = computed(() => (props.tasks || []).map(displayTask).reverse())
+const tasks = computed(() => {
+  const tasks = props.tasks || []
+  const labels = pluginLogLabels(tasks)
+  return tasks.map((task, index) => ({ ...task, name: labels[index], shortName: pluginLogName(task.name) })).reverse()
+})
 const byId = computed(() => new Map(tasks.value.map(task => [task.id, task])))
 const selected = computed(() => selectedId.value ? byId.value.get(selectedId.value) : undefined)
 const active = (task: PluginActivity) => task.status === 'running' || task.status === 'cancelling'
-const statusTask = computed(() => selected.value || tasks.value.find(active) || (props.task && displayTask(props.task)))
+const statusTask = computed(() => {
+  const current = selected.value || tasks.value.find(active)
+  if (current || !props.task) return current
+  return byId.value.get(props.task.id) ?? displayTask(props.task)
+})
 const action = (task: PluginActivity) => t(`plugins.actions.${task.action}`)
 const phaseLabels = computed(() => new Map(pluginPhases.map(phase => [phase, t(`plugins.phases.${phase}`)])))
 const sourceLabels = computed(() => new Map(tasks.value.map(task => [task.id, task.name || action(task)])))
@@ -61,7 +69,7 @@ const localized = computed(() => {
     const phase = phaseLabels.value.get(record.context.pluginPhase as PluginPhase)
     const name = typeof record.context.pluginName === 'string' ? pluginLogName(record.context.pluginName) : ''
     const outcome = record.context.pluginOutcome
-    const showName = name && (selected.value || name !== byId.value.get(taskId)?.name)
+    const showName = name && (selected.value || name !== byId.value.get(taskId)?.shortName)
     const text = phase
       ? `${phase}${showName ? ` · ${name}` : ''}`
       : outcome === 'cancelled' || outcome === 'succeeded' ? t(`plugins.taskStates.${outcome}`) : record.message
@@ -76,7 +84,7 @@ const visible = computed(() => {
 async function copy() {
   try {
     await navigator.clipboard.writeText(visible.value.map(record => {
-      const prefix = !selected.value && source(record) ? `[${source(record)}] ` : ''
+      const prefix = (!selected.value || selected.value.name !== selected.value.shortName) && source(record) ? `[${source(record)}] ` : ''
       return `${logClock(record.timestamp)} ${prefix}${record.message}${record.detail ? `\n${record.detail}` : ''}`
     }).join('\n'))
     message.success(t('plugins.logCopied'))

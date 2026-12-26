@@ -134,6 +134,11 @@ type WorkerEvent = {
 
 export const pluginRevision = ref(0)
 const snapshot = ref<PluginMarketplace | null>(null)
+// Keep committed targets reserved until an authoritative inventory arrives.
+// An empty key represents the bundled tools prepared together.
+const pendingInventory = ref(new Set<string>())
+const inventoryStale = computed(() => pendingInventory.value.size > 0)
+const inventoryPending = (name = '') => pendingInventory.value.has(name.trim())
 const inventoryRequested = ref(false)
 const updates = ref<Record<string, PluginUpdate>>({})
 const loading = ref(false)
@@ -141,6 +146,11 @@ const catalogLoading = ref(false)
 const error = ref('')
 const activities = ref<PluginActivity[]>([])
 const running = (task: PluginActivity) => task.status === 'running' || task.status === 'cancelling'
+function pluginActivity(name: string) {
+  const matches = activities.value.filter(task => task.name === name && (!task.runtime || task.runtime === snapshot.value?.runtime.identity))
+  return matches.find(running) || matches.at(-1)
+}
+
 export type PluginUpdateBatchItem = PluginUpdateSelection & {
   status: 'queued' | 'running' | 'succeeded' | 'failed' | 'skipped' | 'cancelled'
   error: string
@@ -191,7 +201,7 @@ type TaskControl = {
   invoked: boolean
   workerObserved: boolean
   completion: Promise<boolean>
-  resolve: (receivedInventory: boolean) => void
+  resolve: (resultHandled: boolean) => void
   reject: (error: Error) => void
 }
 const tasks = new Map<string, TaskControl>()
@@ -261,7 +271,10 @@ function recoverPendingBinding(batchId?: string): Promise<void> {
       applySnapshot({ ...snapshot.value!, ...inventory, catalog: snapshot.value!.catalog,
         catalogError: snapshot.value!.catalogError, catalogSource: snapshot.value!.catalogSource,
         recoveryRequired: inventory.recoveryRequired === true })
-      if (!inventory.recoveryRequired) pluginRevision.value += 1
+      if (!inventory.recoveryRequired) {
+        pendingInventory.value.clear()
+        pluginRevision.value += 1
+      }
     } catch (failure) {
       if (current()) {
         if (isRuntimeAdmissionBusyError(failure)) recoveryAwaitingRelease = pending
@@ -294,7 +307,7 @@ function scheduleBindingRecovery() {
 
 function clearUpdateChecks() { updates.value = {} }
 
-function finish(control: TaskControl, failure?: string, receivedInventory = false, cancelled = false) {
+function finish(control: TaskControl, failure?: string, resultHandled = false, cancelled = false) {
   if (!tasks.delete(control.id)) return
   earlyEvents = earlyEvents.filter(event => !event.taskId || !control.acceptedIds.has(event.taskId))
   for (const id of control.acceptedIds) earlyTerminals.delete(id)
@@ -317,7 +330,7 @@ function finish(control: TaskControl, failure?: string, receivedInventory = fals
     if (!cancelled) appendLog(failure, { pluginTaskId: control.id }, 'error')
     control.reject(new Error(failure))
   } else {
-    control.resolve(receivedInventory)
+    control.resolve(resultHandled)
   }
   pump()
 }
@@ -360,6 +373,15 @@ function handleEvent(event: WorkerEvent) {
           ? { pluginTaskId: control.id, pluginPhase: event.payload.phase, pluginName: event.payload.pluginName }
           : { pluginTaskId: control.id })
       } else if (event.type === 'plugin_manage_result') {
+        if (event.payload.inventoryRefreshFailed) {
+          if (control.runtimeGeneration === runtimeGeneration) {
+            pendingInventory.value.add(taskActivity(control).name.trim())
+            if (control.options.name) delete updates.value[control.options.name]
+          }
+          // The mutation committed. A fresh read is needed, not binding recovery.
+          finish(control, undefined, true)
+          return
+        }
         const inventory = event.payload as unknown as PluginInventory & { updates: Record<string, PluginUpdate> }
         if (control.runtimeGeneration === runtimeGeneration && (!control.runtime || inventory.runtime.identity === control.runtime) &&
             (!snapshot.value || snapshot.value.runtime.identity === inventory.runtime.identity)) {
@@ -373,7 +395,10 @@ function handleEvent(event: WorkerEvent) {
             const checked_at = new Date().toISOString()
             updates.value = { ...updates.value, ...Object.fromEntries(Object.entries(inventory.updates || {}).map(([name, result]) => [name, { checked_at, ...result }])) }
           }
-          pluginRevision.value += 1
+          // Exclusive operations return a complete inventory. Concurrent installers
+          // may still carry a snapshot taken before a sibling committed.
+          if (control.action !== 'install' && !inventory.recoveryRequired) pendingInventory.value.clear()
+          if (!inventoryStale.value) pluginRevision.value += 1
           finish(control, undefined, true)
           if (recoveryPending) queueMicrotask(() => { void recoverPendingBinding() })
         } else finish(control)
@@ -403,11 +428,13 @@ async function loadSnapshot(includeCatalog: boolean, prepare = true, forceVerify
     })
     if (request !== sequence) return
     const runtimeChanged = snapshot.value?.runtime.identity !== result.runtime.identity
+    const refreshedChanges = inventoryStale.value && !result.recoveryRequired
     if (runtimeChanged) updates.value = {}
+    if (runtimeChanged || refreshedChanges) pendingInventory.value.clear()
     applySnapshot(!includeCatalog && !runtimeChanged && snapshot.value
       ? { ...result, catalog: snapshot.value.catalog, catalogError: snapshot.value.catalogError, catalogSource: snapshot.value.catalogSource }
       : result)
-    if (runtimeChanged) pluginRevision.value += 1
+    if (runtimeChanged || refreshedChanges) pluginRevision.value += 1
     if (recoveryPending) {
       await start()
       if (!forceVerify) await recoverPendingBinding(batchId)
@@ -426,7 +453,7 @@ async function loadSnapshot(includeCatalog: boolean, prepare = true, forceVerify
 }
 
 function refresh(forceVerify = false, options: { prepare?: boolean } = {}) { return runtimeReload || loadSnapshot(true, options.prepare !== false, forceVerify === true) }
-function refreshInventory(forceVerify = false) { return runtimeReload || loadSnapshot(false, true, forceVerify === true) }
+function refreshInventory(forceVerify = false) { return runtimeReload || loadSnapshot(false, !inventoryStale.value, forceVerify === true) }
 
 function reloadRuntimeInventory(options: RuntimeReloadOptions = {}) {
   if (closing) { deferredRuntimeReload = options; return Promise.resolve() }
@@ -439,6 +466,7 @@ function reloadRuntimeInventory(options: RuntimeReloadOptions = {}) {
   ++sequence
   ++catalogSequence
   snapshot.value = null
+  pendingInventory.value.clear()
   updates.value = {}
   error.value = ''
   errorOwner = ''
@@ -561,10 +589,11 @@ async function manageTask(action: PluginAction, options: ManageOptions = {}, bat
       || loading.value || catalogLoading.value || recoveringBinding.value || (action !== 'install' && taskBusy.value)) {
     throw new Error('Plugin management is already running')
   }
+  if (action !== 'check_updates' && inventoryPending(name)) throw new Error('Refresh the plugin list to verify the completed operation.')
   if (activities.value.some(task => running(task) && task.name === name)) throw new Error('This plugin already has an active task')
   const generation = runtimeGeneration
   ++sequence
-  let receivedInventory = false
+  let resultHandled = false
   error.value = ''
   errorOwner = ''
   const now = Date.now()
@@ -572,7 +601,8 @@ async function manageTask(action: PluginAction, options: ManageOptions = {}, bat
   let resolve!: TaskControl['resolve'], reject!: TaskControl['reject']
   const completion = new Promise<boolean>((success, failure) => { resolve = success; reject = failure })
   void completion.catch(() => undefined)
-  activities.value = [...activities.value.filter(task => running(task)).concat(activities.value.filter(task => !running(task)).slice(-19)),
+  const recent = new Set(activities.value.filter(task => !running(task)).slice(-19))
+  activities.value = [...activities.value.filter(task => running(task) || recent.has(task)),
     { id, batchId, action, name, runtime: snapshot.value?.runtime.identity, phase: 'queued', status: 'running', error: '', startedAt: now, updatedAt: now, finishedAt: null }]
   const retainedIds = new Set(activities.value.map(task => task.id))
   logRecords.value = logRecords.value.filter(record => retainedIds.has(record.context.pluginTaskId as string))
@@ -581,11 +611,11 @@ async function manageTask(action: PluginAction, options: ManageOptions = {}, bat
   tasks.set(id, control)
   pump()
   try {
-    receivedInventory = await completion
+    resultHandled = await completion
   } finally {
     // Failed imports and cancelled tasks may still have changed on-disk state.
     const operationError = error.value
-    if (generation === runtimeGeneration && !receivedInventory) {
+    if (generation === runtimeGeneration && !resultHandled) {
       const recoverBinding = action !== 'check_updates' && control.invoked && (control.workerObserved || !control.awaitingAcknowledgement)
       if (recoverBinding && control.runtime && snapshot.value?.runtime.identity === control.runtime) {
         const pending = { runtime: control.runtime, generation }
@@ -596,6 +626,9 @@ async function manageTask(action: PluginAction, options: ManageOptions = {}, bat
           if (recoveryPending === pending) await recoverPendingBinding(batchId)
         }
       } else if (!taskBusy.value) await loadSnapshot(false, false, false, batchId)
+    } else if (generation === runtimeGeneration && inventoryStale.value && !taskBusy.value && !loading.value) {
+      if (recoveryPending) await recoverPendingBinding(batchId)
+      else await loadSnapshot(false, false, false, batchId)
     }
     if (generation === runtimeGeneration && operationError) error.value = operationError
   }
@@ -697,7 +730,7 @@ registerWindowCloseGuard(async () => {
 })
 
 export function usePluginMarketplace() {
-  return { snapshot, inventoryRequested, updates, loading, catalogLoading, error, busy, exclusiveBusy, logs, logRecords, activity, activities,
+  return { snapshot, inventoryRequested, inventoryStale, inventoryPending, pluginActivity, updates, loading, catalogLoading, error, busy, exclusiveBusy, logs, logRecords, activity, activities,
     updateBatch, batchBusy, updatePlugins, stopBatchUpdates,
     ready: computed(() => snapshot.value !== null), refresh, refreshInventory, reloadRuntimeInventory, ensureInventory, openMarketplace, clearUpdateChecks, manage, cancel }
 }

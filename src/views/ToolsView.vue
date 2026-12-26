@@ -248,13 +248,19 @@ onMounted(async () => {
       <div><h1>{{ t('tools.title') }}</h1><p>{{ t('tools.subtitle') }}</p></div>
     </div>
 
+    <n-alert v-if="pluginMarket.inventoryStale.value" type="warning" :bordered="false">
+      {{ t('plugins.inventoryStale') }}
+      <n-button text :loading="pluginMarket.loading.value" :disabled="pluginMarket.busy.value" @click="pluginMarket.refreshInventory()">
+        {{ t('common.refresh') }}
+      </n-button>
+    </n-alert>
     <div v-if="!inventoryLoading && !pluginTools.length && !unavailableToolId" class="plugin-tool-empty">
       <n-alert v-if="pluginMarket.error.value" type="warning" :bordered="false">{{ pluginMarket.error.value }}</n-alert>
       <n-empty :description="t(hasInstalledPlugins ? 'tools.noAvailableTools' : 'tools.noInstalledTools')">
         <template #extra>
           <p>{{ t(hasInstalledPlugins ? 'tools.enableToolsHint' : 'tools.installToolsHint') }}</p>
           <n-space justify="center">
-            <n-button v-if="pluginMarket.snapshot.value?.preinstalledAvailable?.length" type="primary" :loading="pluginMarket.busy.value" @click="enableDefaultTools">{{ t('plugins.enableDefaultTools') }}</n-button>
+            <n-button v-if="pluginMarket.snapshot.value?.preinstalledAvailable?.length" type="primary" :loading="pluginMarket.busy.value" :disabled="pluginMarket.loading.value || pluginMarket.inventoryPending()" @click="enableDefaultTools">{{ t('plugins.enableDefaultTools') }}</n-button>
             <n-button :type="pluginMarket.snapshot.value?.preinstalledAvailable?.length ? 'default' : 'primary'" @click="openPlugins">{{ t('tools.browseOfficialPlugins') }}</n-button>
           </n-space>
         </template>
@@ -350,7 +356,8 @@ onMounted(async () => {
                     :placeholder="t('plugins.chooseSourceVersion')" :disabled="preparingTool"
                     :options="activePluginHost.entry.availableBindings.map(item => ({ value: item.runtime, label: `${item.runtime} · ${item.version || '—'}` }))" />
                   <p>{{ t('plugins.prepareDependenciesHint') }}</p>
-                  <n-button type="primary" :loading="preparingTool" :disabled="pluginMarket.busy.value || (activePluginHost.entry.sourceSelectionRequired && !selectedPreparationSource)" @click="prepareActiveTool">{{ t('plugins.prepareRuntime') }}</n-button>
+                  <n-button type="primary" :loading="preparingTool" :disabled="pluginMarket.busy.value || pluginMarket.loading.value || pluginMarket.inventoryPending(activePluginHost.entry.pluginName)
+                      || (activePluginHost.entry.sourceSelectionRequired && !selectedPreparationSource)" @click="prepareActiveTool">{{ t('plugins.prepareRuntime') }}</n-button>
                 </template>
                 <p v-else-if="activePluginHost.entry.availability === 'not_prepared'">{{ t('plugins.prepareSourceMissing') }}</p>
                 <n-button secondary @click="openPlugins">{{ t('nav.plugins') }}</n-button>

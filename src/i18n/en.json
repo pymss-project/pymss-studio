@@ -2680,6 +2680,7 @@
     "upToDate": "Up to date",
     "operations": "Available operations",
     "noOperations": "This plugin loaded successfully and contributes no generic operations.",
+    "inventoryStale": "The operation completed, but the plugin list could not be refreshed. Refresh the list to verify the changes.",
     "operationLog": "Plugin activity",
     "sourceHint": "Enter a plugin name, a Git repository URL, or choose a local plugin folder. Repository subfolders use URL#path/to/plugin.",
     "sourcePlaceholder": "loudnorm, https://github.com/author/plugin, or a local folder",

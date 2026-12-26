@@ -25,6 +25,16 @@ export function pluginLogName(value: string): string {
   return path.split(/[\\/]/).filter(Boolean).at(-1) || ''
 }
 
+export function pluginLogLabels(tasks: readonly { name: string; id?: string }[]) {
+  const names = tasks.map(task => pluginLogName(task.name))
+  const counts = new Map<string, number>()
+  for (const name of names) counts.set(name, (counts.get(name) || 0) + 1)
+  return names.map((name, index) => {
+    const id = tasks[index].id
+    return id && name && counts.get(name)! > 1 ? `${name} · #${id.slice(-6)}` : name
+  })
+}
+
 export function normalizePluginCategory(value: unknown): PluginCategory | null {
   return pluginCategories.includes(value as PluginCategory) ? value as PluginCategory : null
 }

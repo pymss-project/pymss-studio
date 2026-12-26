@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict'
 import test, { after } from 'node:test'
 import { fileURLToPath } from 'node:url'
+import { createPinia, disposePinia } from 'pinia'
 import { createServer } from 'vite'
 import { selectPluginUpdates } from '../src/features/plugin-marketplace/updates.ts'
-import { pluginLogName } from '../src/features/plugin-marketplace/presentation.ts'
+import { pluginLogName, pluginLogLabels } from '../src/features/plugin-marketplace/presentation.ts'
 
 test('plugin log labels omit source directories and repository parameters', () => {
   assert.equal(pluginLogName('pymss.convert'), 'pymss.convert')
@@ -13,6 +14,17 @@ test('plugin log labels omit source directories and repository parameters', () =
   assert.equal(pluginLogName('https://example.org/team/tools.git?ref=dev#plugins/convert'), 'convert')
   assert.equal(pluginLogName('https://example.org/team/tools.git?ref=dev'), 'tools.git')
   assert.equal(pluginLogName(''), '')
+})
+
+test('duplicate plugin labels use stable task identifiers without revealing paths', () => {
+  const inputs = [{ name: '/home/one/plugin', id: 'plugin_manage_1_abcdefgh' },
+    { name: 'https://example.org/team/plugin?ref=abc', id: 'plugin_manage_2_ijklmnop' },
+    { name: '/other/simple', id: 'plugin_manage_3_qrstuvwx' }]
+  const labels = pluginLogLabels(inputs)
+  assert.notEqual(labels[0], labels[1])
+  assert.deepEqual(labels, pluginLogLabels([...inputs].reverse()).reverse())
+  assert.equal(labels[2], 'simple')
+  assert.doesNotMatch(labels.join(' '), /home|example|ref=|other/)
 })
 
 const vite = await createServer({
@@ -1191,6 +1203,233 @@ async function batchFixture(names = ['one', 'two']) {
   }
   return { inventory, selection, managed, succeed }
 }
+
+test('a committed install is protected during concurrent writes without blocking unrelated plugins', async () => {
+  await reset()
+  const first = market.manage('install', { name: 'hello' })
+  const second = market.manage('install', { name: 'two' })
+  await nextTurn()
+  const managed = () => requests.filter(request => request.command === 'manage_plugin')
+  const [one, two] = managed()
+  event('plugin_manage_result', { inventoryRefreshFailed: true }, one.payload.taskId)
+  await first
+  assert.equal(market.inventoryStale.value, true)
+  assert.equal(market.inventoryPending('hello'), true)
+  assert.equal(market.inventoryPending('third'), false)
+  await assert.rejects(market.manage('install', { name: 'hello' }), /refresh/i)
+  const third = market.manage('install', { name: 'third' })
+  await nextTurn()
+  assert.deepEqual(managed().map(request => request.payload.name), ['hello', 'two', 'third'])
+  event('plugin_manage_result', installedResult('two'), two.payload.taskId)
+  await second
+  assert.equal(market.inventoryPending('hello'), true)
+  event('plugin_manage_result', installedResult('third'), managed()[2].payload.taskId)
+  await third
+  assert.equal(market.inventoryPending('hello'), false)
+  assert.equal(market.inventoryStale.value, false)
+})
+
+for (const [action, options] of [
+  ['prepare', { name: 'hello' }], ['prepare_preinstalled', {}], ['install', { target: 'local/plugin' }],
+]) {
+  test(`${action} cannot repeat a committed change until a complete inventory is available`, async () => {
+    await reset()
+    const pending = market.manage(action, options)
+    await nextTurn()
+    const id = requests.at(-1).payload.taskId
+    let reads = 0
+    globalThis.__pluginInvoke = async (command, args) => {
+      assert.equal(command, 'plugin_marketplace')
+      assert.equal(args.payload.includeCatalog, false)
+      if (++reads === 1) throw Error('read unavailable')
+      return { ...empty(), preinstalledPending: ['hello'] }
+    }
+    event('plugin_manage_result', { inventoryRefreshFailed: true }, id)
+    await pending
+    const name = options.name || options.target
+    assert.equal(market.inventoryPending(name), true)
+    await assert.rejects(market.manage(action, options), /refresh/i)
+    await market.refreshInventory()
+    assert.equal(reads, 2)
+    assert.equal(market.inventoryPending(name), false)
+    assert.equal(market.inventoryStale.value, false)
+  })
+}
+
+test('parallel installs reconcile an unreadable inventory once after all writers finish', async () => {
+  for (const sibling of ['partial', 'complete', 'unavailable']) {
+    await reset()
+    const first = market.manage('install', { name: 'one' })
+    const second = market.manage('install', { name: 'two' })
+    await nextTurn()
+    const [one, two] = requests.filter(request => request.command === 'manage_plugin')
+    const complete = { ...empty(), installed: [...installedResult('one').installed, ...installedResult('two').installed] }
+    const reads = []
+    globalThis.__pluginInvoke = async (command, args) => {
+      assert.equal(command, 'plugin_marketplace')
+      reads.push(args.payload)
+      return complete
+    }
+    event('plugin_manage_result', { inventoryRefreshFailed: true }, one.payload.taskId)
+    await first
+    assert.equal(reads.length, 0)
+    const last = sibling === 'unavailable' ? { inventoryRefreshFailed: true }
+      : sibling === 'complete' ? complete : installedResult('two')
+    event('plugin_manage_result', last, two.payload.taskId)
+    await second
+    assert.equal(reads.length, 1)
+    assert.equal(reads[0].includeCatalog, false)
+    assert.ok(!reads[0].recoverBinding)
+    assert.equal(market.inventoryStale.value, false)
+    assert.deepEqual(market.snapshot.value.installed.map(plugin => plugin.name), ['one', 'two'])
+    assert.ok(market.activities.value.every(task => task.status === 'succeeded'))
+  }
+})
+
+test('a cancelled sibling recovers the binding once and still publishes the committed inventory', async () => {
+  await reset()
+  const first = market.manage('install', { name: 'one' })
+  const second = assert.rejects(market.manage('install', { name: 'two' }), /cancelled/)
+  await nextTurn()
+  const [one, two] = requests.filter(request => request.command === 'manage_plugin')
+  const reads = []
+  globalThis.__pluginInvoke = async (command, args) => {
+    assert.equal(command, 'plugin_marketplace')
+    reads.push(args.payload)
+    return installedResult('one')
+  }
+  event('plugin_manage_result', { inventoryRefreshFailed: true }, one.payload.taskId)
+  await first
+  event('task_cancelled', {}, two.payload.taskId)
+  await second
+  assert.equal(reads.length, 1)
+  assert.equal(reads[0].recoverBinding, true)
+  assert.equal(market.inventoryStale.value, false)
+  assert.equal(market.snapshot.value.installed[0].name, 'one')
+  assert.equal(market.pluginActivity('two').status, 'cancelled')
+})
+
+test('an authoritative later batch result clears a stale inventory without another install', async () => {
+  const fixture = await batchFixture(['one', 'two'])
+  const completion = market.updatePlugins(fixture.selection)
+  await nextTurn()
+  const invoke = globalThis.__pluginInvoke
+  globalThis.__pluginInvoke = async (command, args) => {
+    if (command === 'plugin_marketplace') throw Error('cannot read inventory')
+    return invoke(command, args)
+  }
+  fixture.inventory.installed[0].version = '2.0'
+  event('plugin_manage_result', { inventoryRefreshFailed: true }, fixture.managed()[0].payload.taskId)
+  await nextTurn()
+  assert.equal(fixture.managed().length, 2)
+  assert.equal(market.inventoryStale.value, true)
+  fixture.succeed('two')
+  await completion
+  assert.equal(market.inventoryStale.value, false)
+  assert.deepEqual(market.snapshot.value.installed.map(plugin => plugin.version), ['2.0', '2.0'])
+  assert.equal(fixture.managed().length, 2)
+})
+
+test('manual inventory recovery invalidates workflow declarations once in the same runtime', async t => {
+  await reset()
+  const original = globalThis.window
+  const pinia = createPinia()
+  t.after(() => {
+    disposePinia(pinia)
+    if (original === undefined) delete globalThis.window
+    else globalThis.window = original
+  })
+  let queries = 0
+  let available = false
+  globalThis.window = { __TAURI_INTERNALS__: { invoke: async command => {
+    assert.equal(command, 'list_nodes')
+    queries++
+    return { nodes: available ? [{ type: 'plugin.one', registered: true }] : [] }
+  } } }
+  const { useWorkflowNodeStore } = await vite.ssrLoadModule('/src/stores/workflowNodes.ts')
+  const nodes = useWorkflowNodeStore(pinia)
+  assert.deepEqual(await nodes.load(), [])
+  const pending = market.manage('install', { name: 'one' })
+  await nextTurn()
+  const id = requests.at(-1).payload.taskId
+  globalThis.__pluginInvoke = async () => { throw Error('inventory unavailable') }
+  available = true
+  event('plugin_manage_result', { inventoryRefreshFailed: true }, id)
+  await pending
+  assert.equal(market.inventoryStale.value, true)
+  globalThis.__pluginInvoke = async () => installedResult('one')
+  await market.refreshInventory()
+  assert.equal(market.inventoryStale.value, false)
+  assert.deepEqual((await nodes.load()).map(node => node.type), ['plugin.one'])
+  await market.refreshInventory()
+  await nodes.load()
+  assert.equal(queries, 2)
+})
+
+test('pending binding recovery retains the stale flag until the first complete inventory', async () => {
+  for (const outcome of ['pending', 'failed']) {
+    await reset()
+    const before = pluginRevision.value
+    const pending = market.manage('install', { name: 'one' })
+    await nextTurn()
+    const id = requests.at(-1).payload.taskId
+    globalThis.__pluginInvoke = async (_command, args) => {
+      if (args.payload.recoverBinding && outcome === 'failed') throw Error('binding unavailable')
+      return { ...empty(), recoveryRequired: true }
+    }
+    event('plugin_manage_result', { inventoryRefreshFailed: true }, id)
+    await pending
+    assert.equal(market.inventoryStale.value, true)
+    assert.equal(pluginRevision.value, before)
+    globalThis.__pluginInvoke = async () => installedResult('one')
+    await market.refreshInventory()
+    assert.equal(market.inventoryStale.value, false)
+    assert.equal(pluginRevision.value, before + 1)
+  }
+})
+
+test('committed updates refresh inventory without repeating the mutation', async () => {
+  for (const unavailable of [false, true]) {
+    const fixture = await batchFixture(['one'])
+    const completion = market.updatePlugins(fixture.selection)
+    await nextTurn()
+    fixture.inventory.installed[0].version = '2.0'
+    const invoke = globalThis.__pluginInvoke
+    if (unavailable) globalThis.__pluginInvoke = async (command, args) => {
+      if (command === 'plugin_marketplace') throw Error('inventory unavailable')
+      return invoke(command, args)
+    }
+    event('plugin_manage_result', { inventoryRefreshFailed: true }, fixture.managed()[0].payload.taskId)
+    await completion
+    assert.equal(market.updateBatch.value.items[0].status, 'succeeded')
+    assert.equal(market.inventoryStale.value, unavailable)
+    assert.equal(market.updates.value.one, undefined)
+    globalThis.__pluginInvoke = invoke
+    if (unavailable) await market.refreshInventory()
+    assert.equal(market.inventoryStale.value, false)
+    assert.equal(market.snapshot.value.installed[0].version, '2.0')
+    assert.equal(fixture.managed().length, 1)
+  }
+})
+
+test('active install retries keep priority over a prior failure when a sibling starts', async () => {
+  await reset()
+  const failed = assert.rejects(market.manage('install', { name: 'one' }), /failed/)
+  await nextTurn()
+  event('error', { message: 'failed' })
+  await failed
+  const retry = market.manage('install', { name: 'one' })
+  const sibling = market.manage('install', { name: 'two' })
+  await nextTurn()
+  const [one, two] = requests.filter(request => request.command === 'manage_plugin').slice(-2)
+  assert.equal(market.pluginActivity('one').id, one.payload.taskId)
+  event('plugin_manage_result', installedResult('one'), one.payload.taskId)
+  event('plugin_manage_result', installedResult('two'), two.payload.taskId)
+  await Promise.all([retry, sibling])
+  assert.equal(market.pluginActivity('one').status, 'succeeded')
+  market.snapshot.value.runtime.identity = 'another'
+  assert.equal(market.pluginActivity('one'), undefined)
+})
 
 test('bulk updates run sequentially with reviewed targets and retain state across consumers', async () => {
   const fixture = await batchFixture()

@@ -440,6 +440,20 @@ test('migration views distinguish a real zero byte count from an unavailable mea
   }
 })
 
+test('the plugin log header keeps the disambiguated name after all tasks finish', () => {
+  const file = '../src/features/plugin-marketplace/PluginLogDialog.vue'
+  const latest = { id: 'b', name: 'addon', status: 'succeeded' }
+  const marked = { ...latest, name: 'addon · #bbbbbb' }
+  const scope = {
+    props: { task: latest }, selected: ref(undefined), tasks: ref([marked]),
+    byId: ref(new Map([[latest.id, marked]])), displayTask: task => task,
+    active: task => task.status === 'running',
+  }
+  assert.equal(componentComputed(file, 'statusTask', scope).name, marked.name)
+  scope.selected.value = { id: 'a', name: 'addon · #aaaaaa' }
+  assert.equal(componentComputed(file, 'statusTask', scope).name, 'addon · #aaaaaa')
+})
+
 test('manual update details identify the required action and open the supplied release URL', async () => {
   const file = '../src/components/UpdateDialog.vue'
   const opened = []

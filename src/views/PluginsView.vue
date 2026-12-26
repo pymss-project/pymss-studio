@@ -22,7 +22,7 @@ const message = useMessage()
 const settings = useSettingsStore()
 const preparationSources = ref<Record<string, string | null>>({})
 const { snapshot, updates, loading, catalogLoading, error, busy, exclusiveBusy, logs, logRecords, activity, activities, openMarketplace, refreshInventory, clearUpdateChecks, manage, cancel,
-  updateBatch, batchBusy, updatePlugins, stopBatchUpdates } = usePluginMarketplace()
+  inventoryStale, inventoryPending, pluginActivity, updateBatch, batchBusy, updatePlugins, stopBatchUpdates } = usePluginMarketplace()
 const statusFilter = ref<'all' | 'installed' | 'available' | 'attention'>('all')
 const recentInstalls = ref(new Map<string, string>())
 const pageElement = ref<HTMLElement | null>(null)
@@ -167,9 +167,6 @@ function updateStatusText(plugin: InstalledPlugin) {
   }
 }
 
-function pluginActivity(name: string) {
-  return [...activities.value].reverse().find(task => task.name === name && (!task.runtime || task.runtime === snapshot.value?.runtime.identity))
-}
 function activePluginTask(plugin: InstalledPlugin) {
   if (!plugin.managed) return undefined
   const task = pluginActivity(plugin.name)
@@ -184,7 +181,11 @@ function installing(name: string) {
   return task?.status === 'running' || task?.status === 'cancelling'
 }
 function installDisabled(name = '') {
-  return exclusiveBusy.value || loading.value || catalogLoading.value || snapshot.value?.runtime.managementSupported === false || (name ? installing(name) : false)
+  return exclusiveBusy.value || loading.value || catalogLoading.value || snapshot.value?.runtime.managementSupported === false
+    || (name ? installing(name) || inventoryPending(name) : false)
+}
+function changeDisabled(name: string) {
+  return disabled.value || inventoryPending(name)
 }
 function installLabel(name: string) {
   return installing(name) ? t(pluginActivity(name)?.phase === 'queued' ? 'plugins.phases.queued' : 'plugins.installing') : t('plugins.install')
@@ -214,6 +215,7 @@ onBeforeUnmount(() => {
 })
 
 async function perform(action: PluginAction, name?: string, target?: string, options: { installDependencies?: boolean; expectedRuntime?: string; expectedUpdate?: PluginUpdate } = {}) {
+  if (action !== 'check_updates' && inventoryPending(name || target)) { message.warning(t('plugins.inventoryStale')); return }
   if (action === 'install' ? installDisabled(name || target) : disabled.value) { message.warning(t('plugins.busyRetry')); return }
   try {
     const operation = manage(action, { name, target, locale: locale.value, ...options })
@@ -438,10 +440,10 @@ function moreOptions(plugin: InstalledPlugin): (DropdownOption | DropdownDivider
   return [
     ...location,
     ...(location.length ? [{ type: 'divider' as const, key: 'directory-divider' }] : []),
-    { label: t(plugin.enabled === false ? 'plugins.enable' : 'plugins.disable'), key: plugin.enabled === false ? 'enable' : 'disable', icon: menuIcon(PowerOutline), disabled: disabled.value || plugin.removalPending || (plugin.enabled === false && (incompatible(plugin) || plugin.prepared === false)) },
-    { label: t('plugins.repair'), key: 'repair', icon: menuIcon(BuildOutline), disabled: disabled.value || plugin.prepared === false || plugin.removalPending },
+    { label: t(plugin.enabled === false ? 'plugins.enable' : 'plugins.disable'), key: plugin.enabled === false ? 'enable' : 'disable', icon: menuIcon(PowerOutline), disabled: changeDisabled(plugin.name) || plugin.removalPending || (plugin.enabled === false && (incompatible(plugin) || plugin.prepared === false)) },
+    { label: t('plugins.repair'), key: 'repair', icon: menuIcon(BuildOutline), disabled: changeDisabled(plugin.name) || plugin.prepared === false || plugin.removalPending },
     { type: 'divider', key: 'divider' },
-    { label: () => h('span', { style: { color: 'var(--danger)' } }, t('plugins.uninstall')), key: 'uninstall', icon: menuIcon(TrashOutline), disabled: disabled.value || (plugin.removalPending && plugin.cleanupRuntime !== snapshot.value?.runtime.identity) },
+    { label: () => h('span', { style: { color: 'var(--danger)' } }, t('plugins.uninstall')), key: 'uninstall', icon: menuIcon(TrashOutline), disabled: changeDisabled(plugin.name) || (plugin.removalPending && plugin.cleanupRuntime !== snapshot.value?.runtime.identity) },
   ]
 }
 function selectMore(key: string, plugin: { name: string }) {
@@ -565,6 +567,10 @@ async function requestCancel(id?: string) {
       </div>
     </div>
 
+    <n-alert v-if="inventoryStale" type="warning" class="plugins-notice">
+      {{ t('plugins.inventoryStale') }}
+      <n-button text :loading="loading" :disabled="busy" @click="refreshInventory()">{{ t('common.refresh') }}</n-button>
+    </n-alert>
     <n-alert v-if="error" type="error" class="plugins-notice">{{ error }}</n-alert>
     <n-alert v-if="displayBatch" :type="batchBusy ? 'info' : batchStats.failed || batchStats.skipped || batchStats.cancelled ? 'warning' : 'success'" :bordered="false" class="plugins-notice">
       <div class="plugins-batch-status">
@@ -584,7 +590,7 @@ async function requestCancel(id?: string) {
       <n-alert v-if="snapshot.preinstalledAvailable?.length" type="info" class="plugins-notice">
         <div class="plugins-default-tools">
           <span>{{ t('plugins.defaultToolsAvailable') }}</span>
-          <n-button secondary size="small" :loading="activity?.action === 'prepare_preinstalled' && busy" :disabled="disabled" @click="enableDefaultTools">{{ t('plugins.enableDefaultTools') }}</n-button>
+          <n-button secondary size="small" :loading="activity?.action === 'prepare_preinstalled' && busy" :disabled="disabled || inventoryPending()" @click="enableDefaultTools">{{ t('plugins.enableDefaultTools') }}</n-button>
         </div>
       </n-alert>
       <n-alert v-if="snapshot.verificationError" type="warning" class="plugins-notice">{{ t('plugins.verificationUnavailable') }} {{ snapshot.verificationError }}</n-alert>
@@ -669,12 +675,12 @@ async function requestCancel(id?: string) {
                   <span role="status" aria-live="polite">{{ t(activePluginTask(plugin)!.status === 'cancelling' ? 'plugins.taskStates.cancelling' : `plugins.phases.${activePluginTask(plugin)!.phase}`) }}</span>
                 </n-button>
                 <n-button v-else-if="plugin.prepared === false && plugin.availableBindings?.length && !plugin.removalPending" type="primary" size="small"
-                  :loading="installing(plugin.name)" :disabled="disabled || incompatible(plugin) || (plugin.sourceSelectionRequired && !plugin.availableBindings.some(item => item.runtime === preparationSources[plugin.name]))"
+                  :loading="installing(plugin.name)" :disabled="changeDisabled(plugin.name) || incompatible(plugin) || (plugin.sourceSelectionRequired && !plugin.availableBindings.some(item => item.runtime === preparationSources[plugin.name]))"
                   @click="prepareRuntime(plugin)">{{ t('plugins.prepareRuntime') }}</n-button>
-                <n-button v-else-if="plugin.preinstalled && plugin.prepared === false && !plugin.removalPending" type="primary" size="small" :loading="installing(plugin.name)" :disabled="disabled"
+                <n-button v-else-if="plugin.preinstalled && plugin.prepared === false && !plugin.removalPending" type="primary" size="small" :loading="installing(plugin.name)" :disabled="changeDisabled(plugin.name)"
                   @click="restoreBundled(plugin.name, key)">{{ t('plugins.restorePreinstalled') }}</n-button>
-                <n-button v-else-if="needsReinstall(plugin)" size="small" secondary :disabled="disabled" @click="selectMore('refetch', plugin)">{{ t('plugins.refetch') }}</n-button>
-                <n-button v-else-if="canRepairPlugin(plugin)" size="small" secondary :disabled="disabled" @click="selectMore('repair', plugin)">{{ t('plugins.repair') }}</n-button>
+                <n-button v-else-if="needsReinstall(plugin)" size="small" secondary :disabled="changeDisabled(plugin.name)" @click="selectMore('refetch', plugin)">{{ t('plugins.refetch') }}</n-button>
+                <n-button v-else-if="canRepairPlugin(plugin)" size="small" secondary :disabled="changeDisabled(plugin.name)" @click="selectMore('repair', plugin)">{{ t('plugins.repair') }}</n-button>
                 <n-button v-else-if="plugin.contributions?.views?.length" type="primary" secondary size="small" :disabled="!canOpenPluginView(plugin)"
                   :aria-haspopup="plugin.contributions.views.length > 1 ? 'menu' : undefined"
                   :aria-expanded="plugin.contributions.views.length > 1 ? pluginMenu?.key === pluginKey(plugin) && pluginMenu.mode === 'views' : undefined"
@@ -763,11 +769,11 @@ async function requestCancel(id?: string) {
           </div>
           <p v-else-if="detailPlugin.loaded && detailPlugin.managed && !detailPlugin.contributions?.views?.length" class="plugins-help">{{ t('plugins.noOperations') }}</p>
           <div v-if="detailPlugin.managed" class="plugin-details-actions">
-            <n-button v-if="canApplyPluginUpdate(pluginUpdate(detailPlugin))" type="primary" size="small" :disabled="disabled || !canCheckPluginUpdate(detailPlugin)"
+            <n-button v-if="canApplyPluginUpdate(pluginUpdate(detailPlugin))" type="primary" size="small" :disabled="changeDisabled(detailPlugin.name) || !canCheckPluginUpdate(detailPlugin)"
               @click="selectDetailAction('update')">{{ t(pluginUpdateState(pluginUpdate(detailPlugin)) === 'content' ? 'plugins.syncSourceContent' : 'plugins.update') }}</n-button>
-            <n-button v-if="pluginUpdateState(pluginUpdate(detailPlugin)) === 'error' && canCheckPluginUpdate(detailPlugin)" size="small" secondary :disabled="disabled"
+            <n-button v-if="pluginUpdateState(pluginUpdate(detailPlugin)) === 'error' && canCheckPluginUpdate(detailPlugin)" size="small" secondary :disabled="changeDisabled(detailPlugin.name)"
               @click="perform('check_updates', detailPlugin.name, undefined, { expectedRuntime: snapshot?.runtime.identity })">{{ t('plugins.retryUpdateCheck') }}</n-button>
-            <n-button v-if="canCheckPluginUpdate(detailPlugin)" size="small" text :disabled="disabled" @click="selectDetailAction('refetch')">{{ t('plugins.refetch') }}</n-button>
+            <n-button v-if="canCheckPluginUpdate(detailPlugin)" size="small" text :disabled="changeDisabled(detailPlugin.name)" @click="selectDetailAction('refetch')">{{ t('plugins.refetch') }}</n-button>
           </div>
         </div>
         <div v-else-if="detailOffer" class="plugin-modal-details">
@@ -801,7 +807,7 @@ async function requestCancel(id?: string) {
           <p v-if="reviewedUpdate?.remote_commit" class="plugin-id">{{ t('plugins.sourceCommit') }} <code>{{ reviewedUpdate.remote_commit }}</code></p>
         </div>
       </details>
-      <template #footer><div class="plugin-update-footer"><n-button @click="showUpdate = false">{{ t('common.cancel') }}</n-button><n-button type="primary" :disabled="disabled" @click="confirmUpdate">{{ t(updateMode === 'refetch' ? 'plugins.refetch' : reviewedUpdate?.status === 'content' ? 'plugins.syncSourceContent' : 'plugins.update') }}</n-button></div></template>
+      <template #footer><div class="plugin-update-footer"><n-button @click="showUpdate = false">{{ t('common.cancel') }}</n-button><n-button type="primary" :disabled="changeDisabled(updateName)" @click="confirmUpdate">{{ t(updateMode === 'refetch' ? 'plugins.refetch' : reviewedUpdate?.status === 'content' ? 'plugins.syncSourceContent' : 'plugins.update') }}</n-button></div></template>
     </n-modal>
 
     <n-modal :aria-label="t('plugins.updateAll')" v-model:show="showBatchUpdate" preset="card" :title="t('plugins.updateAll')" class="plugin-source-modal plugin-update-modal" style="width: min(560px, calc(100vw - 32px))">

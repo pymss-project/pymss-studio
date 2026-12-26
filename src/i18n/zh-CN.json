@@ -2680,6 +2680,7 @@
     "upToDate": "已是最新版本",
     "operations": "提供的操作",
     "noOperations": "插件已成功加载，未提供通用操作。",
+    "inventoryStale": "操作已完成，但插件列表未能更新。请刷新列表以核实变更。",
     "operationLog": "插件操作日志",
     "sourceHint": "输入插件名称、Git 仓库地址，或选择本地插件文件夹。仓库子目录使用 URL#path/to/plugin。",
     "sourcePlaceholder": "loudnorm、https://github.com/author/plugin 或本地文件夹",

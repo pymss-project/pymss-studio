@@ -163,6 +163,22 @@ def setup(plugin):
         self.assertEqual(code, 0, events)
         self.assertEqual(events[-1]["payload"]["installed"][0]["version"], "2.0.0")
 
+    def test_committed_update_is_not_failed_by_inventory_read(self):
+        self.install(self.source())
+        self.source(version="2.0.0")
+        with (
+            mock.patch.object(plugins, "_inventory", side_effect=PermissionError(13, "Permission denied", "private/manifest.json")),
+            mock.patch.object(plugins, "debug_log") as log,
+        ):
+            code, events = self.manage("update", name="hello")
+            self.assertEqual(code, 0, events)
+            self.assertEqual(events[-1]["type"], "plugin_manage_result")
+            self.assertTrue(events[-1]["payload"]["inventoryRefreshFailed"])
+            log.assert_called_once_with("plugin.inventory_refresh_failed", action="update",
+                                        error_type="PermissionError", detail="Permission denied")
+            self.assertEqual(self.manage("check_updates")[0], 1)
+        self.assertEqual(plugins._manifest(self.root / "installed/hello")["version"], "2.0.0")
+
     def test_failed_update_keeps_working_previous_version(self):
         source = self.source()
         self.install(source)
