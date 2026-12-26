@@ -87,6 +87,7 @@ function candidateLabel(item: ExternalRuntimeCandidate) {
 
 const requestedInitScript = computed(() => app.runtimeIsWindows ? '' : initScript.value.trim())
 const installing = computed(() => app.externalRuntimeStatus === 'running')
+const verifyingActivation = computed(() => installing.value && !app.externalRuntimeTaskId)
 // A check this dialog has moved on from still holds the runtime queue until it ends.
 const blocked = computed(() => props.busy || (!probing.value && app.externalRuntimeProbing))
 const canProbe = computed(() => Boolean(pythonPath.value.trim()) && !blocked.value && (manualEntry.value || !discovering.value))
@@ -183,8 +184,9 @@ function backToSelect() {
 
 async function install() {
   if (blocked.value) return
+  const retry = step.value === STEP_INSTALL && app.externalRuntimeStatus === 'error'
+  const version = retry ? app.externalRuntimeRequest?.targetPymssVersion : undefined
   step.value = STEP_INSTALL
-  const version = app.externalRuntimeStatus === 'error' ? app.externalRuntimeRequest?.targetPymssVersion : undefined
   try {
     await app.installExternalRuntime(pythonPath.value.trim(), requestedInitScript.value, props.mirror, props.locale, version)
   } catch {
@@ -310,14 +312,14 @@ const CHECK_ICONS = {
 } as const
 
 const replacedPath = computed(() => {
-  const current = app.externalRuntime?.pythonPath
+  const current = app.pendingExternalRuntime?.pythonPath || app.externalRuntime?.pythonPath
   return current && probe.value?.compatible && current !== probe.value.pythonPath ? current : ''
 })
 
 const stageIndex = computed(() => STAGES.indexOf(app.externalRuntimeStage as typeof STAGES[number]))
 
 function stageState(index: number): 'done' | 'active' | 'error' | 'cancelled' | 'pending' {
-  if (app.externalRuntimeStatus === 'success' || index < stageIndex.value) return 'done'
+  if (app.externalRuntimeStatus === 'success' || verificationFailed.value || verifyingActivation.value || index < stageIndex.value) return 'done'
   if (index === Math.max(stageIndex.value, 0)) {
     if (app.externalRuntimeStatus !== 'error') return 'active'
     return installCancelled.value ? 'cancelled' : 'error'
@@ -339,6 +341,7 @@ function stageStateLabel(index: number) {
 
 // Announced to assistive technology as the configuration advances.
 const stageAnnouncement = computed(() => {
+  if (verifyingActivation.value) return t('settings.runtimeChecking')
   if (!installing.value || stageIndex.value < 0) return ''
   return t('settings.externalRuntime.stageInProgress', { stage: t(`settings.externalRuntime.stages.${STAGES[stageIndex.value]}`) })
 })
@@ -352,6 +355,7 @@ const STAGE_ICONS = {
 
 const installError = computed(() => app.externalRuntimeError)
 const installErrorCode = computed(() => runtimeErrorCode(installError.value))
+const verificationFailed = computed(() => installErrorCode.value === 'EXTERNAL_RUNTIME_ACTIVATION_UNCONFIRMED')
 const installCancelled = computed(() => installErrorCode.value === 'TASK_CANCELLED')
 const installErrorText = computed(() => errorText(installErrorCode.value, 'INSTALL_FAILED'))
 const installErrorDetails = computed(() => runtimeErrorDetails(installError.value))
@@ -557,7 +561,7 @@ const installLogPath = computed(() => {
           </li>
         </ol>
         <p v-if="installing && app.externalRuntimeMessage" class="ert-log-line" :title="app.externalRuntimeMessage">{{ app.externalRuntimeMessage }}</p>
-        <p v-if="installing" class="ert-hint ert-hint--muted">{{ t('settings.externalRuntime.installingHint') }}</p>
+        <p v-if="installing" class="ert-hint ert-hint--muted">{{ t(verifyingActivation ? 'settings.runtimeChecking' : 'settings.externalRuntime.installingHint') }}</p>
         <n-alert v-if="app.externalRuntimeStatus === 'success'" type="success" :bordered="false" class="ert-alert">
           {{ t('settings.externalRuntime.installSuccess') }}
         </n-alert>
@@ -596,6 +600,12 @@ const installLogPath = computed(() => {
             <n-button v-if="cancellable" tertiary :loading="cancelling" @click="cancelInstall">{{ t('common.cancel') }}</n-button>
             <div class="ert-footer__spacer" />
             <n-button secondary @click="close">{{ t('settings.externalRuntime.runInBackground') }}</n-button>
+          </template>
+          <template v-else-if="verificationFailed">
+            <n-button secondary @click="backToSelect">{{ t('settings.externalRuntime.reselect') }}</n-button>
+            <n-button tertiary @click="close">{{ t('common.close') }}</n-button>
+            <div class="ert-footer__spacer" />
+            <n-button type="primary" :disabled="blocked" @click="app.verifyExternalRuntime()">{{ t('settings.externalRuntime.recheck') }}</n-button>
           </template>
           <template v-else-if="app.externalRuntimeStatus === 'error'">
             <n-button secondary @click="backToSelect">{{ t('settings.externalRuntime.back') }}</n-button>

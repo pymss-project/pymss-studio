@@ -547,6 +547,9 @@ export const useSettingsStore = defineStore('settings', () => {
   }
 
   function getRuntimeDeviceConfig(env?: EnvInfo | null): RuntimeDeviceConfig {
+    // A null live snapshot cannot confirm a saved GPU selection after switching interpreters.
+    // Keep the preference for the next successful probe.
+    if (env === null && defaultDevice.value !== 'cpu') return { device: 'auto', deviceIds: [0] }
     const selected = compatibleRuntimeDeviceSelection(defaultDevice.value, env)
     const [kind, rawId] = selected.split(':')
     if (kind === 'auto') return { device: env?.mlxAvailable ? 'mlx' : 'auto', deviceIds: [0] }

@@ -1458,6 +1458,7 @@
     "runtimeSwitchTitle": "Switch runtime environment?",
     "runtimeSwitchContent": "The current {current} environment is active. Switch to the already installed {target} environment?",
     "externalRuntime": {
+      "updateScope": "Updating an external environment rebuilds its dependency overlay. Dependency previews and switching back to a previous overlay are unavailable.",
       "name": "Existing Python environment",
       "section": "Other environments",
       "rowDesc": "Use a Python environment with PyTorch already installed, for devices such as Ascend, Moore Threads or Cambricon that require a vendor build of PyTorch.",
@@ -1468,6 +1469,8 @@
       "cpuOnly": "No accelerator available",
       "brokenHint": "The interpreter of this environment, or the dependencies Studio installed for it, could not be found. Check the environment again or remove it.",
       "recheck": "Check again",
+      "reselect": "Choose another interpreter",
+      "removeContentPending": "The active interpreter has not been confirmed. Removing the registration deletes the dependencies Studio installed and leaves the original Python environment intact. If this environment is active and exactly one managed environment is available, Studio will switch to it.",
       "remove": "Remove",
       "removeTitle": "Remove registered environment",
       "removeContent": "Studio will stop using this environment and delete the pymss dependencies installed for it. Files in the environment itself are not modified.",
@@ -1561,6 +1564,7 @@
         "INCOMPATIBLE": "The environment does not meet the requirements. Check it again to see the details.",
         "UNSUPPORTED": "Existing Python environments are not supported on this platform.",
         "INSTALL_FAILED": "Installing or verifying the dependencies failed. See the technical details or the log.",
+        "ACTIVATION_UNCONFIRMED": "Registration completed, but the active interpreter could not be verified. Check again to confirm which environment is in use.",
         "UNAVAILABLE": "The environment is currently unavailable. Make sure the interpreter still exists, or check the environment again."
       },
       "checkDeviceAvailable": "{label} is available",

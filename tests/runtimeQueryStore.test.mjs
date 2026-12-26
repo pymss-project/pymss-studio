@@ -3,7 +3,10 @@ import test, { after } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { createServer } from 'vite'
 import { createPinia, setActivePinia } from 'pinia'
-import { nextTick, watch } from 'vue'
+import { compile, computed, effectScope, nextTick, ref, watch } from 'vue'
+import { readFileSync } from 'node:fs'
+import vm from 'node:vm'
+import ts from 'typescript'
 import { Window } from 'happy-dom'
 
 const browser = new Window()
@@ -51,10 +54,12 @@ after(async () => {
 })
 
 const { useAppStore } = await vite.ssrLoadModule('/src/stores/app.ts')
+const { useUpdateAvailability } = await vite.ssrLoadModule('/src/composables/useUpdateAvailability.ts')
 const { buildDiagnosticChecks } = await vite.ssrLoadModule('/src/utils/diagnostics.ts')
 const { useSettingsStore } = await vite.ssrLoadModule('/src/stores/settings.ts')
 const { __setRegisterWorkerEventsForTest } = await vite.ssrLoadModule('/src/utils/events.ts')
 const { __setLoadModelsForTest } = await vite.ssrLoadModule('/src/stores/model.ts')
+const { runtimeGpuStatus, runtimeGpuReportForEnvironment } = await vite.ssrLoadModule('/src/utils/runtime.ts')
 
 function installTauriInvoke(invoke) {
   Object.defineProperty(globalThis, 'window', {
@@ -1705,7 +1710,6 @@ test('background environment listener failures remain visible in environment dia
   assert.equal(app.envLoading, false)
 })
 
-const { runtimeGpuStatus, runtimeGpuReportForEnvironment } = await vite.ssrLoadModule('/src/utils/runtime.ts')
 const gpuReport = {
   probeVersion: 1, profileId: 'win-rocm721', baseFingerprint: 'base-a', targetFingerprint: 'target-a',
   checkedAt: '2026-11-07T00:00:00Z', cacheReusable: false, status: 'partial',
@@ -2039,6 +2043,482 @@ test('a registration reports success once the environment list includes it and c
   assert.equal(app.externalRuntimeStatus, 'success')
   assert.equal(app.externalRuntime?.pythonPath, '/opt/env/bin/python')
   assert.equal(calls.includes('cancel_runtime_install'), false)
+})
+
+test('registration requires a matching active external interpreter and retry only reads runtime info', async () => {
+  const env = { backend: 'external', pythonPath: 'C:/Env/python.exe' }
+  const ready = { platform: 'win32', installedBackend: 'external', ready: true, installedEnvironments: [env] }
+  for (const initial of [Error('query failed'), { ...ready, installedEnvironments: [] },
+    { ...ready, ready: false }, { ...ready, installedBackend: 'cpu' },
+    { ...ready, installedEnvironments: [{ ...env, health: 'broken' }] },
+    { ...ready, installedEnvironments: [{ ...env, pythonPath: 'C:/another/python.exe' }] }]) {
+    const calls = []
+    let result = initial
+    const app = appStore(async command => {
+      calls.push(command)
+      if (command === 'runtime_info') {
+        if (result instanceof Error) throw result
+        return result
+      }
+      if (command === 'start_external_runtime_install') return true
+      if (command === 'get_env_info' || command === 'runtime_core_versions') return {}
+      throw Error(command)
+    })
+    const taskId = await app.installExternalRuntime('~/alias', '')
+    app.handleRuntimeEvent({ type: 'external_runtime_installed', taskId, payload: { state: { pythonPath: 'c:/env/PYTHON.EXE' } } })
+    await pause()
+    await pause()
+    assert.equal(app.externalRuntimeStatus, 'error')
+    assert.equal(app.externalRuntimeNeedsCheck, true)
+    if (initial instanceof Error) assert.match(app.externalRuntimeError.message, /query failed/)
+    result = ready
+    const before = calls.length
+    await app.verifyExternalRuntime()
+    assert.deepEqual(calls.slice(before), ['runtime_info'])
+    assert.equal(app.externalRuntimeStatus, 'success')
+    assert.equal(app.externalRuntimeNeedsCheck, false)
+    assert.equal(calls.filter(command => command === 'start_external_runtime_install').length, 1)
+  }
+})
+
+for (const version of ['2.4.1', '2.6.0']) {
+  test(`an unconfirmed registration cannot be dismissed and only the verified interpreter is compared (${version})`, async () => {
+    const info = (path, pymssVersion) => {
+      const env = { backend: 'external', pythonPath: path, pymssVersion }
+      return { platform: 'win32', ready: true, installedBackend: 'external', pymssVersion, installState: env, installedEnvironments: [env] }
+    }
+    let current = info('C:/A/python.exe', '2.4.1')
+    let unavailable = false
+    const compared = []
+    let installations = 0
+    const app = appStore(async (command, args) => {
+      if (command === 'start_external_runtime_install') { installations++; return true }
+      if (command === 'runtime_info') {
+        if (unavailable) throw Error('query timed out')
+        return current
+      }
+      if (command === 'runtime_core_versions') {
+        const installed = args.payload.versions.pymss
+        compared.push(installed)
+        return { packages: { pymss: { currentVersion: installed, latestVersion: '2.6.0', updateAvailable: installed !== '2.6.0' } } }
+      }
+      if (command === 'get_env_info') return {}
+      throw Error(command)
+    })
+    await app.checkRuntimeInfo()
+    await app.ensureRuntimeCoreVersions()
+    compared.length = 0
+    const taskId = await app.installExternalRuntime('C:/B/python.exe', '')
+    current = info('C:/B/python.exe', version)
+    unavailable = true
+    app.handleRuntimeEvent({ type: 'external_runtime_installed', taskId, payload: { state: current.installState } })
+    await pause()
+    await pause()
+    assert.equal(app.externalRuntimeNeedsCheck, true)
+    app.clearExternalRuntimeResult()
+    assert.equal(app.externalRuntimeNeedsCheck, true)
+    assert.equal(app.externalRuntimeStatus, 'error')
+    assert.equal(app.externalRuntimeActive, false)
+    await app.ensureRuntimeCoreVersions()
+    assert.deepEqual(compared, [])
+    assert.equal(app.runtimeCoreVersions, null)
+    unavailable = false
+    await app.verifyExternalRuntime()
+    await app.ensureRuntimeCoreVersions()
+    assert.equal(app.externalRuntimeActive, true)
+    assert.equal(app.externalRuntime.pythonPath, 'C:/B/python.exe')
+    assert.equal(app.runtimeCoreVersions.packages.pymss.currentVersion, version)
+    assert.deepEqual(compared, [version])
+    assert.equal(installations, 1)
+    app.$dispose()
+  })
+}
+
+// Exercise the Settings page watchers against the live store, including the interval
+// between invalidating an old runtime and receiving the new runtime_info result.
+function runtimePage(app) {
+  const source = readFileSync(new URL('../src/views/SettingsView.vue', import.meta.url), 'utf8')
+  const script = source.match(/<script setup lang="ts">([\s\S]*?)<\/script>/)[1]
+  const parsed = ts.createSourceFile('SettingsView.ts', script, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS)
+  const declarations = parsed.statements.filter(node =>
+    ts.isFunctionDeclaration(node) && ['refreshRuntimeStatus', 'refreshRuntimeCoreVersions', 'detectRuntime', 'checkAllUpdates'].includes(node.name?.text)
+    || ts.isVariableStatement(node) && node.declarationList.declarations.some(d => ['runtimeInstalling', 'runtimeCoreUpdating', 'checkTargets'].includes(d.name.getText(parsed)))
+    || ts.isExpressionStatement(node) && node.getText(parsed).startsWith('watch(') && node.getText(parsed).includes('refreshRuntimeCoreVersions('))
+  const body = declarations.map(node => node.getText(parsed)).join('\n')
+  const code = ts.transpileModule(body, { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText
+  const notifications = []
+  const message = { success: x => notifications.push(x), warning: x => notifications.push(x), error: x => notifications.push(x) }
+  const scope = effectScope()
+  const activeSection = ref('general')
+  const updates = {}
+  const availability = useUpdateAvailability(app, updates)
+  const methods = scope.run(() => vm.runInNewContext(code + '\n;({detect: detectRuntime, checkTargets, checkAllUpdates})', {
+    app, activeSection, computed, watch, runtimeManualChecking: ref(false), runtimeBusy: ref(false),
+    updates, updateSupported: ref(false), updateChecking: ref(false), availability,
+    message, t: key => key, Promise,
+  }))
+  activeSection.value = 'runtime'
+  const button = source.match(/<n-button\b[^>]*@click="checkAllUpdates"[^>]*>/)[0]
+  const renderButton = compile(button.replace('<n-button', '<button') + '</button>')
+  const checkButton = () => renderButton({
+    updateSupported: false, availability: availability.value, checkingUpdates: false,
+    checkTargets: methods.checkTargets.value, checkAllUpdates: methods.checkAllUpdates,
+  }, [])
+  return { ...methods, checkButton, activeSection, notifications, stop: () => scope.stop() }
+}
+
+for (const operation of ['remove-inactive', 'install', 'prepare-only']) {
+  test(`the runtime page compares the refreshed interpreter once after ${operation}`, async t => {
+    const cpu = { backend: 'cpu', pythonPath: 'C:/cpu/python.exe', pymssVersion: '2.6.0' }
+    const external = { backend: 'external', pythonPath: 'C:/external/python.exe', pymssVersion: '2.4.1' }
+    const info = (active, environments) => ({
+      platform: 'win32', ready: true, installedBackend: active.backend, installState: active,
+      pymssVersion: active.pymssVersion, installedEnvironments: environments,
+    })
+    const initial = operation === 'remove-inactive' ? info(cpu, [cpu, external]) : info(external, [external])
+    const next = operation === 'remove-inactive' ? info(cpu, [cpu]) : info(operation === 'install' ? cpu : external, [cpu, external])
+    const refreshed = deferred()
+    const calls = []
+    let changing = false
+    const app = appStore(async (command, args) => {
+      if (command === 'runtime_info') return changing ? refreshed.promise : initial
+      if (command === 'start_runtime_install') return true
+      if (command === 'remove_external_runtime') return { wasActive: false }
+      if (command === 'get_env_info' || command === 'runtime_env_sizes') return { platform: 'win32' }
+      if (command === 'runtime_core_versions') {
+        const currentVersion = args.payload.versions.pymss
+        calls.push(currentVersion)
+        return { packages: { pymss: { currentVersion, latestVersion: '2.6.0' } } }
+      }
+      throw Error(command)
+    })
+    await app.checkRuntimeInfo()
+    const page = runtimePage(app)
+    t.after(() => { page.stop(); app.$dispose() })
+    await nextTick()
+    await pause()
+    assert.deepEqual(calls, [initial.pymssVersion])
+    calls.length = 0
+    changing = true
+    let removing
+    if (operation === 'remove-inactive') removing = app.removeExternalRuntime()
+    else {
+      const taskId = await app.installRuntime('cpu')
+      app.handleRuntimeEvent({ type: 'runtime_install_started', taskId, payload: { backend: 'cpu', logPath: 'install.log' } })
+      await nextTick()
+      await pause()
+      app.handleRuntimeEvent({ type: 'runtime_install_finished', taskId, payload: {
+        state: cpu, activated: operation === 'install',
+      } })
+    }
+    await pause()
+    const early = [...calls]
+    refreshed.resolve(next)
+    await removing
+    await pause()
+    await app.ensureRuntimeCoreVersions()
+    assert.deepEqual(early, [])
+    assert.deepEqual(calls, [next.pymssVersion])
+    assert.equal(app.runtimeCoreVersions.packages.pymss.currentVersion, next.pymssVersion)
+  })
+}
+
+for (const supported of [true, false]) {
+  test(`update button retries failed install detection and respects core support (${supported})`, async t => {
+    const versions = []
+    const cpu = { backend: 'cpu', pythonPath: 'C:/cpu/python.exe', pymssVersion: '2.6.0', coreUpdateSupported: supported }
+    let active = { backend: 'external', pythonPath: 'C:/external/python.exe', pymssVersion: '2.4.1' }
+    let reads = 0
+    const app = appStore(async (command, args) => {
+      if (command === 'runtime_info') {
+        reads++
+        if (!active) throw Error('query timed out')
+        return { platform: 'win32', ready: true, installedBackend: active.backend, installState: active, installedEnvironments: [active] }
+      }
+      if (command === 'start_runtime_install') return true
+      if (command === 'get_env_info' || command === 'runtime_env_sizes') return { platform: 'win32' }
+      if (command === 'runtime_core_versions') {
+        versions.push(args.payload.versions.pymss)
+        return { packages: {} }
+      }
+      throw Error(command)
+    })
+    await app.checkRuntimeInfo()
+    const page = runtimePage(app)
+    t.after(() => { page.stop(); app.$dispose() })
+    await nextTick()
+    await pause()
+    const taskId = await app.installRuntime('cpu')
+    active = null
+    app.handleRuntimeEvent({ type: 'runtime_install_finished', taskId, payload: { state: cpu, activated: true } })
+    await pause()
+    assert.match(app.runtimeInfoError, /timed out/)
+    page.activeSection.value = 'updates'
+    await nextTick()
+    const before = reads
+    versions.length = 0
+    active = cpu
+    const button = page.checkButton()
+    assert.equal(button.type, 'button')
+    assert.equal(button.props.disabled, false)
+    button.props.onClick()
+    await pause()
+    assert.equal(reads, before + 1)
+    assert.equal(app.runtimeInfoError, '')
+    assert.equal(page.checkTargets.value.core, supported)
+    assert.equal(page.checkButton().type === 'button', supported)
+    assert.deepEqual(versions, supported ? ['2.6.0'] : [])
+  })
+}
+
+for (const mode of ['repair', 'rollback']) {
+  test(`the runtime page waits for ${mode} to finish before comparing the active core`, async t => {
+    const versions = []
+    const cpu = { backend: 'cpu', pythonPath: 'C:/cpu/python.exe', pymssVersion: '2.6.0' }
+    const app = appStore(async (command, args) => {
+      if (command === 'runtime_info') return {
+        platform: 'win32', ready: true, installedBackend: 'cpu', installState: cpu, installedEnvironments: [cpu],
+      }
+      if (command === 'start_runtime_core_update') return true
+      if (command === 'runtime_core_versions') {
+        versions.push(args.payload.versions.pymss)
+        return { packages: {} }
+      }
+      if (command === 'get_env_info' || command === 'runtime_env_sizes') return { platform: 'win32' }
+      throw Error(command)
+    })
+    await app.checkRuntimeInfo()
+    const page = runtimePage(app)
+    t.after(() => { page.stop(); app.$dispose() })
+    await nextTick()
+    await pause()
+    versions.length = 0
+    const taskId = await app.updateRuntimeCore('cpu', 'auto', '', { mode })
+    app.handleRuntimeEvent({ type: 'runtime_core_update_started', taskId, payload: { mode, logPath: 'core.log' } })
+    await nextTick()
+    await pause()
+    const early = [...versions]
+    cpu.pymssVersion = '2.5.0'
+    app.handleRuntimeEvent({ type: 'runtime_core_update_finished', taskId, payload: { state: cpu } })
+    await pause()
+    assert.deepEqual(early, [])
+    assert.deepEqual(versions, ['2.5.0'])
+  })
+}
+
+for (const operation of ['register', 'activate']) {
+  test(`device discovery failure cannot keep the previous GPU after external ${operation}`, async () => {
+    const cpu = { backend: 'external', pythonPath: 'C:/cpu/python.exe', accelerators: [] }
+    let timeout = true
+    const app = appStore(async command => {
+      if (command === 'runtime_info') return {
+        platform: 'win32', ready: true, installedBackend: 'external', installState: cpu, installedEnvironments: [cpu],
+      }
+      if (command === 'start_external_runtime_install' || command === 'activate_runtime') return true
+      if (command === 'get_env_info') {
+        if (timeout) throw Error('device query timed out')
+        return { ...cpu, torchAvailable: true }
+      }
+      throw Error(command)
+    })
+    const settings = useSettingsStore()
+    settings.defaultDevice = 'cuda:1'
+    app.envInfo = { platform: 'win32', torchAvailable: true, accelerators: [accelerator('cuda')] }
+    try {
+      if (operation === 'register') {
+        const taskId = await app.installExternalRuntime(cpu.pythonPath, '')
+        app.handleRuntimeEvent({ type: 'external_runtime_installed', taskId, payload: { state: cpu } })
+        await pause()
+      } else await app.activateExternalRuntime()
+      assert.equal(app.externalRuntimeActive, true)
+      assert.match(app.envError, /timed out/)
+      assert.equal(app.envInfo, null)
+      assert.equal(settings.getRuntimeDeviceConfig(app.envInfo).device, 'auto')
+      assert.equal(settings.defaultDevice, 'cuda:1')
+      timeout = false
+      await app.checkEnv()
+      assert.equal(app.envInfo.pythonPath, cpu.pythonPath)
+      assert.equal(app.envError, null)
+    } finally {
+      settings.$dispose()
+      app.$dispose()
+    }
+  })
+}
+
+test('top-level detection validates the pending path and reports success only for a match', async t => {
+  const state = unconfirmedRegistration()
+  const { app, calls } = state
+  await state.prepare()
+  const page = runtimePage(app)
+  t.after(() => { page.stop(); app.$dispose() })
+  await nextTick()
+  await pause()
+  assert.match(app.runtimeInfoError, /query unavailable/)
+  assert.equal(page.checkTargets.value.core, false, 'the update button cannot bypass pending activation')
+  state.setInfo(state.external('A/python.exe'))
+  await page.detect()
+  assert.equal(app.externalRuntimeNeedsCheck, true)
+  assert.ok(!page.notifications.includes('settings.runtimeDetectSuccess'))
+  state.setInfo(state.external('B/python.exe'))
+  const start = calls.length
+  await page.detect()
+  assert.equal(app.externalRuntimeNeedsCheck, false)
+  assert.equal(app.externalRuntimeActive, true)
+  assert.equal(app.externalRuntimeStatus, 'idle', 'the dialog should not also announce install success')
+  assert.equal(page.notifications.at(-1), 'settings.runtimeDetectSuccess')
+  assert.equal(calls.slice(start).filter(([command]) => command === 'runtime_info').length, 1)
+  assert.equal(calls.filter(([command]) => command === 'start_external_runtime_install').length, 1)
+})
+
+function unconfirmedRegistration() {
+  const calls = []
+  const external = pythonPath => ({
+    platform: 'win32', ready: true, installedBackend: 'external',
+    installedEnvironments: [{ backend: 'external', pythonPath }],
+  })
+  let info = external('A/python.exe')
+  let startFailure = false
+  let wasActive = true
+  const app = appStore(async (command, args) => {
+    calls.push([command, args?.payload])
+    if (command === 'runtime_info') {
+      if (info instanceof Error) throw info
+      return info
+    }
+    if (command === 'start_external_runtime_install' && startFailure) throw Error('Cannot launch installer')
+    if (command === 'remove_external_runtime') return { wasActive }
+    if (command === 'get_env_info' || command === 'runtime_core_versions') return {}
+    if (command === 'start_external_runtime_install' || command === 'activate_runtime') return true
+    throw Error(command)
+  })
+  async function register(path) {
+    const taskId = await app.installExternalRuntime(path, '')
+    app.handleRuntimeEvent({ type: 'external_runtime_installed', taskId, payload: { state: { pythonPath: path } } })
+    await pause()
+    await pause()
+  }
+  return {
+    app, calls, external, register,
+    async prepare() {
+      await app.checkRuntimeInfo()
+      info = Error('query unavailable')
+      await register('B/python.exe')
+      assert.equal(app.externalRuntimeNeedsCheck, true)
+      assert.equal(app.externalRuntimeActive, false)
+    },
+    setInfo(value) { info = value },
+    failStart() { startFailure = true },
+    setActive(active) { wasActive = active },
+  }
+}
+
+for (const failure of ['start', 'error', 'task_cancelled']) {
+  test(`a replacement that fails at ${failure} keeps the previous registration available for verification`, async () => {
+    const state = unconfirmedRegistration()
+    const { app, calls } = state
+    await state.prepare()
+    const verificationError = app.externalRuntimeError
+    app.clearExternalRuntimeResult()
+    if (failure === 'start') {
+      state.failStart()
+      await assert.rejects(app.installExternalRuntime('C/python.exe', ''), /Cannot launch/)
+    } else {
+      const taskId = await app.installExternalRuntime('C/python.exe', '')
+      assert.equal(app.externalRuntimeActive, false)
+      app.handleRuntimeEvent({ type: failure, taskId, payload: { code: 'INSTALL_FAILED', message: 'Cannot install' } })
+      await pause()
+    }
+    assert.equal(app.externalRuntimeNeedsCheck, true)
+    assert.equal(app.externalRuntimeActive, false)
+    assert.equal(app.pendingExternalRuntime.pythonPath, 'B/python.exe')
+    assert.equal(app.externalRuntimeRequest.pythonPath, 'C/python.exe')
+    app.clearExternalRuntimeResult()
+    assert.equal(app.externalRuntimeRequest.pythonPath, 'B/python.exe')
+    assert.equal(app.externalRuntimeError, verificationError)
+    assert.equal(app.externalRuntimeStatus, 'error')
+    assert.equal(app.externalRuntimeActive, false)
+    assert.equal(app.externalRuntimeNeedsCheck, true)
+    state.setInfo(state.external('B/python.exe'))
+    await app.verifyExternalRuntime()
+    assert.equal(app.externalRuntimeStatus, 'success')
+    assert.equal(app.externalRuntimeActive, true)
+    assert.equal(app.externalRuntime.pythonPath, 'B/python.exe')
+    assert.equal(calls.filter(([command]) => command === 'start_external_runtime_install').length, 2)
+    app.$dispose()
+  })
+}
+
+test('a new registration replaces the pending target only after the worker commits', async () => {
+  const state = unconfirmedRegistration()
+  await state.prepare()
+  await state.register('C/python.exe')
+  assert.equal(state.app.pendingExternalRuntime.pythonPath, 'C/python.exe')
+  state.setInfo(state.external('B/python.exe'))
+  await state.app.verifyExternalRuntime()
+  assert.equal(state.app.externalRuntimeActive, false)
+  state.setInfo(state.external('C/python.exe'))
+  await state.app.verifyExternalRuntime()
+  assert.equal(state.app.externalRuntimeActive, true)
+  assert.equal(state.app.pendingExternalRuntime, null)
+  state.app.$dispose()
+})
+
+for (const remaining of ['none', 'single', 'multiple', 'offline', 'inactive']) {
+  test(`removing an unconfirmed registration uses the worker activation flag and fresh inventory: ${remaining}`, async () => {
+    const state = unconfirmedRegistration()
+    const { app, calls } = state
+    await state.prepare()
+    const cpu = { backend: 'cpu', pythonPath: 'cpu/python.exe', health: 'ready' }
+    const cuda = { backend: 'cuda', pythonPath: 'cuda/python.exe', health: 'ready' }
+    if (remaining === 'inactive') state.setActive(false)
+    if (remaining !== 'offline') state.setInfo({
+      platform: 'win32', ready: false,
+      installedEnvironments: remaining === 'none' ? [] : remaining === 'multiple' ? [cpu, cuda] : [cpu],
+    })
+    await app.removeExternalRuntime()
+    assert.equal(app.externalRuntimeNeedsCheck, false)
+    assert.equal(app.externalRuntimeActive, false)
+    assert.equal(app.externalRuntime, undefined)
+    assert.equal(app.externalRuntimeRequest, null)
+    const activated = calls.filter(([command]) => command === 'activate_runtime').map(([, payload]) => payload)
+    assert.deepEqual(activated, remaining === 'single' ? [{ backend: 'cpu', pythonPath: cpu.pythonPath, onlyIfNoActive: true }] : [])
+    app.$dispose()
+  })
+}
+
+test('switching away from an unconfirmed registration never compares the previous interpreter', async () => {
+  for (const unavailable of [true, false]) {
+    const state = unconfirmedRegistration()
+    const { app, calls } = state
+    await state.prepare()
+    if (!unavailable) state.setInfo({ platform: 'win32', ready: true, installedBackend: 'cpu', pymssVersion: '2.6.0' })
+    const activation = app.activateRuntime('cpu')
+    if (unavailable) await assert.rejects(activation, /query unavailable/)
+    else await activation
+    assert.equal(app.externalRuntimeActive, false)
+    assert.equal(app.externalRuntimeNeedsCheck, false)
+    const comparisons = calls.filter(([command]) => command === 'runtime_core_versions')
+    assert.deepEqual(comparisons.map(([, payload]) => payload.versions.pymss), unavailable ? [] : ['2.6.0'])
+    app.$dispose()
+  }
+})
+
+test('explicit managed activation supersedes an unconfirmed external registration', async () => {
+  const app = appStore(async command => {
+    if (command === 'activate_runtime' || command === 'start_external_runtime_install') return true
+    if (command === 'runtime_info') return { platform: 'win32', ready: true, installedBackend: 'cpu', installedEnvironments: [] }
+    if (command === 'get_env_info' || command === 'runtime_core_versions') return {}
+    throw Error(command)
+  })
+  const taskId = await app.installExternalRuntime('/opt/other/python', '')
+  app.handleRuntimeEvent({ type: 'external_runtime_installed', taskId, payload: {} })
+  await pause()
+  await pause()
+  assert.equal(app.externalRuntimeNeedsCheck, true)
+  await app.activateRuntime('cpu', {}, { refreshCoreVersions: false })
+  assert.equal(app.externalRuntimeNeedsCheck, false)
+  assert.equal(app.externalRuntimeStatus, 'idle')
 })
 
 test('a registration can be cancelled before activation and reports the cancellation', async () => {

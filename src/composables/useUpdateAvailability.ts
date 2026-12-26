@@ -5,7 +5,7 @@ import { activeRuntimeEnvironment, runtimeCoreSyncAvailable, runtimeCoreUpdateAv
 
 export function useUpdateAvailability(app: ReturnType<typeof useAppStore>, updates: ReturnType<typeof useUpdateStore>) {
   return computed(() => {
-    const env = activeRuntimeEnvironment(app.runtimeInfo)
+    const env = app.externalRuntimeNeedsCheck ? undefined : activeRuntimeEnvironment(app.runtimeInfo)
     const manifest = app.runtimeInfo?.manifestVersion
     const comparison = app.runtimeCoreVersions?.packages?.pymss
     const installed = env?.pymssVersion || env?.packageVersions?.pymss

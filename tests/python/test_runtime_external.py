@@ -481,6 +481,158 @@ class RegisteredRuntimeTests(unittest.TestCase):
         self.assertTrue(self.overlay.is_dir())
         self.assertFalse(list(external.overlay_root(self.envs).glob(".*.staging")))
 
+    def install_verified_candidate(self):
+        probe = {"pythonVersion": "3.12", "torchBackend": "cpu", "torchVersion": "2.7.1",
+                 "pipAvailable": True, "packageVersions": {}, "pymssGraphAvailable": True, "pymssVersion": "2.6.0"}
+        output = io.StringIO()
+
+        def pip(command, **kwargs):
+            if "--report" in command:
+                Path(command[command.index("--report") + 1]).write_text("{}", encoding="utf-8")
+            return mock.Mock(stdout=io.StringIO(), wait=lambda: 0)
+
+        with (
+            mock.patch.object(external, "_inspect", return_value=({}, probe, "")),
+            mock.patch.object(external, "_index_arguments", return_value=[]),
+            mock.patch.object(external, "_run_probe", return_value={}),
+            mock.patch.object(worker_bootstrap, "_resolved_overlay_requirements", return_value=["pymss"]),
+            mock.patch.object(worker_bootstrap, "_probe_python_runtime", return_value=probe),
+            mock.patch.object(worker_bootstrap, "_manifest_versions_are_satisfied", return_value=(True, [])),
+            mock.patch.object(worker_bootstrap, "_verify_runtime_audio"),
+            mock.patch.object(subprocess, "Popen", side_effect=pip),
+            redirect_stdout(output),
+        ):
+            status = external.cmd_install_external_runtime({"pythonPath": sys.executable})
+        return status, events(output)[-1]
+
+    def test_failed_switch_restores_external_registration_and_active_overlay(self):
+        registration = external.registration_path(self.envs)
+        for interpreter in (self.python, Path(sys.executable)):
+            with self.subTest(interpreter=interpreter):
+                self.register(pythonPath=str(interpreter))
+                self.activate(interpreter)
+                previous = registration.read_bytes()
+                pointer = self.active_file.read_bytes()
+                with mock.patch.object(worker_bootstrap, "_write_runtime_state", side_effect=PermissionError("pointer busy")):
+                    status, event = self.install_verified_candidate()
+                self.assertEqual(status, 1)
+                self.assertIn("pointer busy", event["payload"]["message"])
+                self.assertEqual(registration.read_bytes(), previous)
+                self.assertEqual(self.active_file.read_bytes(), pointer)
+                self.assertEqual(worker_bootstrap._read_runtime_state()["overlayPath"], str(self.overlay.resolve()))
+                self.assertEqual(list(self.overlay.parent.parent.iterdir()), [self.overlay.parent])
+
+    @unittest.skipUnless(os.name == "nt", "Windows read-only file replacement")
+    def test_read_only_active_file_keeps_previous_external_interpreter(self):
+        self.register()
+        self.activate()
+        self.active_file.chmod(0o444)
+        self.addCleanup(self.active_file.chmod, 0o666)
+        status, event = self.install_verified_candidate()
+        self.assertEqual(status, 1)
+        self.assertEqual(event["payload"]["code"], "EXTERNAL_RUNTIME_INSTALL_FAILED")
+        self.assertEqual(worker_bootstrap._read_runtime_state()["pythonPath"], str(self.python))
+        self.assertEqual(list(self.overlay.parent.parent.iterdir()), [self.overlay.parent])
+
+    def test_first_registration_failure_leaves_no_registration_or_new_overlay(self):
+        with mock.patch.object(worker_bootstrap, "_write_runtime_state", side_effect=PermissionError("pointer busy")):
+            status, _ = self.install_verified_candidate()
+        self.assertEqual(status, 1)
+        self.assertFalse(external.registration_path(self.envs).exists())
+        self.assertFalse(self.active_file.exists())
+        self.assertEqual(list(self.overlay.parent.parent.iterdir()), [self.overlay.parent])
+
+    def test_registration_write_failure_keeps_the_old_environment_and_cleans_the_candidate(self):
+        previous = self.register()
+        self.activate()
+        with mock.patch.object(worker_bootstrap, "_atomic_write_json", side_effect=PermissionError("registration busy")):
+            status, event = self.install_verified_candidate()
+        self.assertEqual(status, 1)
+        self.assertIn("registration busy", event["payload"]["message"])
+        self.assertEqual(external.read_registration(self.envs), previous)
+        self.assertEqual(worker_bootstrap._read_runtime_state()["overlayPath"], str(self.overlay.resolve()))
+        self.assertEqual(list(self.overlay.parent.parent.iterdir()), [self.overlay.parent])
+
+    def test_failed_registration_restore_keeps_both_overlays_and_reports_both_errors(self):
+        self.register()
+        self.activate()
+        with (
+            mock.patch.object(worker_bootstrap, "_write_runtime_state", side_effect=PermissionError("pointer busy")),
+            mock.patch.object(external, "_atomic_write_bytes", side_effect=PermissionError("restore denied")),
+        ):
+            status, event = self.install_verified_candidate()
+        self.assertEqual(status, 1)
+        self.assertIn("pointer busy", event["payload"]["message"])
+        self.assertIn("restore denied", event["payload"]["message"])
+        candidate = Path(external.read_registration(self.envs)["overlayPath"])
+        self.assertNotEqual(candidate, self.overlay)
+        self.assertTrue(candidate.is_dir())
+        self.assertTrue(self.overlay.is_dir())
+
+    def test_invalid_registration_can_be_replaced_or_restored_without_losing_its_contents(self):
+        self.register()
+        registration = external.registration_path(self.envs)
+        registration.write_text('{"incomplete":', encoding="utf-8")
+        with mock.patch.object(worker_bootstrap, "_write_runtime_state", side_effect=PermissionError("pointer busy")):
+            status, _ = self.install_verified_candidate()
+        self.assertEqual(status, 1)
+        self.assertEqual(registration.read_text(encoding="utf-8"), '{"incomplete":')
+        status, event = self.install_verified_candidate()
+        self.assertEqual((status, event["type"]), (0, "external_runtime_installed"))
+        self.assertEqual(external.read_registration(self.envs)["overlayPath"], worker_bootstrap._read_runtime_state()["overlayPath"])
+        self.assertFalse(self.overlay.exists())
+
+    def test_non_utf8_registration_is_restored_byte_for_byte_on_failure_and_can_be_replaced(self):
+        self.register()
+        registration = external.registration_path(self.envs)
+        original = b'{"broken":"\xff"}\r\n'
+        registration.write_bytes(original)
+        self.assertIsNone(external.read_registration(self.envs))
+        with mock.patch.object(worker_bootstrap, "_write_runtime_state", side_effect=PermissionError("pointer busy")):
+            status, event = self.install_verified_candidate()
+        self.assertEqual(status, 1)
+        self.assertIn("pointer busy", event["payload"]["message"])
+        self.assertEqual(registration.read_bytes(), original)
+        self.assertEqual(self.install_verified_candidate()[0], 0)
+        self.assertEqual(external.read_registration(self.envs)["pythonPath"], sys.executable)
+
+    def test_reregistering_the_same_python_keeps_only_a_known_registration_date(self):
+        for timestamp in (None, "2026-01-01T00:00:00Z"):
+            with self.subTest(timestamp=timestamp):
+                self.register(pythonPath=sys.executable, registeredAt=timestamp)
+                self.assertEqual(self.install_verified_candidate()[0], 0)
+                current = external.read_registration(self.envs)
+                self.assertEqual(current["registeredAt"], timestamp or current["updatedAt"])
+
+    def test_unreadable_previous_overlay_metadata_does_not_fail_a_committed_activation(self):
+        self.register()
+        self.activate()
+        stat = Path.stat
+
+        def deny_old_overlay(path, *args, **kwargs):
+            if path == self.overlay.parent and worker_bootstrap._read_runtime_state()["pythonPath"] == sys.executable:
+                raise PermissionError("previous overlay unavailable")
+            return stat(path, *args, **kwargs)
+
+        with mock.patch.object(Path, "stat", deny_old_overlay):
+            status, event = self.install_verified_candidate()
+        self.assertEqual((status, event["type"]), (0, "external_runtime_installed"))
+        current = worker_bootstrap._read_runtime_state()
+        self.assertEqual(current["pythonPath"], str(sys.executable))
+        self.assertEqual(current["overlayPath"], external.read_registration(self.envs)["overlayPath"])
+        self.assertIn("previous overlay unavailable", Path(event["payload"]["logPath"]).read_text(encoding="utf-8"))
+
+    def test_busy_previous_overlay_does_not_revert_the_new_registration(self):
+        self.register()
+        self.activate()
+        with mock.patch.object(external.shutil, "rmtree", side_effect=PermissionError("previous overlay busy")):
+            status, event = self.install_verified_candidate()
+        self.assertEqual((status, event["type"]), (0, "external_runtime_installed"))
+        current = worker_bootstrap._read_runtime_state()
+        self.assertEqual(current["pythonPath"], str(sys.executable))
+        self.assertEqual(current["overlayPath"], external.read_registration(self.envs)["overlayPath"])
+        self.assertIn("previous overlay busy", Path(event["payload"]["logPath"]).read_text(encoding="utf-8"))
+
     def test_activation_probes_the_overlay_with_the_recorded_environment(self):
         record = self.register()
         probed = {"pythonVersion": "3.11.9", "torchVersion": "2.4.0", "torchBackend": "cpu",

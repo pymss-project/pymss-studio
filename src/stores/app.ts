@@ -359,7 +359,11 @@ export const useAppStore = defineStore('app', () => {
   const externalRuntimeStage = ref('')
   const externalRuntimeMessage = ref('')
   const externalRuntimeError = ref<RuntimeOperationError | null>(null)
-  const externalRuntimeRequest = ref<{ pythonPath: string; initScript: string; targetPymssVersion?: string } | null>(null)
+  type ExternalRuntimeRequest = { pythonPath: string; initScript: string; targetPymssVersion?: string }
+  const externalRuntimeRequest = ref<ExternalRuntimeRequest | null>(null)
+  // A failed or cancelled replacement does not supersede the last committed registration.
+  const pendingExternalRuntime = ref<(ExternalRuntimeRequest & { logPath?: string; verificationError?: RuntimeOperationError }) | null>(null)
+  const externalRuntimeNeedsCheck = computed(() => pendingExternalRuntime.value !== null)
   const externalRuntimeProbes = ref(0)
   const externalRuntimeProbing = computed(() => externalRuntimeProbes.value > 0)
   const runtimeEnvSizes = ref<Record<string, number>>({})
@@ -748,9 +752,13 @@ export const useAppStore = defineStore('app', () => {
         return runtimeCoreVersions.value
       }
       const info = runtimeInfo.value
+      const active = activeRuntimeEnvironment(info)
       const result = await invoke<RuntimeCoreVersions>('runtime_core_versions', { payload: {
         channel,
-        versions: { pymss: info?.pymssVersion || info?.installState?.pymssVersion, 'pymss-core': info?.pymssCoreVersion || info?.installState?.pymssCoreVersion },
+        versions: {
+          pymss: info?.pymssVersion || info?.installState?.pymssVersion || active?.pymssVersion || active?.packageVersions?.pymss,
+          'pymss-core': info?.pymssCoreVersion || info?.installState?.pymssCoreVersion,
+        },
       } })
       if (request === runtimeVersionsRequest && channel === settings.updateChannel) runtimeCoreVersions.value = result
       return result
@@ -767,8 +775,13 @@ export const useAppStore = defineStore('app', () => {
     }
   }
 
-  const loadRuntimeCoreVersions = () => runtimeVersionsCache.read(queryRuntimeCoreVersions, true)
-  const ensureRuntimeCoreVersions = () => runtimeVersionsCache.read(queryRuntimeCoreVersions)
+  function readRuntimeCoreVersions(fresh: boolean) {
+    // A previous interpreter's comparison must not populate the cache during activation.
+    if (externalRuntimeStatus.value === 'running' || externalRuntimeNeedsCheck.value) return Promise.resolve(null)
+    return runtimeVersionsCache.read(queryRuntimeCoreVersions, fresh)
+  }
+  const loadRuntimeCoreVersions = () => readRuntimeCoreVersions(true)
+  const ensureRuntimeCoreVersions = () => readRuntimeCoreVersions(false)
   watch(() => settings.updateChannel, () => {
     runtimeVersionsRequest += 1
     runtimeVersionsCache.invalidate()
@@ -792,7 +805,9 @@ export const useAppStore = defineStore('app', () => {
     isTauriRuntime() && (runtimeManagementSupported.value || settings.developerMode),
   )
   const externalRuntime = computed(() => runtimeInfo.value?.installedEnvironments?.find(entry => entry.backend === 'external'))
-  const externalRuntimeActive = computed(() => String(runtimeInfo.value?.installedBackend || '') === 'external')
+  const externalRuntimeActive = computed(() =>
+    !externalRuntimeNeedsCheck.value && runtimeInfo.value?.installedBackend === 'external',
+  )
 
   async function discoverExternalRuntimes() {
     if (!externalRuntimeSupported.value || !runtimeIsWindows.value) return []
@@ -838,6 +853,42 @@ export const useAppStore = defineStore('app', () => {
     return taskId
   }
 
+  async function verifyExternalRuntime(options: { fromDetection?: boolean } = {}) {
+    const request = pendingExternalRuntime.value
+    if (!request || externalRuntimeTaskId.value) return
+    externalRuntimeRequest.value = request
+    externalRuntimeStatus.value = 'running'
+    externalRuntimeStage.value = ''
+    externalRuntimeMessage.value = ''
+    try {
+      const info = await checkRuntimeInfo()
+      if (externalRuntimeRequest.value !== request) return
+      const active = activeRuntimeEnvironment(info)
+      if (info?.ready !== true || active?.backend !== 'external' || active.health === 'broken'
+          || runtimePathKey(active.pythonPath) !== runtimePathKey(request.pythonPath)) {
+        throw new Error('The registered interpreter is not the active, ready external environment.')
+      }
+      // A manual detection reports its own outcome after the device check also completes.
+      if (options.fromDetection) resetExternalRuntimeResult()
+      else {
+        pendingExternalRuntime.value = null
+        externalRuntimeError.value = null
+        externalRuntimeStatus.value = 'success'
+      }
+      if (info.pymssVersion || info.installState?.pymssVersion || active.pymssVersion || active.packageVersions?.pymss) {
+        void ensureRuntimeCoreVersions().catch(error => studioLog.warn('Failed to check the external runtime version', error))
+      }
+    } catch (cause) {
+      if (externalRuntimeRequest.value !== request) return
+      externalRuntimeError.value = runtimeOperationError({
+        code: 'EXTERNAL_RUNTIME_ACTIVATION_UNCONFIRMED',
+        message: runtimeOperationError(cause).message,
+      })
+      request.verificationError = externalRuntimeError.value
+      externalRuntimeStatus.value = 'error'
+    }
+  }
+
   async function cancelExternalRuntimeInstall() {
     // Activation replaces the registration and the active pointer together and is not interrupted.
     if (!externalRuntimeTaskId.value || externalRuntimeStage.value === 'activate') return false
@@ -846,6 +897,20 @@ export const useAppStore = defineStore('app', () => {
 
   function clearExternalRuntimeResult() {
     if (externalRuntimeStatus.value === 'running') return
+    const pending = pendingExternalRuntime.value
+    if (!pending) return resetExternalRuntimeResult()
+    // Dismissing a failed replacement must restore the last committed interpreter's warning.
+    if (pending.verificationError && externalRuntimeRequest.value !== pending) {
+      externalRuntimeRequest.value = pending
+      externalRuntimeError.value = pending.verificationError
+      externalRuntimeStage.value = ''
+      externalRuntimeMessage.value = ''
+    }
+  }
+
+  function resetExternalRuntimeResult() {
+    pendingExternalRuntime.value = null
+    externalRuntimeRequest.value = null
     externalRuntimeStatus.value = 'idle'
     externalRuntimeStage.value = ''
     externalRuntimeMessage.value = ''
@@ -858,14 +923,20 @@ export const useAppStore = defineStore('app', () => {
 
   async function activateExternalRuntime() {
     await mutateRuntime(() => invoke('activate_runtime', { payload: { backend: 'external' } }))
+    envInfo.value = null
     runtimeGpuProbeReport.value = null
     await refreshAfterExternalRuntimeChange()
   }
 
   async function removeExternalRuntime() {
-    const wasActive = externalRuntimeActive.value
-    await mutateRuntime(() => invoke('remove_external_runtime'))
-    clearExternalRuntimeResult()
+    const { wasActive } = await mutateRuntime(() => invoke<{ wasActive: boolean }>('remove_external_runtime'))
+    // A failed refresh cannot be allowed to revive the removed interpreter or choose a stale fallback.
+    runtimeInfo.value = null
+    if (wasActive) {
+      runtimeCoreVersions.value = null
+      envInfo.value = null
+    }
+    resetExternalRuntimeResult()
     await refreshAfterExternalRuntimeChange()
     // As at startup, a single installed environment takes over; several remain an explicit choice.
     const candidate = wasActive && runtimeManagementSupported.value ? runtimeToActivate(runtimeInfo.value) : undefined
@@ -1086,9 +1157,16 @@ export const useAppStore = defineStore('app', () => {
       ...(options.onlyIfNoActive ? { onlyIfNoActive: true } : {}),
     }
     await mutateRuntime(() => invoke('activate_runtime', { payload }))
+    envInfo.value = null
+    if (externalRuntimeNeedsCheck.value && !options.onlyIfNoActive) {
+      runtimeInfo.value = null
+      resetExternalRuntimeResult()
+    }
     runtimeGpuProbeReport.value = null
-    const checks: Promise<unknown>[] = [checkRuntimeInfo(), checkEnv()]
-    if (options.refreshCoreVersions !== false) checks.push(loadRuntimeCoreVersions())
+    // Version comparison needs the newly activated interpreter's metadata.
+    const info = checkRuntimeInfo()
+    const checks: Promise<unknown>[] = [info, checkEnv()]
+    if (options.refreshCoreVersions !== false) checks.push(info.then(() => ensureRuntimeCoreVersions()))
     // Startup activation already preloads models after checking the active environment.
     if (!options.onlyIfNoActive) checks.push(refreshModelsAfterRuntimeChange())
     await Promise.all(checks)
@@ -1203,19 +1281,18 @@ export const useAppStore = defineStore('app', () => {
     if (externalRuntimeTaskId.value && taskId === externalRuntimeTaskId.value) {
       if (event.type === 'external_runtime_installed') {
         externalRuntimeTaskId.value = null
+        envInfo.value = null
         runtimeGpuProbeReport.value = null
         runtimeCoreVersions.value = null
-        // Success is reported once the environment list includes the registration.
-        const runtime = checkRuntimeInfo()
-        void runtime.catch(() => {}).finally(() => {
-          if (externalRuntimeStatus.value !== 'running' || externalRuntimeTaskId.value) return
-          externalRuntimeStatus.value = 'success'
-          externalRuntimeStage.value = ''
-          externalRuntimeMessage.value = ''
-        })
-        void Promise.allSettled([runtime, checkEnv(), refreshModelsAfterRuntimeChange()]).then(() => loadRuntimeCoreVersions()).catch((error) => {
-          studioLog.warn('Failed to refresh runtime details after registering an environment', error)
-        })
+        const request = externalRuntimeRequest.value
+        if (request) {
+          pendingExternalRuntime.value = {
+            ...request,
+            pythonPath: event.payload?.state?.pythonPath || request.pythonPath,
+            logPath: event.payload?.logPath,
+          }
+        }
+        void Promise.allSettled([verifyExternalRuntime(), checkEnv(), refreshModelsAfterRuntimeChange()])
       } else if (event.type === 'external_runtime_stage') {
         externalRuntimeStage.value = event.payload?.stage || ''
         externalRuntimeMessage.value = ''
@@ -1286,7 +1363,7 @@ export const useAppStore = defineStore('app', () => {
         void checkEnv().catch((error) => {
           studioLog.warn('Failed to refresh environment details after a core update', error)
         })
-        void checkRuntimeInfo().then(() => loadRuntimeCoreVersions()).catch((error) => {
+        void checkRuntimeInfo().then(() => ensureRuntimeCoreVersions()).catch((error) => {
           studioLog.warn('Failed to refresh runtime versions after a core update', error)
         })
         void refreshModelsAfterRuntimeChange()
@@ -1324,18 +1401,25 @@ export const useAppStore = defineStore('app', () => {
       runtimeInstallStatus.value = 'success'
       runtimeInstallActivationValidation.value = event.payload?.activationValidation || null
       runtimeInstallMessage.value = ''
+      // A newly installed interpreter may differ from the one in the last snapshot.
+      // A prepare-only install leaves that interpreter active.
+      invalidateRuntimeReads()
       if (event.payload?.activated !== false && (event.payload?.state || event.payload?.logPath)) {
+        if (externalRuntimeNeedsCheck.value) resetExternalRuntimeResult()
+        runtimeCoreVersions.value = null
+        envInfo.value = null
         runtimeInfo.value = {
-          ...(runtimeInfo.value || {}),
+          platform: runtimeInfo.value?.platform,
           installedBackend: event.payload?.state?.backend,
           installState: event.payload?.state,
           logPath: event.payload?.logPath,
         }
       }
-      void checkEnv()
-      void checkRuntimeInfo()
-      void loadRuntimeCoreVersions()
-      void import('@/stores/model').then(({ useModelStore }) => useModelStore().loadModels())
+      void Promise.allSettled([
+        checkRuntimeInfo().then(() => ensureRuntimeCoreVersions()),
+        checkEnv(),
+        refreshModelsAfterRuntimeChange(),
+      ])
     } else if (event?.type === 'runtime_install_started') {
       runtimeInstallStatus.value = 'installing'
       if (event.payload?.backend) runtimeInstallBackend.value = event.payload.backend
@@ -1402,8 +1486,8 @@ export const useAppStore = defineStore('app', () => {
     discardRuntimeCorePlan,
     externalRuntimeSupported, externalRuntime, externalRuntimeActive, discoverExternalRuntimes,
     externalRuntimeTaskId, externalRuntimeStatus, externalRuntimeStage, externalRuntimeMessage, externalRuntimeError,
-    externalRuntimeRequest, externalRuntimeProbing, probeExternalRuntime, installExternalRuntime, cancelExternalRuntimeInstall,
-    activateExternalRuntime, removeExternalRuntime, clearExternalRuntimeResult,
+    externalRuntimeRequest, pendingExternalRuntime, externalRuntimeProbing, probeExternalRuntime, installExternalRuntime, cancelExternalRuntimeInstall,
+    activateExternalRuntime, removeExternalRuntime, clearExternalRuntimeResult, externalRuntimeNeedsCheck, verifyExternalRuntime,
     runtimeEnvSizes,
     runtimeRollbackBytes,
     runtimeEnvSizesLoading,

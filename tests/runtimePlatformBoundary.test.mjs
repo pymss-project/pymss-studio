@@ -6,7 +6,7 @@ import ts from 'typescript'
 import * as byteFormats from '../src/utils/format.ts'
 import { useUpdateAvailability } from '../src/composables/useUpdateAvailability.ts'
 import { reactive, ref, watch } from 'vue'
-import { detectRuntimePlatform, runtimeInstallOptionsFromPlan, runtimeManifestStatus } from '../src/utils/runtime.ts'
+import { detectRuntimePlatform, isKnownRuntimeBackend, rocmStableDeviceIds, runtimeEnvironmentForBackend, runtimeInstallOptionsFromPlan, runtimeManifestStatus } from '../src/utils/runtime.ts'
 import { runtimeErrorSummary, runtimeOperationError } from '../src/utils/runtimeErrors.ts'
 
 function componentScript(file) {
@@ -34,6 +34,59 @@ function componentComputed(file, name, scope) {
 }
 
 const settingsFile = '../src/views/SettingsView.vue'
+
+test('pending external activation lets the user explicitly switch back to the last managed environment', async () => {
+  const env = { backend: 'cpu', pythonPath: 'managed/python.exe' }
+  const calls = []
+  const app = {
+    runtimeManagementSupported: true, externalRuntimeNeedsCheck: false,
+    runtimeInfo: { installedBackend: 'cpu', pythonPath: env.pythonPath, installedEnvironments: [env] },
+    activateRuntime: async (backend, options) => calls.push([backend, options.pythonPath]),
+    checkRuntimeInfo: async () => {}, loadRuntimeCoreVersions: async () => {},
+  }
+  const current = () => componentComputed(settingsFile, 'runtimeCurrentBackend', { app, isKnownRuntimeBackend })
+  assert.equal(current(), 'cpu')
+  app.externalRuntimeNeedsCheck = true
+  assert.equal(current(), null)
+  const activate = componentFunction(settingsFile, 'activateInstalledRuntime', {
+    app, runtimeCurrentBackend: ref(current()), runtimeBusy: ref(false), runtimeActivating: ref(null),
+    runtimeEnvironmentForBackend, rocmStableDeviceIds, runtimeBackendLabel: value => value, t: key => key,
+    confirmRuntimeAction: async () => true, message: { success() {}, error: assert.fail },
+  })
+  await activate({ backend: 'cpu', env })
+  assert.deepEqual(calls, [['cpu', env.pythonPath]])
+})
+
+test('unconfirmed registration offers re-selection and removal without inheriting an update version', async () => {
+  const dialog = '../src/components/ExternalRuntimeDialog.vue'
+  const source = readFileSync(new URL(dialog, import.meta.url), 'utf8')
+  const footer = source.slice(source.lastIndexOf('<template #footer>'))
+  const actions = footer.split('</template>').find(part => part.includes('@click="app.verifyExternalRuntime()"'))
+  assert.match(actions, /@click="backToSelect"/)
+  const settings = readFileSync(new URL(settingsFile, import.meta.url), 'utf8')
+  const pendingActions = settings.slice(settings.indexOf('class="runtime-env-card__actions"', settings.indexOf('data-runtime-backend="external"')))
+  assert.match(pendingActions.split('</div>')[0], /@click="removeExternalRuntime"/)
+  const installs = []
+  const app = {
+    externalRuntimeNeedsCheck: true, externalRuntimeStatus: 'error',
+    externalRuntime: { pythonPath: 'old' }, pendingExternalRuntime: { pythonPath: 'registered' },
+    externalRuntimeRequest: { pythonPath: 'registered', targetPymssVersion: '2.6.0' },
+    clearExternalRuntimeResult() {}, installExternalRuntime: async (...args) => installs.push(args),
+  }
+  const step = ref(2)
+  const scope = {
+    app, step, STEP_SELECT: 0, STEP_INSTALL: 2, probeRun: 0, probing: ref(false), blocked: ref(false),
+    pythonPath: ref('replacement'), requestedInitScript: ref(''), props: { mirror: 'auto', locale: 'en' },
+    probe: ref({ compatible: true, pythonPath: 'replacement' }),
+  }
+  componentFunction(dialog, 'backToSelect', scope)()
+  assert.equal(step.value, 0)
+  assert.equal(componentComputed(dialog, 'replacedPath', scope), 'registered')
+  step.value = 1
+  await componentFunction(dialog, 'install', scope)()
+  assert.equal(installs[0][0], 'replacement')
+  assert.equal(installs[0][4], undefined)
+})
 
 function proxyTestScope(invoke) {
   const t = key => key
@@ -257,6 +310,20 @@ function updateState(backend = 'cpu') {
   return { app, env, updates, availability: useUpdateAvailability(app, updates) }
 }
 
+test('pending registration hides a stale core update while keeping software updates available', () => {
+  for (const backend of ['cpu', 'external']) {
+    const { app, updates, availability } = updateState(backend)
+    app.externalRuntimeSupported = true
+    updates.hasUpdate = true
+    assert.equal(availability.value.core, true)
+    app.externalRuntimeNeedsCheck = true
+    assert.equal(availability.value.env, undefined)
+    assert.equal(availability.value.core, false)
+    assert.equal(availability.value.software, true)
+    assert.equal(availability.value.count, 1)
+  }
+})
+
 test('the overview requires a successful check of both installed versions', () => {
   const { app, env, updates, availability } = updateState()
   const scope = {
@@ -406,7 +473,7 @@ test('external core updates and retries keep the displayed release while depende
   app.externalRuntimeStatus = 'error'
   app.externalRuntimeRequest = { targetPymssVersion: requests[0][4] }
   const retry = componentFunction('../src/components/ExternalRuntimeDialog.vue', 'install', {
-    app, blocked: ref(false), step: ref(0), STEP_INSTALL: 2, pythonPath: ref(env.pythonPath),
+    app, blocked: ref(false), step: ref(2), STEP_INSTALL: 2, pythonPath: ref(env.pythonPath),
     requestedInitScript: ref(''), props: { mirror: 'pypi', locale: 'en' },
   })
   await retry()

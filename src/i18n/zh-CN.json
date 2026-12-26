@@ -1458,6 +1458,7 @@
     "runtimeSwitchTitle": "确认切换运行环境",
     "runtimeSwitchContent": "当前使用 {current} 环境。是否切换到已安装的 {target} 环境？",
     "externalRuntime": {
+      "updateScope": "更新外部环境会重新准备依赖覆盖层，不提供依赖计划预览和上一版切换功能。",
       "name": "已有 Python 环境",
       "section": "其他环境",
       "rowDesc": "使用已安装 PyTorch 的 Python 环境，适用于昇腾、摩尔线程、寒武纪等需要厂商版 PyTorch 的设备。",
@@ -1468,6 +1469,8 @@
       "cpuOnly": "未检测到可用加速设备",
       "brokenHint": "找不到该环境的解释器或 Studio 为其安装的依赖。请重新检测，或移除登记。",
       "recheck": "重新检测",
+      "reselect": "重新选择解释器",
+      "removeContentPending": "尚未确认当前使用的解释器。移除登记将删除 Studio 为该环境安装的依赖，保留原 Python 环境。如果该环境正在使用且仅有一个可用的托管环境，Studio 将自动切换到该环境。",
       "remove": "移除登记",
       "removeTitle": "移除已登记的环境",
       "removeContent": "Studio 将不再使用该环境，并删除为其安装的 pymss 依赖。环境本身的文件不会被修改。",
@@ -1561,6 +1564,7 @@
         "INCOMPATIBLE": "该环境不满足运行要求，请重新检测以查看具体原因。",
         "UNSUPPORTED": "当前平台不支持使用已有 Python 环境。",
         "INSTALL_FAILED": "依赖安装或验证失败，请查看技术详情或日志。",
+        "ACTIVATION_UNCONFIRMED": "环境已登记，但尚未确认当前使用的解释器。请重新检测。",
         "UNAVAILABLE": "该环境当前不可用。请确认解释器仍然存在，或重新检测。"
       },
       "checkDeviceAvailable": "{label} 可用",

@@ -25,6 +25,8 @@ from itertools import islice
 from pathlib import Path
 from typing import Any
 
+from worker_runtime_transactions import _atomic as _atomic_write_bytes
+
 EXTERNAL_BACKEND = "external"
 MINIMUM_PYTHON = (3, 11)
 MINIMUM_TORCH = "2.4"
@@ -82,8 +84,16 @@ def overlay_root(runtime_envs_dir: Path) -> Path:
 
 def read_registration(runtime_envs_dir: Path) -> dict[str, Any] | None:
     try:
-        data = json.loads(registration_path(runtime_envs_dir).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+        content = registration_path(runtime_envs_dir).read_bytes()
+    except OSError:
+        return None
+    return _parse_registration(content)
+
+
+def _parse_registration(content: bytes) -> dict[str, Any] | None:
+    try:
+        data = json.loads(content.decode("utf-8"))
+    except ValueError:
         return None
     if not isinstance(data, dict) or not isinstance(data.get("pythonPath"), str) or not data["pythonPath"]:
         return None
@@ -652,7 +662,7 @@ def _install_external_runtime(payload: dict[str, Any]) -> int:
     log_path = registration_path(root).with_name("pymss-runtime-install.log")
     log_path.parent.mkdir(parents=True, exist_ok=True)
     log_path.write_text(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] register external runtime\n", encoding="utf-8")
-    staging: Path | None = None
+    candidate: Path | None = None
 
     def append_log(stage: str, message: str) -> None:
         try:
@@ -728,10 +738,10 @@ def _install_external_runtime(payload: dict[str, Any]) -> int:
         for stale in overlays.glob(".*.staging"):
             shutil.rmtree(stale, ignore_errors=True)
         generation = f"{manifest.get('manifestVersion')}-{time.time_ns()}"
-        staging = overlays / f".{generation}.staging"
-        site_packages = staging / "site-packages"
+        candidate = overlays / f".{generation}.staging"
+        site_packages = candidate / "site-packages"
         site_packages.mkdir(parents=True)
-        constraints = staging / "constraints.txt"
+        constraints = candidate / "constraints.txt"
         constraints.write_text(
             accelerator_constraints(frozen) + "".join(f"{line}\n" for line in _series_constraints(base_versions)),
             encoding="utf-8",
@@ -746,7 +756,7 @@ def _install_external_runtime(payload: dict[str, Any]) -> int:
                               str(payload.get("locale") or "").strip().lower()),
             *(["--pre"] if payload.get("channel") == "prerelease" else []),
         ]
-        report_path = staging / "resolve-report.json"
+        report_path = candidate / "resolve-report.json"
         # Resolve against the environment itself; --target would ignore what it already provides.
         run_pip([*pip_command, "--dry-run", "--report", str(report_path), "--constraint", str(constraints), *requirements],
                 "resolve", pip_env)
@@ -777,11 +787,17 @@ def _install_external_runtime(payload: dict[str, Any]) -> int:
         verified = _run_probe(python_path, environment, site_packages, verifying=True)
 
         stage("activate")
+        record_path = registration_path(root)
+        try:
+            # Rollback must preserve the original bytes even if the registration cannot be decoded.
+            previous_bytes = record_path.read_bytes()
+        except FileNotFoundError:
+            previous_bytes = None
+        previous = _parse_registration(previous_bytes) if previous_bytes is not None else None
+        same_python = previous and bootstrap._same_path(previous["pythonPath"], python_path)
         final_generation = overlays / generation
-        staging.rename(final_generation)
-        staging = None
+        candidate = candidate.rename(final_generation)
         overlay_path = final_generation / "site-packages"
-        previous = read_registration(root) or {}
         now = _timestamp()
         facts = {
             "manifestVersion": manifest.get("manifestVersion"),
@@ -800,12 +816,11 @@ def _install_external_runtime(payload: dict[str, Any]) -> int:
             "initScript": str(init_script) if init_script else None,
             "environment": environment,
             "overlayPath": str(overlay_path),
-            "registeredAt": previous.get("registeredAt") if bootstrap._same_path(previous.get("pythonPath"), python_path) else now,
+            "registeredAt": (previous.get("registeredAt") or now) if same_python else now,
             "updatedAt": now,
             "accelerators": verified.get("accelerators") or [],
             **facts,
         }
-        bootstrap._atomic_write_json(registration_path(root), registration)
         active = {
             **facts,
             "backend": EXTERNAL_BACKEND,
@@ -814,11 +829,38 @@ def _install_external_runtime(payload: dict[str, Any]) -> int:
             "logPath": str(log_path),
             "activatedAt": now,
         }
-        bootstrap._write_runtime_state(active)
-        for entry in overlays.iterdir():
-            if entry.is_dir() and entry != final_generation:
-                # A worker started from the previous overlay may still hold files open on Windows.
-                shutil.rmtree(entry, ignore_errors=True)
+        # The runtime lock covers both writes. The active pointer commits the switch.
+        bootstrap._atomic_write_json(record_path, registration)
+        try:
+            bootstrap._write_runtime_state(active)
+        except OSError as activation_error:
+            try:
+                if previous_bytes is None:
+                    record_path.unlink(missing_ok=True)
+                else:
+                    _atomic_write_bytes(record_path, previous_bytes)
+            except OSError as restore_error:
+                candidate = None  # The registration may still refer to the new overlay.
+                raise RuntimeError(
+                    f"Activation failed: {activation_error}. Could not restore the previous registration: "
+                    f"{restore_error}. Recheck the Python environment."
+                ) from restore_error
+            raise
+        candidate = None
+        try:
+            previous_generations = list(overlays.iterdir())
+        except OSError as error:
+            append_log("warning", f"Could not list previous overlays: {error}")
+            previous_generations = []
+        for entry in previous_generations:
+            if entry == final_generation:
+                continue
+            try:
+                if entry.is_dir():
+                    shutil.rmtree(entry)
+            except OSError as error:
+                # A worker can still hold files in a previous overlay on Windows.
+                append_log("warning", f"Previous overlay cleanup deferred: {error}")
         append_log("complete", "External runtime registered")
         emit("external_runtime_installed", {
             "state": {**active, "source": EXTERNAL_BACKEND},
@@ -839,8 +881,8 @@ def _install_external_runtime(payload: dict[str, Any]) -> int:
         return emit_error("EXTERNAL_RUNTIME_INSTALL_FAILED", str(error), task_id=task_id, recoverable=True,
                           extra={"logPath": str(log_path)})
     finally:
-        if staging is not None and staging.is_dir():
-            shutil.rmtree(staging, ignore_errors=True)
+        if candidate is not None and candidate.is_dir():
+            shutil.rmtree(candidate, ignore_errors=True)
 
 
 def cmd_install_external_runtime(payload: dict[str, Any]) -> int:
