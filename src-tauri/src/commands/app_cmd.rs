@@ -1326,6 +1326,29 @@ pub struct OrphanedEditorProject {
     name: String,
 }
 
+// The manifest proves ownership on the next cleanup attempt if an audio file is busy.
+fn remove_owned_editor_project(directory: &Path) -> std::io::Result<()> {
+    for entry in std::fs::read_dir(directory)? {
+        let entry = entry?;
+        if entry.file_name() == "project.json" {
+            continue;
+        }
+        let kind = entry.file_type()?;
+        #[cfg(windows)]
+        if std::os::windows::fs::FileTypeExt::is_symlink_dir(&kind) {
+            std::fs::remove_dir(entry.path())?;
+            continue;
+        }
+        if kind.is_dir() {
+            std::fs::remove_dir_all(entry.path())?;
+        } else {
+            std::fs::remove_file(entry.path())?;
+        }
+    }
+    std::fs::remove_file(directory.join("project.json"))?;
+    std::fs::remove_dir(directory)
+}
+
 fn remove_editor_project_dirs(root: &Path, project_ids: &[String], task_ids: &[String]) -> EditorProjectCleanupResult {
     let mut result = EditorProjectCleanupResult::default();
     let task_ids: std::collections::HashSet<&str> = task_ids.iter().map(|task_id| task_id.trim()).filter(|task_id| !task_id.is_empty()).collect();
@@ -1365,7 +1388,7 @@ fn remove_editor_project_dirs(root: &Path, project_ids: &[String], task_ids: &[S
             result.failed_project_ids.push(project_id.clone());
             continue;
         }
-        match std::fs::remove_dir_all(project_dir) {
+        match remove_owned_editor_project(&project_dir) {
             Ok(()) => result.deleted_project_ids.push(project_id.clone()),
             Err(_) => result.failed_project_ids.push(project_id.clone()),
         }
@@ -4304,6 +4327,30 @@ mod tests {
         assert!(result.failed_project_ids.is_empty());
         assert!(!root.join(existing_id).exists());
         fs::remove_dir_all(&root).expect("remove editor cleanup test root");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn editor_project_cleanup_can_retry_after_a_recording_is_unlocked() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let project = root.path().join("edit_existing");
+        let manifest = project.join("project.json");
+        let recordings = project.join("recordings");
+        fs::create_dir_all(&recordings).unwrap();
+        let contents = r#"{"id":"edit_existing","sourceTaskId":"existing"}"#;
+        fs::write(&manifest, contents).unwrap();
+        let audio = recordings.join("take.wav");
+        fs::write(&audio, b"audio").unwrap();
+        let locked = OpenOptions::new().read(true).share_mode(0).open(&audio).unwrap();
+        let cleanup = || remove_editor_project_dirs(root.path(), &["edit_existing".into()], &["existing".into()]);
+
+        assert_eq!(cleanup().failed_project_ids, ["edit_existing"]);
+        assert_eq!(fs::read_to_string(&manifest).unwrap(), contents);
+        assert_eq!(orphaned_editor_projects(root.path(), &[]).unwrap()[0].project_id, "edit_existing");
+        drop(locked);
+        assert_eq!(cleanup().deleted_project_ids, ["edit_existing"]);
+        assert!(!project.exists());
     }
 
     #[test]
