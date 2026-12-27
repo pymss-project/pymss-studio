@@ -119,6 +119,137 @@ async function capture(t, failure, configure, { feedFirst = true, duringPlayback
   return { editor, recording, calls, projects, feed, captureErrors, inputs, interruptions, recover: () => { failure = null } }
 }
 
+function prepareAccompaniment(editor) {
+  editor.session.masterVolume = 1
+  Object.assign(editor.session.tracks[0], { role: 'stem', muted: false, solo: false })
+  editor.session.pluginChain = [{ id: 'slot', path: 'effect.vst3', pluginId: 'fx', format: 'vst3', bypassed: false }]
+}
+
+test('selecting the provisional track never leaves a dangling selection when undoing a take', async t => {
+  const { editor, recording } = await capture(t, null, prepareAccompaniment, {
+    duringPlayback: async editor => editor.selectTrack(editor.session.tracks[1].id, false),
+  })
+  const target = recording.targetTrackId.value
+  await recording.stopRecording()
+  editor.undo()
+  assert.equal(editor.selectedTrack?.id, target)
+  editor.undo()
+  assert.equal(editor.session.tracks.length, 1)
+  assert.equal(editor.selectedTrack?.id, 'track')
+  assert.equal(editor.selectedClipId, null)
+  editor.redo()
+  assert.equal(editor.selectedTrack?.id, target)
+  editor.redo()
+  assert.equal(editor.selectedTrack.clips.length, 1)
+})
+
+test('only editing a provisional track cannot clear redo when recording fails to start', async t => {
+  const { editor } = await capture(t, 'input-ended', editor => {
+    prepareAccompaniment(editor)
+    editor.selectTrack('track', false)
+    editor.toggleTrackFlag('track', 'muted')
+    editor.undo()
+  }, {
+    feedFirst: false,
+    duringPlayback: async editor => {
+      const temp = editor.session.tracks[1]
+      editor.selectTrack(temp.id, false)
+      editor.toggleTrackFlag(temp.id, 'solo')
+      editor.renameTrack(temp.id, 'Take')
+    },
+  })
+  assert.equal(editor.selectedTrack?.id, 'track')
+  assert.equal(editor.canUndo, false)
+  assert.equal(editor.canRedo, true)
+  editor.redo()
+  assert.equal(editor.selectedTrack.muted, true)
+  assert.equal(editor.session.tracks.length, 1)
+})
+
+test('mix edits made while a provisional track is selected restore the previous clip', async t => {
+  const { editor } = await capture(t, 'playback', editor => {
+    prepareAccompaniment(editor)
+    editor.session.sources.push({ id: 'source', path: 'mix.wav', role: 'stem', duration: 4, sampleRate: 48000, channels: 2 })
+    editor.session.tracks[0].sourceId = 'source'
+    editor.session.tracks[0].clips = ['one', 'two'].map((id, index) => ({
+      id, assetId: 'source', offset: index * 2, start: index * 2, duration: 2,
+    }))
+    editor.selectClip('track', 'two')
+  }, {
+    feedFirst: false,
+    duringPlayback: async editor => {
+      editor.selectTrack(editor.session.tracks[1].id, false)
+      editor.toggleTrackFlag('track', 'muted')
+    },
+  })
+  assert.equal(editor.selectedClipId, 'two')
+  editor.undo()
+  assert.equal(editor.selectedTrackId, 'track')
+  assert.equal(editor.selectedClipId, 'two')
+  assert.equal(editor.session.tracks[0].muted, false)
+})
+
+for (const [field, setter, initial] of [['volume', 'setTrackVolume', 1], ['pan', 'setTrackPan', 0]]) {
+  test(`dragging the provisional track's ${field} across startup restores its pre-drag value`, async t => {
+    const { editor, recording } = await capture(t, null, prepareAccompaniment, {
+      feedFirst: false,
+      duringPlayback: async editor => {
+        const temp = editor.session.tracks[1]
+        editor.selectTrack(temp.id, false)
+        editor.beginInteraction()
+        editor[setter](temp.id, 0.45)
+      },
+    })
+    editor[setter](recording.targetTrackId.value, 0.6)
+    editor.commitInteraction()
+    await recording.cancelRecording()
+    editor.undo()
+    assert.equal(editor.selectedTrack[field], initial)
+    editor.undo()
+    assert.equal(editor.selectedTrackId, 'track')
+    editor.redo()
+    assert.equal(editor.selectedTrack[field], initial)
+    editor.redo()
+    assert.equal(editor.selectedTrack[field], 0.6)
+  })
+}
+
+for (const save of [false, true]) {
+  test(`volume drag across recording start stays separate from track creation (${save ? 'save' : 'discard'})`, async t => {
+    const { editor, recording } = await capture(t, null, prepareAccompaniment, {
+      duringPlayback: async editor => {
+        editor.beginInteraction()
+        editor.setMasterVolume(0.45)
+      },
+    })
+    const target = recording.targetTrackId.value
+    editor.setMasterVolume(0.6)
+    editor.commitInteraction()
+    if (save) {
+      await recording.stopRecording()
+      editor.undo()
+    } else await recording.cancelRecording()
+    assert.equal(editor.session.masterVolume, 0.6)
+    editor.undo()
+    assert.equal(editor.session.masterVolume, 1)
+    assert.equal(editor.selectedTrack?.id, target)
+    assert.equal(editor.session.tracks.length, 2)
+    editor.undo()
+    assert.equal(editor.session.tracks.length, 1)
+    assert.equal(editor.session.masterVolume, 1)
+    assert.equal(editor.selectedTrack?.id, 'track')
+    assert.equal(editor.canUndo, false)
+    editor.redo()
+    assert.equal(editor.session.tracks.length, 2)
+    assert.equal(editor.session.masterVolume, 1)
+    editor.redo()
+    assert.equal(editor.session.masterVolume, 0.6)
+    if (save) editor.redo()
+    assert.equal(editor.session.tracks[1].clips.length, save ? 1 : 0)
+    assert.equal(editor.canRedo, false)
+  })
+}
+
 for (const failure of ['input-ended', 'playback']) {
   for (const existing of [false, true]) {
     test(`failed recording preparation (${failure}) preserves ${existing ? 'an existing recording' : 'the original non-recording'} track and history`, async t => {

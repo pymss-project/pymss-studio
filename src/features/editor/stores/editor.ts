@@ -66,6 +66,8 @@ type HistorySnapshot = {
   selectedClipId: string | null
 }
 
+type HistorySelection = Pick<HistorySnapshot, 'selectedTrackId' | 'selectedClipId'>
+
 type ScanAudioPathsResult = {
   files: string[]
   warnings: string[]
@@ -336,13 +338,13 @@ function cloneLegacyTrackEffects(effects: unknown): EditorTrack['effects'] {
     : undefined
 }
 
-function cloneTracks(tracks: EditorTrack[]) {
-  return tracks.map((track) => ({
+function cloneTrack(track: EditorTrack): EditorTrack {
+  return {
     ...track,
     effects: cloneLegacyTrackEffects(track.effects),
     pluginChain: clonePluginChain(track.pluginChain),
     clips: track.clips?.map((clip) => ({ ...clip })),
-  }))
+  }
 }
 
 function normalizeSource(source: Partial<EditorSource>): EditorSource {
@@ -745,9 +747,27 @@ export const useEditorStore = defineStore('editor', () => {
 
   // The playback graph includes a provisional recording track. Saves and unrelated
   // mixer edits must only see committed tracks until capture actually starts.
-  let preparingTrackId: string | null = null
+  let recordingPreparation: {
+    track: EditorTrack
+    previousSelection: HistorySelection
+    beforeDrag?: EditorTrack
+  } | null = null
+
   function committedTracks(tracks: EditorTrack[]) {
-    return cloneTracks(preparingTrackId ? tracks.filter(track => track.id !== preparingTrackId) : tracks)
+    const pendingId = recordingPreparation?.track.id
+    return (pendingId ? tracks.filter(track => track.id !== pendingId) : tracks).map(cloneTrack)
+  }
+
+  function committedSelection(): HistorySelection {
+    if (recordingPreparation && selectedTrackId.value === recordingPreparation.track.id) {
+      return recordingPreparation.previousSelection
+    }
+    return { selectedTrackId: selectedTrackId.value, selectedClipId: selectedClipId.value }
+  }
+
+  function restoreSelection(selection: HistorySelection) {
+    selectedTrackId.value = selection.selectedTrackId
+    selectedClipId.value = selectedTrack.value?.clips?.some(clip => clip.id === selection.selectedClipId) ? selection.selectedClipId : null
   }
 
   function toPersistedSession(project: EditorSession) {
@@ -776,8 +796,7 @@ export const useEditorStore = defineStore('editor', () => {
       masterPan: session.value.masterPan,
       masterLimiter: session.value.masterLimiter ? { ...session.value.masterLimiter } : undefined,
       pluginChain: clonePluginChain(session.value.pluginChain),
-      selectedTrackId: selectedTrackId.value,
-      selectedClipId: selectedClipId.value,
+      ...committedSelection(),
     }
   }
 
@@ -793,7 +812,7 @@ export const useEditorStore = defineStore('editor', () => {
       } else session.value.sources = sources.filter(source => source.id !== change.id)
     }
     // Relinking keeps the new source live when an earlier edit is undone or redone.
-    const tracks = cloneTracks(next.tracks)
+    const tracks = next.tracks.map(cloneTrack)
     const sources = sourceMap.value
     fitClipsToSources(tracks, id => sources.get(id)?.duration || undefined)
     session.value.tracks = tracks
@@ -801,8 +820,7 @@ export const useEditorStore = defineStore('editor', () => {
     session.value.masterPan = next.masterPan
     session.value.masterLimiter = next.masterLimiter ? { ...next.masterLimiter } : undefined
     session.value.pluginChain = clonePluginChain(next.pluginChain)
-    selectedTrackId.value = next.selectedTrackId
-    selectedClipId.value = selectedTrack.value?.clips?.some(clip => clip.id === next.selectedClipId) ? next.selectedClipId : null
+    restoreSelection(next)
   }
 
   function recordHistory(previous: HistorySnapshot) {
@@ -845,7 +863,10 @@ export const useEditorStore = defineStore('editor', () => {
 
   function beginInteraction() {
     if (!session.value) return
-    if (interactionDepth.value === 0) interactionStart = snapshot()
+    if (interactionDepth.value === 0) {
+      interactionStart = snapshot()
+      if (recordingPreparation) recordingPreparation.beforeDrag = cloneTrack(recordingPreparation.track)
+    }
     interactionDepth.value += 1
   }
 
@@ -1757,24 +1778,34 @@ export const useEditorStore = defineStore('editor', () => {
   function prepareRecordingTrack() {
     const project = session.value
     if (!project) throw new Error('Editor session is not loaded')
-    const previousSelection = selectedTrackId.value
+    const previousSelection = committedSelection()
     const track = newRecordingTrack(project.tracks)
-    preparingTrackId = track.id
+    recordingPreparation = { track, previousSelection }
     project.tracks.push(track)
     return {
       track,
       commit() {
-        pushHistory()
-        preparingTrackId = null
+        if (interactionStart) {
+          // Start the track's undo step before the drag, then keep it in the drag's baseline.
+          // Neither undo should restore a volume sampled halfway through the gesture.
+          recordHistory(interactionStart)
+          interactionStart = {
+            ...interactionStart,
+            tracks: [...interactionStart.tracks, recordingPreparation?.beforeDrag ?? cloneTrack(track)],
+            selectedTrackId: track.id,
+            selectedClipId: null,
+          }
+        } else pushHistory()
+        recordingPreparation = null
         selectTrack(track.id)
         scheduleSave()
       },
       cancel() {
-        preparingTrackId = null
+        recordingPreparation = null
         const index = project.tracks.indexOf(track)
         if (index < 0 || track.clips?.length || track.pluginChain?.length) return
         project.tracks.splice(index, 1)
-        if (project === session.value && selectedTrackId.value === track.id) selectTrack(previousSelection)
+        if (project === session.value && selectedTrackId.value === track.id) restoreSelection(previousSelection)
       },
     }
   }
@@ -2060,10 +2091,11 @@ export const useEditorStore = defineStore('editor', () => {
       return
     }
 
-    pushHistory()
+    const provisional = recordingPreparation?.track.id === trackId
+    if (!provisional) pushHistory()
     track.name = resolvedName
     track.autoName = false
-    scheduleSave()
+    if (!provisional) scheduleSave()
   }
 
   function localizeDefaultTrackNames() {
@@ -2078,9 +2110,10 @@ export const useEditorStore = defineStore('editor', () => {
   function toggleTrackFlag(trackId: string, flag: 'muted' | 'solo') {
     const track = session.value?.tracks.find((item) => item.id === trackId)
     if (!track) return
-    pushHistory()
+    const provisional = recordingPreparation?.track.id === trackId
+    if (!provisional) pushHistory()
     track[flag] = !track[flag]
-    scheduleSave()
+    if (!provisional) scheduleSave()
   }
 
   function setTrackVolume(trackId: string, value: number) {
