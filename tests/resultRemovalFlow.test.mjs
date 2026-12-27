@@ -93,6 +93,27 @@ test('a locked manifest can be rescanned after result removal without leaving th
   assert.equal(env.dialogs.at(-1).title, 'results.cleanupEditorProjectsTitle')
 })
 
+test('cleaning a different orphan does not hide the retry while a manifest remains locked', async () => {
+  const env = environment({ cleanupFailed: true })
+  env.open('handleRemoveResult')
+  await env.confirm()
+  const other = { projectId: 'edit_other', sourceTaskId: 'other', name: 'Other' }
+  let visible = [other]
+  env.state.editor.listOrphanedProjects = async () => visible
+  env.state.editor.deleteOrphanedProjects = async (_, confirmed) => {
+    assert.deepEqual({ ...confirmed }, { edit_other: 'other' })
+    visible = []
+    return { blockedProjectIds: [], failedProjectIds: [], deletedProjectIds: ['edit_other'] }
+  }
+  await env.open('handleCleanupOrphanedEditorProjects')
+  await env.dialogs.at(-1).onPositiveClick()
+  assert.equal(env.state.orphanedProjectsNeedScan.value, true)
+  visible = [{ projectId: 'edit_success', sourceTaskId: 'success', name: 'Unlocked' }]
+  await env.open('handleCleanupOrphanedEditorProjects')
+  assert.equal(env.dialogs.length, 3)
+  assert.equal(env.state.orphanedEditorProjects.value[0].projectId, 'edit_success')
+})
+
 for (const action of ['handleRemoveResult', 'handleRemoveSelected', 'handleClearResults']) {
   test(`${action} distinguishes empty directory failures from files and shared outputs`, async () => {
     for (const [failed, retained] of [[0, 0], [1, 0], [0, 1]]) {

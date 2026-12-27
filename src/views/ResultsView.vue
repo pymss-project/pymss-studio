@@ -181,9 +181,9 @@ async function cleanupLinkedEditorProjects(ids: string[]) {
   } catch (error) {
     studioLog.warn('Could not finish linked project cleanup', error)
   }
-  // Records have already been removed. Retry through the orphan list, not the original dialog.
+  // Keep manual scanning available until leaving the page. A locked manifest can be
+  // absent from several successful scans, even when other projects were cleaned.
   await refreshOrphanedEditorProjects(true)
-  // A locked manifest is skipped by the scan. Keep a way to retry once it is readable.
   orphanedProjectsNeedScan.value = true
   message.warning(t('results.removedProjectsPending'))
   return false
@@ -264,7 +264,6 @@ async function handleCleanupOrphanedEditorProjects() {
           return
         }
         const removedCount = result.deletedProjectIds.length
-        orphanedProjectsNeedScan.value = false
         await refreshOrphanedEditorProjects(true)
         message.success(t('results.cleanupEditorProjectsSuccess', { count: removedCount }))
       } catch {
