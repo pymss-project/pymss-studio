@@ -892,7 +892,7 @@
     "assetRemovedWithTracks": "Asset removed and {count} linked track(s) deleted",
     "assetLocalProtected": "Local assets come from the separation results directory and cannot be removed from the asset library.",
     "removeAssetConfirmTitle": "Remove asset",
-    "removeAssetConfirmContent": "Removing this asset will also delete {count} linked track(s). This cannot be undone. Continue?",
+    "removeAssetConfirmContent": "This asset is linked to {count} track(s). Removing it will also remove its clips and any tracks left empty. Continue?",
     "assetSearch": "Search audio assets",
     "tracks": "Tracks",
     "recordingStart": "Start recording",

@@ -89,6 +89,22 @@ test('orphan deletion sends only the confirmed project owners without enumeratin
   }])
 })
 
+test('removing an asset only removes tracks left empty and undo restores the mixed track', t => {
+  const { editor } = environment(t)
+  const source = editor.session.sources[0]
+  source.role = 'reference'
+  editor.session.sources.push({ ...source, id: 'other', path: 'other.wav' })
+  const mixed = editor.session.tracks[1]
+  mixed.clips.push({ ...mixed.clips[0], id: 'extra', assetId: 'other', start: 10 })
+  assert.equal(editor.removeSource(source.id).removedTracks, 1)
+  assert.deepEqual(editor.session.tracks.map(track => track.id), ['b'])
+  assert.equal(editor.session.tracks[0].sourceId, 'other')
+  assert.deepEqual(editor.session.tracks[0].clips.map(clip => clip.id), ['extra'])
+  editor.undo()
+  assert.ok(editor.sourceMap.has(source.id))
+  assert.deepEqual(editor.session.tracks.map(track => track.clips.map(clip => clip.id)), [['clip'], ['clip-b', 'extra']])
+})
+
 for (const role of ['reference', 'recording']) {
   test(`undoing removal restores the ${role} source and every linked clip`, async t => {
     const { editor, exports } = environment(t)

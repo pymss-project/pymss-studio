@@ -892,7 +892,7 @@
     "assetRemovedWithTracks": "资产已删除，并移除了 {count} 条对应音轨",
     "assetLocalProtected": "本地资产来自分离结果目录，无法从资产库中移除。",
     "removeAssetConfirmTitle": "移除资产",
-    "removeAssetConfirmContent": "移除该资产将同时清理 {count} 条关联音轨，此操作不可撤销。是否确认继续？",
+    "removeAssetConfirmContent": "该资产关联了 {count} 条音轨。移除资产会删除使用它的片段，并移除因此变空的音轨。是否继续？",
     "assetSearch": "搜索音频资产",
     "tracks": "音轨",
     "recordingStart": "开始录音",
