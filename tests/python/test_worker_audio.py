@@ -743,6 +743,27 @@ class WaveformPeakCacheTests(unittest.TestCase):
             self.assertEqual(cmd_waveform_peaks({'path': str(source), 'cacheDir': str(cache_dir), 'resolution': 80}), 0)
         return json.loads(output.getvalue().strip().splitlines()[-1])['payload']
 
+    def test_metadata_matches_the_waveform_stamp_for_same_length_replacements(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_value:
+            root = Path(temp_value)
+            source = root / 'song.wav'
+            sf.write(source, np.full(4410, 0.2, dtype=np.float32), 44100)
+            first = self._peaks(source, root / 'peaks')
+            with mock.patch.object(worker_audio, 'emit') as emit:
+                self.assertEqual(worker_audio.cmd_audio_metadata({'path': str(source)}), 0)
+                original = emit.call_args.args[1]
+                self.assertEqual(original['sourceSize'], first['sourceSize'])
+                self.assertEqual(original['sourceMtimeNs'], first['sourceMtimeNs'])
+                sf.write(source, np.full(4410, 0.8, dtype=np.float32), 44100)
+                older = first['sourceMtimeNs'] - 3600 * 10**9
+                os.utime(source, ns=(older, older))
+                self.assertEqual(worker_audio.cmd_audio_metadata({'path': str(source)}), 0)
+                changed = emit.call_args.args[1]
+                self.assertEqual(changed['duration'], original['duration'])
+                self.assertEqual(changed['sourceSize'], original['sourceSize'])
+                self.assertLess(changed['sourceMtimeNs'], original['sourceMtimeNs'])
+            self.assertEqual(changed['sourceMtimeNs'], self._peaks(source, root / 'peaks')['sourceMtimeNs'])
+
     def test_a_file_replaced_in_place_with_an_older_timestamp_is_measured_again(self) -> None:
         with tempfile.TemporaryDirectory() as temp_value:
             root = Path(temp_value)

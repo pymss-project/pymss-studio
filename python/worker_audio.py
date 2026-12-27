@@ -342,6 +342,11 @@ def _apply_stereo_pan(audio: Any, pan: float) -> Any:
     return output
 
 
+def _waveform_source_stamp(path: Path) -> dict[str, int]:
+    stat = path.stat()
+    return {"sourceSize": stat.st_size, "sourceMtimeNs": stat.st_mtime_ns}
+
+
 def cmd_audio_metadata(payload: dict[str, Any]) -> int:
     if isinstance(payload.get("paths"), list):
         emit("audio_metadata", _audio_tracks_by_path(payload["paths"]))
@@ -350,7 +355,8 @@ def cmd_audio_metadata(payload: dict[str, Any]) -> int:
     if not path:
         return emit_error("AUDIO_METADATA_FAILED", "Missing audio path")
     try:
-        emit("audio_metadata", _audio_metadata(Path(path)))
+        source = Path(path)
+        emit("audio_metadata", {**_audio_metadata(source), **_waveform_source_stamp(source)})
         return 0
     except Exception as exc:
         return emit_error("AUDIO_METADATA_FAILED", str(exc), traceback.format_exc())
@@ -458,8 +464,7 @@ def cmd_waveform_peaks(payload: dict[str, Any]) -> int:
     try:
         # A file replaced in place can keep an older modification time (copies preserve it),
         # so the cache must match the exact size and timestamp it was built from.
-        stat = path.stat()
-        fingerprint = {"sourceSize": stat.st_size, "sourceMtimeNs": stat.st_mtime_ns}
+        fingerprint = _waveform_source_stamp(path)
         cached = _read_cached_peaks(peaks_path)
         if cached and all(cached.get(key) == value for key, value in fingerprint.items()):
             channel_peaks = cached.get("channelPeaks") or []

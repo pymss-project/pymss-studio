@@ -413,6 +413,45 @@ test('a short reimport after removal preserves the undo snapshot and its source 
   restored()
 })
 
+for (const change of ['none', 'older', 'size', 'stereo-to-mono', 'legacy']) {
+  test(`opening an equal-length asset validates the waveform file stamp (${change})`, async t => {
+    const { editor } = environment(t)
+    const source = editor.session.sources[0]
+    const stereo = change === 'stereo-to-mono'
+    Object.assign(source, { peaksPath: 'keys.json', channels: stereo ? 2 : 1 })
+    const stamp = { sourceSize: 96044, sourceMtimeNs: 1734000000000000000 }
+    const previous = {
+      ...(change === 'legacy' ? {} : stamp), path: source.path, peaks: [0.125],
+      channelPeaks: stereo ? [[0.125], [0.1]] : [[0.125]],
+    }
+    t.mock.method(globalThis, 'fetch', async () => ({ ok: true, json: async () => previous }))
+    const metadata = { ...stamp, duration: 12, channels: 1, sampleRate: 48000 }
+    if (change === 'older' || stereo) metadata.sourceMtimeNs -= 3600e9
+    if (change === 'size') metadata.sourceSize++
+    const invoke = window.__TAURI_INTERNALS__.invoke
+    let generations = 0
+    window.__TAURI_INTERNALS__.invoke = async (command, args) => {
+      if (command === 'get_audio_metadata') return metadata
+      if (command === 'generate_waveform_peaks') {
+        generations++
+        return { ...metadata, peaksPath: 'keys.json', peaks: [0.75], channelPeaks: [[0.75]] }
+      }
+      return invoke(command, args)
+    }
+    await editor.saveProject()
+    await editor.loadProject('project')
+    await new Promise(resolve => setImmediate(resolve))
+    await editor.flushSave()
+    const current = editor.session.sources[0]
+    assert.equal(generations, change === 'none' ? 0 : 1)
+    assert.equal(current.channels, 1)
+    assert.equal(current.channelPeaks.length, 1)
+    assert.deepEqual(current.peaks, [change === 'none' ? 0.125 : 0.75])
+    assert.equal(editor.session.tracks[0].clips[0].duration, 6)
+    assert.equal('sourceMtimeNs' in current, false)
+  })
+}
+
 test('the first open after an external trim fits clips and fades before saving', async t => {
   const { editor } = environment(t)
   editor.session.sources[0].peaksPath = 'old-peaks.json'

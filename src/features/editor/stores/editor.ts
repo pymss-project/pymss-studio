@@ -106,7 +106,12 @@ type RelinkEditorSourcesResult = {
 
 type PickFileResult = string | null
 
-type AudioMetadata = {
+type WaveformSourceStamp = {
+  sourceSize?: number
+  sourceMtimeNs?: number
+}
+
+type AudioMetadata = WaveformSourceStamp & {
   path: string
   name: string
   duration: number
@@ -114,7 +119,7 @@ type AudioMetadata = {
   channels: number
 }
 
-type WaveformPeaks = {
+type WaveformPeaks = WaveformSourceStamp & {
   path: string
   peaksPath: string
   peaks: number[]
@@ -124,7 +129,7 @@ type WaveformPeaks = {
   channels: number
 }
 
-type LoadedWaveformPeaks = {
+type LoadedWaveformPeaks = WaveformSourceStamp & {
   peaks: number[]
   channelPeaks: number[][]
 }
@@ -387,12 +392,14 @@ async function loadPeaksFromCache(path?: string | null, sourcePath?: string | nu
   try {
     const response = await fetch(resolveAssetUrl(path))
     if (!response.ok) return null
-    const data = await response.json() as { path?: unknown, peaks?: unknown, channelPeaks?: unknown }
+    const data = await response.json() as WaveformSourceStamp & { path?: unknown, peaks?: unknown, channelPeaks?: unknown }
     if (sourcePath && typeof data.path === 'string' && normalizePathKey(data.path) !== normalizePathKey(sourcePath)) {
       return null
     }
     if (!Array.isArray(data.peaks)) return null
     return {
+      sourceSize: data.sourceSize,
+      sourceMtimeNs: data.sourceMtimeNs,
       peaks: data.peaks.map((value) => Number(value || 0)),
       channelPeaks: Array.isArray(data.channelPeaks)
         ? data.channelPeaks
@@ -591,6 +598,14 @@ export const useEditorStore = defineStore('editor', () => {
   let lastHistoryMerge: { key: string; time: number } | null = null
   // Reimport can reuse an ID while an older waveform request is still running.
   const pendingPeaks = new Map<EditorSource, Promise<EditorSource | null>>()
+  // Keep cache metadata out of project files and undo snapshots.
+  const waveformStamps = new WeakMap<EditorSource, WaveformSourceStamp>()
+
+  function applyWaveform(source: EditorSource, data: LoadedWaveformPeaks | WaveformPeaks) {
+    source.peaks = data.peaks?.length ? data.peaks : [-1]
+    source.channelPeaks = data.channelPeaks || []
+    waveformStamps.set(source, { sourceSize: data.sourceSize, sourceMtimeNs: data.sourceMtimeNs })
+  }
 
   function sourceAudioRevision(path: string) {
     return audioRevisionFor(session.value, path)
@@ -1362,6 +1377,7 @@ export const useEditorStore = defineStore('editor', () => {
   function clearReplacedAudio(source: EditorSource) {
     invalidateSourceAudio(source.path)
     pendingPeaks.delete(source)
+    waveformStamps.delete(source)
     source.peaksPath = null
     source.peaks = []
     source.channelPeaks = []
@@ -1385,16 +1401,6 @@ export const useEditorStore = defineStore('editor', () => {
       pendingPeaks.delete(source)
     }
     const isCurrent = sourceReadGuard(source)
-    if (!refresh) {
-      const cachedPeaks = await loadPeaksFromCache(source.peaksPath, source.path)
-      if (!isCurrent()) return source
-      if (cachedPeaks?.peaks.length && cachedPeaksMatchSource(source, cachedPeaks)) {
-        source.peaks = cachedPeaks.peaks
-        source.channelPeaks = cachedPeaks.channelPeaks
-        return source
-      }
-    }
-
     const pending = pendingPeaks.get(source)
     if (pending) return pending
     const projectId = session.value.id
@@ -1408,8 +1414,7 @@ export const useEditorStore = defineStore('editor', () => {
           },
         })
         if (!isCurrent() || rejectShortReplacement(source, result.duration)) return source
-        source.peaks = result.peaks?.length ? result.peaks : [-1]
-        source.channelPeaks = result.channelPeaks || []
+        applyWaveform(source, result)
         source.peaksPath = result.peaksPath
         updateSourceDuration(source, result.duration)
         source.sampleRate = Number(result.sampleRate || source.sampleRate)
@@ -1466,8 +1471,12 @@ export const useEditorStore = defineStore('editor', () => {
       source.missing = true
       return
     }
-    // Cached peaks may already have been loaded using the old project duration.
-    if (metadata.duration > 0 && Math.abs(metadata.duration - source.duration) * metadata.sampleRate >= 0.5) {
+    // A replacement can have the same duration and an older timestamp than the original.
+    const cached = waveformStamps.get(source)
+    const replaced = cached && metadata.sourceMtimeNs !== undefined && (
+      cached.sourceMtimeNs !== metadata.sourceMtimeNs || cached.sourceSize !== metadata.sourceSize
+    )
+    if (replaced || (metadata.duration > 0 && Math.abs(metadata.duration - source.duration) * metadata.sampleRate >= 0.5)) {
       clearReplacedAudio(source)
     }
     source.missing = false
@@ -1475,7 +1484,7 @@ export const useEditorStore = defineStore('editor', () => {
     updateSourceDuration(source, metadata.duration)
     source.sampleRate = Number(metadata.sampleRate || source.sampleRate)
     const peakChannels = source.channelPeaks?.filter(channel => channel.length).length || 0
-    source.channels = Math.max(Number(metadata.channels || 0), peakChannels, Number(source.channels || 0))
+    source.channels = Math.max(Number(metadata.channels || source.channels || 0), peakChannels)
   }
 
   async function hydrateSourceMetadataState(projectId = session.value?.id || '') {
@@ -1562,8 +1571,7 @@ export const useEditorStore = defineStore('editor', () => {
       const isCurrent = sourceReadGuard(source)
       const cachedPeaks = await loadPeaksFromCache(source.peaksPath, source.path)
       if (isCurrent() && cachedPeaks?.peaks.length && cachedPeaksMatchSource(source, cachedPeaks)) {
-        source.peaks = cachedPeaks.peaks
-        source.channelPeaks = cachedPeaks.channelPeaks
+        applyWaveform(source, cachedPeaks)
       }
     }))
   }
@@ -1989,9 +1997,8 @@ export const useEditorStore = defineStore('editor', () => {
         throw new Error(String(i18n.global.t('editor.assetRelinkTooShort')))
       }
       // Relinking can replace a file in place or reuse a path viewed in a previous session.
-      if (entry.path !== linked.path) invalidateSourceAudio(entry.path)
-      invalidateSourceAudio(linked.path)
-      pendingPeaks.delete(item)
+      if (entry.path !== linked.path) invalidateSourceAudio(linked.path)
+      clearReplacedAudio(item)
       Object.assign(item, {
         path: linked.path,
         missing: false,
@@ -2002,9 +2009,6 @@ export const useEditorStore = defineStore('editor', () => {
         duration: metadata.duration,
         sampleRate: metadata.sampleRate,
         channels: metadata.channels,
-        peaksPath: null,
-        peaks: [],
-        channelPeaks: [],
       })
       relinked++
       if (fitClipsToSource(project.tracks, item)) trimmed = true
