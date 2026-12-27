@@ -429,6 +429,74 @@ test('a short reimport after removal preserves the undo snapshot and its source 
   restored()
 })
 
+for (const [format, containerDuration] of [['mp3', 10.032], ['opus', 10.008645833333333]]) {
+  test(`reopening an unchanged ${format} keeps the decoded duration without rewriting the project`, async t => {
+    const { editor } = environment(t)
+    const duration = 480103 / 48000
+    const path = 'keys.' + format
+    const stamp = { sourceSize: 154321, sourceMtimeNs: 1734000000000000000 }
+    Object.assign(editor.session.sources[0], { path, duration, peaksPath: 'keys.json' })
+    t.mock.method(globalThis, 'fetch', async () => ({
+      ok: true, json: async () => ({ ...stamp, path, duration, peaks: [0.5] }),
+    }))
+    await editor.saveProject()
+    const invoke = window.__TAURI_INTERNALS__.invoke
+    const writes = []
+    window.__TAURI_INTERNALS__.invoke = async (command, args) => {
+      if (command === 'get_audio_metadata') {
+        return { ...stamp, path, name: 'Keys', duration: containerDuration, sampleRate: 48000, channels: 1 }
+      }
+      if (command === 'generate_waveform_peaks' || command === 'save_editor_project') writes.push(command)
+      return invoke(command, args)
+    }
+    for (let i = 0; i < 3; i++) {
+      await editor.loadProject('project')
+      await new Promise(resolve => setImmediate(resolve))
+      assert.equal(editor.session.sources[0].duration, duration)
+      assert.equal(editor.sourceAudioRevision(path), 0)
+    }
+    assert.deepEqual(writes, [])
+    await editor.ensureSourceByPath(path)
+    assert.equal(editor.canUndo, false)
+    assert.equal(editor.session.sources[0].duration, duration)
+  })
+}
+
+test('a failed replacement waveform never displays old peaks and can be regenerated', async t => {
+  const { editor } = environment(t)
+  const source = editor.session.sources[0]
+  const metadata = { duration: 12, sampleRate: 48000, channels: 1, sourceSize: 123456, sourceMtimeNs: 2000000000 }
+  const invoke = window.__TAURI_INTERNALS__.invoke
+  const replacement = Promise.withResolvers()
+  let reads = 0
+  window.__TAURI_INTERNALS__.invoke = async (command, args) => {
+    if (command === 'get_audio_metadata') return metadata
+    if (command === 'generate_waveform_peaks') {
+      reads++
+      if (reads === 2) return replacement.promise
+      const peak = reads === 1 ? 0.125 : 0.75
+      return { ...metadata, peaksPath: 'keys.json', peaks: [peak], channelPeaks: [[peak]] }
+    }
+    return invoke(command, args)
+  }
+  await editor.ensurePeaks(source.id)
+  assert.deepEqual(source.peaks, [0.125])
+  metadata.sourceMtimeNs -= 1000000000
+  await editor.ensureSourceByPath(source.path)
+  assert.deepEqual(source.peaks, [])
+  assert.deepEqual(source.channelPeaks, [])
+  assert.equal(source.peaksPath, null)
+  replacement.reject(new Error('WAVEFORM_PEAKS_FAILED'))
+  await new Promise(resolve => setImmediate(resolve))
+  assert.deepEqual(source.peaks, [-1])
+  assert.equal(source.missing, false)
+  assert.equal(reads, 2)
+  await editor.ensurePeaks(source.id)
+  assert.deepEqual(source.peaks, [0.75])
+  assert.deepEqual(source.channelPeaks, [[0.75]])
+  assert.equal(reads, 3)
+})
+
 for (const change of ['none', 'older', 'size', 'stereo-to-mono', 'legacy']) {
   test(`opening an equal-length asset validates the waveform file stamp (${change})`, async t => {
     const { editor } = environment(t)

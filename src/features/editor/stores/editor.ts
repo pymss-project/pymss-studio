@@ -129,7 +129,9 @@ type WaveformPeaks = WaveformSourceStamp & {
   channels: number
 }
 
-type LoadedWaveformPeaks = WaveformSourceStamp & {
+type WaveformInfo = WaveformSourceStamp & { duration?: number }
+
+type LoadedWaveformPeaks = WaveformInfo & {
   peaks: number[]
   channelPeaks: number[][]
 }
@@ -392,7 +394,7 @@ async function loadPeaksFromCache(path?: string | null, sourcePath?: string | nu
   try {
     const response = await fetch(resolveAssetUrl(path))
     if (!response.ok) return null
-    const data = await response.json() as WaveformSourceStamp & { path?: unknown, peaks?: unknown, channelPeaks?: unknown }
+    const data = await response.json() as WaveformInfo & { path?: unknown, peaks?: unknown, channelPeaks?: unknown }
     if (sourcePath && typeof data.path === 'string' && normalizePathKey(data.path) !== normalizePathKey(sourcePath)) {
       return null
     }
@@ -400,6 +402,7 @@ async function loadPeaksFromCache(path?: string | null, sourcePath?: string | nu
     return {
       sourceSize: data.sourceSize,
       sourceMtimeNs: data.sourceMtimeNs,
+      duration: data.duration,
       peaks: data.peaks.map((value) => Number(value || 0)),
       channelPeaks: Array.isArray(data.channelPeaks)
         ? data.channelPeaks
@@ -599,12 +602,21 @@ export const useEditorStore = defineStore('editor', () => {
   // Reimport can reuse an ID while an older waveform request is still running.
   const pendingPeaks = new Map<EditorSource, Promise<EditorSource | null>>()
   // Keep cache metadata out of project files and undo snapshots.
-  const waveformStamps = new WeakMap<EditorSource, WaveformSourceStamp>()
+  const waveformInfo = new WeakMap<EditorSource, WaveformInfo>()
+
+  // MP3 and Opus container durations can include padding beyond the decoded frames.
+  // Reuse the measured duration only for the file that produced these peaks.
+  function currentWaveform(source: EditorSource, metadata: AudioMetadata) {
+    const info = waveformInfo.get(source)
+    return info && metadata.sourceSize !== undefined && metadata.sourceMtimeNs !== undefined
+      && info.sourceSize === metadata.sourceSize && info.sourceMtimeNs === metadata.sourceMtimeNs
+      ? info : undefined
+  }
 
   function applyWaveform(source: EditorSource, data: LoadedWaveformPeaks | WaveformPeaks) {
     source.peaks = data.peaks?.length ? data.peaks : [-1]
     source.channelPeaks = data.channelPeaks || []
-    waveformStamps.set(source, { sourceSize: data.sourceSize, sourceMtimeNs: data.sourceMtimeNs })
+    waveformInfo.set(source, { sourceSize: data.sourceSize, sourceMtimeNs: data.sourceMtimeNs, duration: data.duration })
   }
 
   function sourceAudioRevision(path: string) {
@@ -1377,7 +1389,7 @@ export const useEditorStore = defineStore('editor', () => {
   function clearReplacedAudio(source: EditorSource) {
     invalidateSourceAudio(source.path)
     pendingPeaks.delete(source)
-    waveformStamps.delete(source)
+    waveformInfo.delete(source)
     source.peaksPath = null
     source.peaks = []
     source.channelPeaks = []
@@ -1396,10 +1408,7 @@ export const useEditorStore = defineStore('editor', () => {
     const source = session.value.sources.find((item) => item.id === sourceId)
     if (!source || source.missing || (!refresh && hasRenderablePeaks(source))) return source || null
 
-    if (refresh) {
-      invalidateSourceAudio(source.path)
-      pendingPeaks.delete(source)
-    }
+    if (refresh) clearReplacedAudio(source)
     const isCurrent = sourceReadGuard(source)
     const pending = pendingPeaks.get(source)
     if (pending) return pending
@@ -1421,6 +1430,7 @@ export const useEditorStore = defineStore('editor', () => {
         source.channels = Number(result.channels || source.channels)
         return source
       } catch {
+        if (isCurrent()) source.peaks = [-1]
         return source
       }
     })().finally(() => {
@@ -1467,21 +1477,20 @@ export const useEditorStore = defineStore('editor', () => {
   }
 
   function applySourceMetadata(source: EditorSource, metadata: AudioMetadata | null) {
-    if (!metadata || rejectShortReplacement(source, metadata.duration)) {
+    if (!metadata) {
       source.missing = true
       return
     }
-    // A replacement can have the same duration and an older timestamp than the original.
-    const cached = waveformStamps.get(source)
-    const replaced = cached && metadata.sourceMtimeNs !== undefined && (
-      cached.sourceMtimeNs !== metadata.sourceMtimeNs || cached.sourceSize !== metadata.sourceSize
-    )
-    if (replaced || (metadata.duration > 0 && Math.abs(metadata.duration - source.duration) * metadata.sampleRate >= 0.5)) {
-      clearReplacedAudio(source)
-    }
+    const current = currentWaveform(source, metadata)
+    const duration = current?.duration || metadata.duration
+    if (rejectShortReplacement(source, duration)) return
+    if (!current && (
+      (waveformInfo.has(source) && metadata.sourceMtimeNs !== undefined)
+      || (duration > 0 && Math.abs(duration - source.duration) * metadata.sampleRate >= 0.5)
+    )) clearReplacedAudio(source)
     source.missing = false
     source.name = metadata.name || source.name
-    updateSourceDuration(source, metadata.duration)
+    updateSourceDuration(source, duration)
     source.sampleRate = Number(metadata.sampleRate || source.sampleRate)
     const peakChannels = source.channelPeaks?.filter(channel => channel.length).length || 0
     source.channels = Math.max(Number(metadata.channels || source.channels || 0), peakChannels)
@@ -1616,7 +1625,8 @@ export const useEditorStore = defineStore('editor', () => {
     if (!hasUsableAudioMetadata(metadata)) throw new Error(String(i18n.global.t('editor.assetMetadataInvalid')))
     if (existing) {
       // The file at this path may have been replaced since the asset was first imported.
-      const duration = Number(metadata.duration)
+      const current = currentWaveform(existing, metadata)
+      const duration = Number(current?.duration || metadata.duration)
       if (rejectShortReplacement(existing, duration)) {
         scheduleSave()
         throw new Error(String(i18n.global.t('editor.assetReimportTooShort')))
@@ -1634,7 +1644,8 @@ export const useEditorStore = defineStore('editor', () => {
         scheduleSave()
       }
       existing.missing = false
-      ensurePeaksInBackground(existing.id, { refresh: true })
+      if (current && hasRenderablePeaks(existing)) invalidateSourceAudio(existing.path)
+      else ensurePeaksInBackground(existing.id, { refresh: true })
       return existing
     }
     const concurrentSource = targetSession.sources.find((source) => normalizePathKey(source.path) === normalized)

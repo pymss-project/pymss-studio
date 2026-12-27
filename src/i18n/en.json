@@ -831,6 +831,7 @@
     "removeTrack": "Remove Track",
     "removeLockedTrackConfirm": "Removing “{name}” will also remove its locked clips from the timeline.",
     "laneNoAudio": "Audio not ready yet",
+    "laneWaveformUnavailable": "Waveform unavailable",
     "laneAudioOffline": "Offline asset",
     "trackParams": "Track Parameters",
     "trackVolume": "Track Volume",

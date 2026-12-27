@@ -831,6 +831,7 @@
     "removeTrack": "删除音轨",
     "removeLockedTrackConfirm": "删除「{name}」会同时移除时间线中该音轨的锁定片段。",
     "laneNoAudio": "音频尚未就绪",
+    "laneWaveformUnavailable": "波形暂不可用",
     "laneAudioOffline": "素材脱机",
     "trackParams": "音轨参数",
     "trackVolume": "音轨音量",

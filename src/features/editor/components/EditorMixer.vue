@@ -1213,8 +1213,15 @@ defineExpose({
                   <span v-if="clipWaveWidth(clip) >= 96">{{ sourceForClip(clip)?.name || track.name }}</span>
                 </div>
                 <div class="track-wave__content">
+                  <div v-if="sourceForClip(clip)?.missing" class="track-wave__offline">
+                    <strong>{{ t('editor.laneAudioOffline') }}</strong>
+                    <span>{{ t('editor.assetMissingHint') }}</span>
+                  </div>
+                  <div v-else-if="sourceForClip(clip)?.peaks?.[0] === -1" class="track-wave__empty">
+                    {{ t('editor.laneWaveformUnavailable') }}
+                  </div>
                   <EditorWaveform
-                    v-if="sourceForClip(clip) && !sourceForClip(clip)?.missing"
+                    v-else-if="sourceForClip(clip)"
                     :peaks="sourceForClip(clip)?.peaks || []"
                     :channel-peaks="sourceForClip(clip)?.channelPeaks || []"
                     :channels="sourceForClip(clip)?.channels || 1"
@@ -1228,10 +1235,6 @@ defineExpose({
                     :color="clipColor(clip, track)"
                     :source-path="sourceForClip(clip)?.path"
                   />
-                  <div v-else-if="sourceForClip(clip)?.missing" class="track-wave__offline">
-                    <strong>{{ t('editor.laneAudioOffline') }}</strong>
-                    <span>{{ t('editor.assetMissingHint') }}</span>
-                  </div>
                   <div v-else class="track-wave__empty">{{ t('editor.laneNoAudio') }}</div>
                 </div>
                 <button
