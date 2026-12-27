@@ -584,7 +584,7 @@ def _run_process(
             "no matching distribution found", "could not find a version that satisfies",
             "http error", "server error", "temporary failure in name resolution", "getaddrinfo failed",
             "sslerror", "ssl:", "proxyerror", "connection reset", "remotedisconnected",
-            "connection broken: incompleteread",
+            "connection broken: incompleteread", "error: incomplete-download",
         )) and not any(reason in output for reason in (
             "permission denied", "access is denied", "no space left", "disk full",
             "resolutionimpossible", "conflicting dependencies", "winerror 112",

@@ -412,6 +412,9 @@ class OptionalRuntimePackageTests(unittest.TestCase):
         cases = [
             ("Connection timed out", 2), ("No matching distribution found for funasr", 2),
             ("ProtocolError('Connection broken: IncompleteRead(129 bytes read, 2048 more expected)')", 2),
+            ("error: incomplete-download\nDownload failed because not enough bytes were received." + notices, 2),
+            ("error: incomplete-download\n[Errno 28] No space left on device", 1),
+            ("error: incomplete-download\n[WinError 5] 拒绝访问。", 1),
             ("Connection broken: IncompleteRead(100 bytes read)\n[Errno 28] No space left on device", 1),
             ("[Errno 28] No space left on device", 1), ("Permission denied", 1),
             ("ResolutionImpossible: conflicting dependencies", 1),
