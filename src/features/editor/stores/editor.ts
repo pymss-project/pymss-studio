@@ -1258,7 +1258,7 @@ export const useEditorStore = defineStore('editor', () => {
     })
   }
 
-  async function deleteOrphanedProjects(activeTaskIds: string[]) {
+  async function deleteOrphanedProjects(activeTaskIds: string[], confirmedProjects: Record<string, string>) {
     const emptyResult = (): EditorProjectCleanupResult => ({
       deletedProjectIds: [],
       missingProjectIds: [],
@@ -1266,8 +1266,7 @@ export const useEditorStore = defineStore('editor', () => {
       failedProjectIds: [],
     })
     if (!isTauriRuntime()) return emptyResult()
-    const orphanedProjects = await listOrphanedProjects(activeTaskIds)
-    const projectIds = orphanedProjects.map(project => project.projectId)
+    const projectIds = Object.keys(confirmedProjects)
     if (!projectIds.length) return emptyResult()
     await drainPendingSaves()
     projectIds.forEach((projectId) => {
@@ -1276,6 +1275,7 @@ export const useEditorStore = defineStore('editor', () => {
     })
     try {
       const result = await invoke<EditorProjectCleanupResult>('delete_orphaned_editor_projects', {
+        confirmedProjects,
         activeTaskIds: [...new Set(activeTaskIds.map(id => id.trim()).filter(Boolean))],
       })
       const removedProjectIds = new Set([

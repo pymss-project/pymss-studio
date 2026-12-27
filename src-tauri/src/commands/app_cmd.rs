@@ -1363,8 +1363,16 @@ fn remove_owned_editor_project(directory: &Path) -> std::io::Result<()> {
 }
 
 fn remove_editor_project_dirs(root: &Path, project_ids: &[String], task_ids: &[String]) -> EditorProjectCleanupResult {
-    let mut result = EditorProjectCleanupResult::default();
     let task_ids: std::collections::HashSet<&str> = task_ids.iter().map(|task_id| task_id.trim()).filter(|task_id| !task_id.is_empty()).collect();
+    remove_matching_editor_projects(root, project_ids, |_, owner| task_ids.contains(owner))
+}
+
+fn remove_matching_editor_projects(
+    root: &Path,
+    project_ids: &[String],
+    matches_owner: impl Fn(&str, &str) -> bool,
+) -> EditorProjectCleanupResult {
+    let mut result = EditorProjectCleanupResult::default();
     for project_id in project_ids {
         if validate_editor_project_id(project_id).is_err() {
             result.failed_project_ids.push(project_id.clone());
@@ -1391,7 +1399,7 @@ fn remove_editor_project_dirs(root: &Path, project_ids: &[String], task_ids: &[S
         let owned = project.as_ref().is_some_and(|project| {
             project.get("id").and_then(Value::as_str) == Some(project_id.as_str())
                 && project.get("sourceTaskId").and_then(Value::as_str)
-                    .is_some_and(|task_id| !task_id.is_empty() && task_ids.contains(task_id))
+                    .is_some_and(|task_id| !task_id.is_empty() && matches_owner(project_id, task_id))
         });
         if !owned {
             result.failed_project_ids.push(project_id.clone());
@@ -2127,23 +2135,41 @@ pub async fn list_orphaned_editor_projects(
     orphaned_editor_projects(&root, &active_task_ids)
 }
 
+// A previously unreadable manifest may become visible after the confirmation dialog opens.
+// Limit deletion to the confirmed (project, task) pairs, then check each manifest at removal.
+fn remove_confirmed_orphaned_projects(
+    root: &Path,
+    confirmed: &std::collections::HashMap<String, String>,
+    active_task_ids: &[String],
+    open_projects: impl FnOnce(&[String]) -> Vec<String>,
+) -> EditorProjectCleanupResult {
+    let active: std::collections::HashSet<_> = active_task_ids.iter().map(|id| id.trim()).collect();
+    let project_ids: Vec<_> = confirmed.iter()
+        .filter(|(_, owner)| !active.contains(owner.as_str()))
+        .map(|(id, _)| id.clone())
+        .collect();
+    let blocked_project_ids = open_projects(&project_ids);
+    if !blocked_project_ids.is_empty() {
+        return EditorProjectCleanupResult {
+            blocked_project_ids,
+            ..EditorProjectCleanupResult::default()
+        };
+    }
+    remove_matching_editor_projects(root, &project_ids, |id, owner| {
+        confirmed.get(id).is_some_and(|expected| expected == owner)
+    })
+}
+
 #[tauri::command]
 pub async fn delete_orphaned_editor_projects(
     app: AppHandle,
     active_task_ids: Vec<String>,
+    confirmed_projects: std::collections::HashMap<String, String>,
 ) -> AppResult<EditorProjectCleanupResult> {
     let root = editor_projects_root(&app)?;
-    let projects = orphaned_editor_projects(&root, &active_task_ids)?;
-    let project_ids: Vec<String> = projects.iter().map(|project| project.project_id.clone()).collect();
-    let task_ids: Vec<String> = projects.iter().map(|project| project.source_task_id.clone()).collect();
-    let blocked_project_ids = open_editor_project_ids(&app, &project_ids);
-    if !blocked_project_ids.is_empty() {
-        return Ok(EditorProjectCleanupResult {
-            blocked_project_ids,
-            ..EditorProjectCleanupResult::default()
-        });
-    }
-    Ok(remove_editor_project_dirs(&root, &project_ids, &task_ids))
+    Ok(remove_confirmed_orphaned_projects(&root, &confirmed_projects, &active_task_ids, |ids| {
+        open_editor_project_ids(&app, ids)
+    }))
 }
 
 #[tauri::command]
@@ -4382,6 +4408,40 @@ mod tests {
         drop(locked);
         assert!(delete_single_editor_project(&project).unwrap());
         assert!(!delete_single_editor_project(&project).unwrap());
+    }
+
+    #[test]
+    fn orphaned_editor_projects_cleanup_is_limited_to_confirmed_owners() {
+        let root = tempfile::tempdir().unwrap();
+        let project = |id: &str| root.path().join(format!("edit_{id}"));
+        for (id, owner) in [("a", "a"), ("b", "b"), ("changed", "a"), ("live", "live")] {
+            fs::create_dir_all(project(id)).unwrap();
+            fs::write(project(id).join("project.json"), serde_json::json!({
+                "id": format!("edit_{id}"), "sourceTaskId": owner
+            }).to_string()).unwrap();
+        }
+        // B was not listed. The third project now belongs to another confirmed task.
+        let confirmed = std::collections::HashMap::from([
+            ("edit_a".to_string(), "a".to_string()),
+            ("edit_changed".to_string(), "previous".to_string()),
+            ("edit_live".to_string(), "live".to_string()),
+        ]);
+        let active = ["live".to_string()];
+        let blocked = remove_confirmed_orphaned_projects(root.path(), &confirmed, &active, |ids| {
+            assert!(ids.contains(&"edit_a".to_string()));
+            assert!(!ids.contains(&"edit_live".to_string()));
+            vec!["edit_a".to_string()]
+        });
+        assert_eq!(blocked.blocked_project_ids, ["edit_a"]);
+        assert!(project("a").exists());
+
+        let result = remove_confirmed_orphaned_projects(root.path(), &confirmed, &active, |_| Vec::new());
+        assert_eq!(result.deleted_project_ids, ["edit_a"]);
+        assert_eq!(result.failed_project_ids, ["edit_changed"]);
+        assert!(!project("a").exists());
+        for id in ["b", "changed", "live"] {
+            assert!(project(id).join("project.json").is_file());
+        }
     }
 
     #[test]

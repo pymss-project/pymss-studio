@@ -8,6 +8,7 @@ import { parse } from 'vue/compiler-sfc'
 const descriptor = parse(readFileSync(new URL('../src/views/ResultsView.vue', import.meta.url), 'utf8')).descriptor
 const source = ts.createSourceFile('results.ts', descriptor.scriptSetup.content, ts.ScriptTarget.Latest, true)
 const names = new Set(['removalItems', 'removeResultRecords', 'cleanupLinkedEditorProjects', 'ensureLinkedEditorProjectsClosed',
+  'refreshOrphanedEditorProjects', 'handleCleanupOrphanedEditorProjects',
   'handleRemoveResult', 'handleRemoveSelected', 'handleClearResults', 'groupTaskIds', 'trashEmptyDirs',
   'trashTargetsForItems', 'trashEmptyDirsForItems', 'confirmRemovalAfterTrashFailure'])
 const statements = source.statements.filter(statement => ts.isFunctionDeclaration(statement) && names.has(statement.name?.text))
@@ -22,12 +23,14 @@ function environment({ open = false, cleanupFailed = false, writeFailed = false,
   const group = { id: 'run', items: [items[0]] }
   const state = {
     Error, Set, ref: value => ({ value }), NCheckbox: 'checkbox', studioLog: { warn() {} },
-    async refreshOrphanedEditorProjects(force) { assert.equal(force, true); calls.push('refresh-orphans') },
+    orphanedEditorProjects: { value: [] }, orphanedProjectsLoading: { value: false },
+    orphanedProjectsCleaning: { value: false }, orphanedProjectsNeedScan: { value: false },
     h(type, props) { if (type === 'checkbox') checks.push(props); return {} }, t: key => key,
     selectedResultIds: { value: ['run'] }, selecting: { value: true }, resultGroups: { value: [group] },
     dialog: { warning(options) { dialogs.push(options); if (typeof options.content === 'function') options.content() } },
-    message: Object.fromEntries(['success', 'warning', 'error'].map(level => [level, message => messages.push([level, message])])),
+    message: Object.fromEntries(['success', 'warning', 'error', 'info'].map(level => [level, message => messages.push([level, message])])),
     editor: {
+      async listOrphanedProjects() { calls.push('refresh-orphans'); return [] },
       async listOpenProjectsForTasks() { calls.push('check-projects'); return open ? ['edit_success'] : [] },
       async deleteProjectsForTasks(ids) {
         calls.push(['projects', Array.from(ids)])
@@ -35,6 +38,7 @@ function environment({ open = false, cleanupFailed = false, writeFailed = false,
       },
     },
     task: {
+      initialized: true, resultTasks: [],
       getRemovalTasks() { if (active) throw new Error('Batch is running'); return items },
       async removeResults(ids) { calls.push(['records', Array.from(ids)]); if (writeFailed) throw new Error('Disk write failed') },
       resultTrashTargets: item => [`D:/out/${item.id}.wav`], resultTrashEmptyDirs: () => [],
@@ -42,15 +46,52 @@ function environment({ open = false, cleanupFailed = false, writeFailed = false,
       async trashResultPaths(paths) { calls.push(['trash', Array.from(paths)]); return { failed: [] } },
     },
   }
-  const view = vm.runInNewContext(`${code}\n({handleRemoveResult,handleRemoveSelected,handleClearResults})`, state)
+  const view = vm.runInNewContext(`${code}\n({handleRemoveResult,handleRemoveSelected,handleClearResults,handleCleanupOrphanedEditorProjects})`, state)
   return { calls, messages, dialogs, checks, state,
-    open(action) { view[action](group) },
+    open(action) { return view[action](group) },
     async confirm(deleteFiles = false) {
       checks.at(-1)['onUpdate:checked'](deleteFiles)
       return dialogs.at(-1).onPositiveClick()
     },
   }
 }
+
+test('cleanup uses the full confirmed list and the current active tasks, even after a list change', async () => {
+  const env = environment()
+  const projects = Array.from({ length: 7 }, (_, i) => ({ projectId: 'edit_' + i, sourceTaskId: 't' + i, name: 'P' + i }))
+  env.state.orphanedEditorProjects.value = projects
+  let request
+  env.state.editor.deleteOrphanedProjects = async (active, confirmed) => {
+    request = { active, confirmed }
+    return { blockedProjectIds: [], failedProjectIds: [], deletedProjectIds: ['edit_0'] }
+  }
+  await env.open('handleCleanupOrphanedEditorProjects')
+  env.state.orphanedEditorProjects.value = [...projects, { projectId: 'edit_extra', sourceTaskId: 'extra' }]
+  env.state.task.resultTasks = [{ id: 't2' }]
+  await env.dialogs.at(-1).onPositiveClick()
+  assert.deepEqual(JSON.parse(JSON.stringify(request)), {
+    active: ['t2'], confirmed: Object.fromEntries(projects.map(p => [p.projectId, p.sourceTaskId])),
+  })
+})
+
+test('a locked manifest can be rescanned after result removal without leaving the page', async () => {
+  const env = environment({ cleanupFailed: true })
+  env.open('handleRemoveResult')
+  await env.confirm()
+  assert.equal(env.state.orphanedProjectsNeedScan.value, true)
+  assert.equal(env.state.orphanedEditorProjects.value.length, 0)
+  await env.open('handleCleanupOrphanedEditorProjects')
+  assert.equal(env.dialogs.length, 1)
+  assert.equal(env.state.orphanedProjectsNeedScan.value, true)
+  env.state.editor.listOrphanedProjects = async () => { throw new Error('Folder unavailable') }
+  await env.open('handleCleanupOrphanedEditorProjects')
+  assert.equal(env.messages.at(-1)[0], 'error')
+  assert.equal(env.dialogs.length, 1)
+  env.state.editor.listOrphanedProjects = async () => [{ projectId: 'edit_success', sourceTaskId: 'success', name: 'A' }]
+  await env.open('handleCleanupOrphanedEditorProjects')
+  assert.equal(env.dialogs.length, 2)
+  assert.equal(env.dialogs.at(-1).title, 'results.cleanupEditorProjectsTitle')
+})
 
 for (const action of ['handleRemoveResult', 'handleRemoveSelected', 'handleClearResults']) {
   test(`${action} distinguishes empty directory failures from files and shared outputs`, async () => {

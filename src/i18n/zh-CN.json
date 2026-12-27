@@ -656,6 +656,8 @@
     "cleanupEditorProjectsContent": "检测到 {count} 个已无对应结果记录的任务型编辑工程。清理后，其中的录音、波形缓存和默认导出文件将被删除，此操作不可撤销。",
     "cleanupEditorProjectsMore": "另有 {count} 个工程未在列表中展开。",
     "cleanupEditorProjectsSuccess": "已清理 {count} 个遗留编辑工程",
+    "scanEditorProjectsFailed": "无法扫描遗留编辑工程，请稍后重试。",
+    "noEditorProjectsToClean": "未找到可清理的遗留工程。如有文件被占用，请解除占用后重试。",
     "cleanupEditorProjectsFailed": "遗留编辑工程清理失败，请稍后重试。",
     "removeDeleteFiles": "同时将输出文件移到回收站",
     "removeSuccess": "已删除结果及关联记录",

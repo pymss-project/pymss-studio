@@ -74,6 +74,21 @@ function environment(t) {
   return { editor, clip, exports, nativeRenders }
 }
 
+test('orphan deletion sends only the confirmed project owners without enumerating again', async t => {
+  const { editor } = environment(t)
+  const requests = []
+  window.__TAURI_INTERNALS__.invoke = async (command, args) => {
+    requests.push({ command, args })
+    return { deletedProjectIds: ['edit_a'] }
+  }
+  await editor.deleteOrphanedProjects(['live'], {})
+  await editor.deleteOrphanedProjects(['live', 'live'], { edit_a: 'a' })
+  assert.deepEqual(requests, [{
+    command: 'delete_orphaned_editor_projects',
+    args: { activeTaskIds: ['live'], confirmedProjects: { edit_a: 'a' } },
+  }])
+})
+
 for (const role of ['reference', 'recording']) {
   test(`undoing removal restores the ${role} source and every linked clip`, async t => {
     const { editor, exports } = environment(t)

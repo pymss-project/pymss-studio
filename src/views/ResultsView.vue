@@ -44,6 +44,7 @@ const expandedIds = ref<string[]>([])
 const orphanedEditorProjects = ref<OrphanedEditorProject[]>([])
 const orphanedProjectsLoading = ref(false)
 const orphanedProjectsCleaning = ref(false)
+const orphanedProjectsNeedScan = ref(false)
 
 const sortOptions = [
   { label: t('results.sortTimeDesc'), value: 'time_desc' },
@@ -182,6 +183,8 @@ async function cleanupLinkedEditorProjects(ids: string[]) {
   }
   // Records have already been removed. Retry through the orphan list, not the original dialog.
   await refreshOrphanedEditorProjects(true)
+  // A locked manifest is skipped by the scan. Keep a way to retry once it is readable.
+  orphanedProjectsNeedScan.value = true
   message.warning(t('results.removedProjectsPending'))
   return false
 }
@@ -206,17 +209,30 @@ async function refreshOrphanedEditorProjects(force = false) {
   orphanedProjectsLoading.value = true
   try {
     orphanedEditorProjects.value = await editor.listOrphanedProjects(task.resultTasks.map(item => item.id))
+    return true
   } catch {
     orphanedEditorProjects.value = []
+    orphanedProjectsNeedScan.value = true
+    return false
   } finally {
     orphanedProjectsLoading.value = false
   }
 }
 
-function handleCleanupOrphanedEditorProjects() {
-  const count = orphanedEditorProjects.value.length
-  if (!count || orphanedProjectsCleaning.value) return
-  const previewProjects = orphanedEditorProjects.value.slice(0, 6)
+async function handleCleanupOrphanedEditorProjects() {
+  if (orphanedProjectsCleaning.value || orphanedProjectsLoading.value) return
+  if (orphanedProjectsNeedScan.value && !await refreshOrphanedEditorProjects()) {
+    message.error(t('results.scanEditorProjectsFailed'))
+    return
+  }
+  const projects = orphanedEditorProjects.value
+  const count = projects.length
+  if (!count) {
+    message.info(t('results.noEditorProjectsToClean'))
+    return
+  }
+  const confirmed = Object.fromEntries(projects.map(project => [project.projectId, project.sourceTaskId]))
+  const previewProjects = projects.slice(0, 6)
   dialog.warning({
     title: t('results.cleanupEditorProjectsTitle'),
     content: () => h('div', { style: 'display:grid;gap:10px;' }, [
@@ -236,17 +252,19 @@ function handleCleanupOrphanedEditorProjects() {
     onPositiveClick: async () => {
       orphanedProjectsCleaning.value = true
       try {
-        const result = await editor.deleteOrphanedProjects(task.resultTasks.map(item => item.id))
+        const result = await editor.deleteOrphanedProjects(task.resultTasks.map(item => item.id), confirmed)
         if (result.blockedProjectIds.length) {
           message.warning(t('results.removeEditorProjectsOpen', { count: result.blockedProjectIds.length }))
           return false
         }
         if (result.failedProjectIds.length) {
+          orphanedProjectsNeedScan.value = true
           await refreshOrphanedEditorProjects(true)
           message.error(t('results.cleanupEditorProjectsFailed'))
-          return false
+          return
         }
         const removedCount = result.deletedProjectIds.length
+        orphanedProjectsNeedScan.value = false
         await refreshOrphanedEditorProjects(true)
         message.success(t('results.cleanupEditorProjectsSuccess', { count: removedCount }))
       } catch {
@@ -636,15 +654,15 @@ function formatDurationMs(value: number | undefined) {
         </template>
         <template v-else>
           <n-button
-            v-if="orphanedEditorProjects.length"
+            v-if="orphanedEditorProjects.length || orphanedProjectsNeedScan"
             secondary
             type="warning"
-            :loading="orphanedProjectsCleaning"
+            :loading="orphanedProjectsCleaning || orphanedProjectsLoading"
             @click="handleCleanupOrphanedEditorProjects"
           >
             <template #icon><n-icon :component="TrashOutline" /></template>
             {{ t('results.cleanupEditorProjectsAction') }}
-            <span class="results-page__cleanup-count">{{ orphanedEditorProjects.length }}</span>
+            <span v-if="orphanedEditorProjects.length" class="results-page__cleanup-count">{{ orphanedEditorProjects.length }}</span>
           </n-button>
           <n-button v-if="task.resultTasks.length" secondary @click="toggleSelecting">
             {{ t('results.batchSelect') }}

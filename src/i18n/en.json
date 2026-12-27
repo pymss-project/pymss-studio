@@ -656,6 +656,8 @@
     "cleanupEditorProjectsContent": "{count} task-based editor project(s) no longer have a corresponding result record. Cleaning them will permanently delete their recordings, waveform caches, and default exports. This action cannot be undone.",
     "cleanupEditorProjectsMore": "{count} additional project(s) are not expanded in this list.",
     "cleanupEditorProjectsSuccess": "Cleaned {count} legacy editor project(s)",
+    "scanEditorProjectsFailed": "Could not scan for legacy editor projects. Please try again.",
+    "noEditorProjectsToClean": "No accessible legacy projects were found. Close any apps using the files and try again.",
     "cleanupEditorProjectsFailed": "Failed to clean legacy editor projects. Please try again later.",
     "removeDeleteFiles": "Also move output files to trash",
     "removeSuccess": "Result and linked records deleted",
