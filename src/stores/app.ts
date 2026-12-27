@@ -868,7 +868,7 @@ export const useAppStore = defineStore('app', () => {
           || runtimePathKey(active.pythonPath) !== runtimePathKey(request.pythonPath)) {
         throw new Error('The registered interpreter is not the active, ready external environment.')
       }
-      // A manual detection reports its own outcome after the device check also completes.
+      // Settings reports detection and direct activation itself. Only registration shows the install result.
       if (options.fromDetection) resetExternalRuntimeResult()
       else {
         pendingExternalRuntime.value = null
@@ -917,15 +917,18 @@ export const useAppStore = defineStore('app', () => {
     externalRuntimeError.value = null
   }
 
-  async function refreshAfterExternalRuntimeChange() {
-    await Promise.allSettled([checkRuntimeInfo(), checkEnv(), refreshModelsAfterRuntimeChange()])
-  }
-
   async function activateExternalRuntime() {
-    await mutateRuntime(() => invoke('activate_runtime', { payload: { backend: 'external' } }))
+    const initScript = externalRuntime.value?.initScript || ''
+    const active = await mutateRuntime(() => invoke<{ pythonPath: string; logPath: string }>(
+      'activate_runtime', { payload: { backend: 'external' } },
+    ))
+    // The worker has switched interpreters. A failed read must not restore the old update target.
+    pendingExternalRuntime.value = { pythonPath: active.pythonPath, initScript, logPath: active.logPath }
+    runtimeInfo.value = null
     envInfo.value = null
+    runtimeCoreVersions.value = null
     runtimeGpuProbeReport.value = null
-    await refreshAfterExternalRuntimeChange()
+    await Promise.allSettled([verifyExternalRuntime({ fromDetection: true }), checkEnv(), refreshModelsAfterRuntimeChange()])
   }
 
   async function removeExternalRuntime() {
@@ -937,7 +940,7 @@ export const useAppStore = defineStore('app', () => {
       envInfo.value = null
     }
     resetExternalRuntimeResult()
-    await refreshAfterExternalRuntimeChange()
+    await Promise.allSettled([checkRuntimeInfo(), checkEnv(), refreshModelsAfterRuntimeChange()])
     // As at startup, a single installed environment takes over; several remain an explicit choice.
     const candidate = wasActive && runtimeManagementSupported.value ? runtimeToActivate(runtimeInfo.value) : undefined
     if (candidate?.backend && candidate.pythonPath) {

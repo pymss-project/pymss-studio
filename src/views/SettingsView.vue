@@ -829,8 +829,11 @@ async function activateExternalRuntime() {
   externalRuntimeActivating.value = true
   try {
     await app.activateExternalRuntime()
+    if (!app.externalRuntimeActive) {
+      message.warning(t('settings.externalRuntime.errors.ACTIVATION_UNCONFIRMED'))
+      return
+    }
     message.success(t('settings.runtimeActivateSuccess'))
-    void refreshRuntimeCoreVersions()
   } catch (error) {
     // The worker's description of an unusable environment is in the session log; checking it again shows the cause.
     message.error(knownRuntimeErrorSummary(runtimeErrorCode(error), t)

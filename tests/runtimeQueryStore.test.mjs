@@ -2306,6 +2306,72 @@ for (const mode of ['repair', 'rollback']) {
   })
 }
 
+for (const failure of ['timeout', 'stale']) {
+  test(`switching to a registered interpreter hides the old update until confirmed after ${failure}`, async t => {
+    const cpu = { backend: 'cpu', pythonPath: 'C:/CPU/python.exe', pymssVersion: '2.3.0', manifestVersion: '2026.10.2' }
+    const external = { backend: 'external', pythonPath: 'C:/B/python.exe', initScript: 'C:/B/env.bat', pymssVersion: '2.4.1' }
+    let activations = 0, ready = false
+    const compared = []
+    const app = appStore(async (command, args) => {
+      if (command === 'activate_runtime') {
+        activations++
+        return { backend: 'external', pythonPath: external.pythonPath, logPath: 'install.log' }
+      }
+      if (command === 'runtime_info') {
+        if (activations && !ready && failure === 'timeout') throw Error('runtime info timed out')
+        const selected = ready ? external : cpu
+        return { platform: 'win32', ready: true, manifestVersion: cpu.manifestVersion,
+          installedBackend: selected.backend, installState: selected, installedEnvironments: [cpu, external] }
+      }
+      if (command === 'get_env_info') return { ...external, platform: 'win32', torchAvailable: true }
+      if (command === 'runtime_core_versions') {
+        const currentVersion = args.payload.versions.pymss
+        compared.push(currentVersion)
+        return { packages: { pymss: { currentVersion, latestVersion: '2.5.0', updateAvailable: true } } }
+      }
+      throw Error(command)
+    })
+    t.after(() => app.$dispose())
+    await app.checkRuntimeInfo()
+    await app.loadRuntimeCoreVersions()
+    const update = useUpdateAvailability(app, { hasUpdate: false })
+    assert.equal(update.value.core, true)
+    await app.activateExternalRuntime()
+    assert.equal(app.externalRuntimeNeedsCheck, true)
+    assert.equal(app.externalRuntimeActive, false)
+    assert.equal(app.externalRuntimeError.code, 'EXTERNAL_RUNTIME_ACTIVATION_UNCONFIRMED')
+    assert.equal(app.pendingExternalRuntime.initScript, external.initScript)
+    assert.equal(app.pendingExternalRuntime.logPath, 'install.log')
+    assert.equal(app.runtimeCoreVersions, null)
+    assert.equal(update.value.env, undefined)
+    assert.equal(update.value.core, false)
+    await app.ensureRuntimeCoreVersions()
+    assert.deepEqual(compared, ['2.3.0'])
+    ready = true
+    await app.verifyExternalRuntime()
+    await app.ensureRuntimeCoreVersions()
+    assert.equal(app.externalRuntimeActive, true)
+    assert.equal(app.externalRuntimeNeedsCheck, false)
+    assert.equal(update.value.env.pythonPath, external.pythonPath)
+    assert.deepEqual(compared, ['2.3.0', '2.4.1'])
+    assert.equal(activations, 1)
+  })
+}
+
+test('an unsuccessful activation leaves the previous runtime and version comparison intact', async t => {
+  const app = appStore(async command => {
+    if (command === 'activate_runtime') throw Error('Interpreter unavailable')
+    throw Error(command)
+  })
+  t.after(() => app.$dispose())
+  app.runtimeInfo = { platform: 'win32', installedBackend: 'cpu' }
+  app.runtimeCoreVersions = { packages: { pymss: { currentVersion: '2.3.0' } } }
+  await assert.rejects(app.activateExternalRuntime(), /Interpreter unavailable/)
+  assert.equal(app.runtimeInfo.installedBackend, 'cpu')
+  assert.equal(app.runtimeCoreVersions.packages.pymss.currentVersion, '2.3.0')
+  assert.equal(app.externalRuntimeNeedsCheck, false)
+})
+
 for (const operation of ['register', 'activate']) {
   test(`device discovery failure cannot keep the previous GPU after external ${operation}`, async () => {
     const cpu = { backend: 'external', pythonPath: 'C:/cpu/python.exe', accelerators: [] }
@@ -2314,7 +2380,8 @@ for (const operation of ['register', 'activate']) {
       if (command === 'runtime_info') return {
         platform: 'win32', ready: true, installedBackend: 'external', installState: cpu, installedEnvironments: [cpu],
       }
-      if (command === 'start_external_runtime_install' || command === 'activate_runtime') return true
+      if (command === 'start_external_runtime_install') return true
+      if (command === 'activate_runtime') return cpu
       if (command === 'get_env_info') {
         if (timeout) throw Error('device query timed out')
         return { ...cpu, torchAvailable: true }
@@ -2329,7 +2396,10 @@ for (const operation of ['register', 'activate']) {
         const taskId = await app.installExternalRuntime(cpu.pythonPath, '')
         app.handleRuntimeEvent({ type: 'external_runtime_installed', taskId, payload: { state: cpu } })
         await pause()
-      } else await app.activateExternalRuntime()
+      } else {
+        await app.activateExternalRuntime()
+        assert.equal(app.externalRuntimeStatus, 'idle')
+      }
       assert.equal(app.externalRuntimeActive, true)
       assert.match(app.envError, /timed out/)
       assert.equal(app.envInfo, null)
