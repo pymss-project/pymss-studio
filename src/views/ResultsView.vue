@@ -173,33 +173,17 @@ function removalItems(ids: string[]) {
   catch (error) { message.warning(String(error instanceof Error ? error.message : error)); return null }
 }
 
-async function removeResultRecords(items: SeparationTask[]) {
-  if (!await cleanupLinkedEditorProjects(items)) return false
+async function cleanupLinkedEditorProjects(ids: string[]) {
   try {
-    await task.removeResults(items.map(item => item.id))
-    return true
+    const result = await editor.deleteProjectsForTasks(ids)
+    if (!result.blockedProjectIds.length && !result.failedProjectIds.length) return true
   } catch (error) {
-    message.error(error instanceof Error ? error.message : t('results.removeRecordsFailed'))
-    return false
+    studioLog.warn('Could not finish linked project cleanup', error)
   }
-}
-
-async function cleanupLinkedEditorProjects(items: SeparationTask[]) {
-  try {
-    const result = await editor.deleteProjectsForTasks(items.map(item => item.id))
-    if (result.blockedProjectIds.length) {
-      message.warning(t('results.removeEditorProjectsOpen', { count: result.blockedProjectIds.length }))
-      return false
-    }
-    if (result.failedProjectIds.length) {
-      message.error(t('results.removeEditorProjectsFailed', { count: result.failedProjectIds.length }))
-      return false
-    }
-    return true
-  } catch {
-    message.error(t('results.removeEditorProjectsFailed', { count: items.length }))
-    return false
-  }
+  // Records have already been removed. Retry through the orphan list, not the original dialog.
+  await refreshOrphanedEditorProjects(true)
+  message.warning(t('results.removedProjectsPending'))
+  return false
 }
 
 async function ensureLinkedEditorProjectsClosed(items: SeparationTask[]) {
@@ -208,7 +192,7 @@ async function ensureLinkedEditorProjectsClosed(items: SeparationTask[]) {
     if (!openProjectIds.length) return true
     message.warning(t('results.removeEditorProjectsOpen', { count: openProjectIds.length }))
   } catch {
-    message.error(t('results.removeEditorProjectsFailed', { count: items.length }))
+    message.error(t('results.checkEditorProjectsFailed'))
   }
   return false
 }
@@ -259,7 +243,7 @@ function handleCleanupOrphanedEditorProjects() {
         }
         if (result.failedProjectIds.length) {
           await refreshOrphanedEditorProjects(true)
-          message.error(t('results.removeEditorProjectsFailed', { count: result.failedProjectIds.length }))
+          message.error(t('results.cleanupEditorProjectsFailed'))
           return false
         }
         const removedCount = result.deletedProjectIds.length
@@ -308,9 +292,9 @@ function confirmRemovalAfterTrashFailure(failed: number | null, total: number, f
   })
 }
 
-async function recycleAndRemoveResults(items: SeparationTask[], mode: RemoveMessageMode, finish: () => Promise<boolean>) {
+async function removeResultRecords(items: SeparationTask[], mode: RemoveMessageMode, deleteFiles: boolean, successMessage: string) {
   if (!await ensureLinkedEditorProjectsClosed(items)) return false
-  const { paths, retained } = trashTargetsForItems(items)
+  const { paths, retained } = deleteFiles ? trashTargetsForItems(items) : { paths: [], retained: 0 }
   let failed: number | null = 0
   let failedFolders = 0
   if (paths.length) {
@@ -329,8 +313,23 @@ async function recycleAndRemoveResults(items: SeparationTask[], mode: RemoveMess
     }
   }
 
-  if (!await finish()) return false
-  if (failed === null) message.warning(t('results.removedTrashUnknown'))
+  // Only the reversible trash operation may precede the history write.
+  // A failed write restores task records, but it cannot restore deleted project files.
+  const ids = items.map(item => item.id)
+  try {
+    await task.removeResults(ids)
+  } catch (error) {
+    message.error(error instanceof Error ? error.message : t('results.removeRecordsFailed'))
+    if (failed === null || paths.length > failed) message.warning(t('results.recordsAndProjectsKept'))
+    return false
+  }
+  if (mode === 'multiple') {
+    selectedResultIds.value = []
+    selecting.value = false
+  }
+  if (!await cleanupLinkedEditorProjects(ids)) return
+  if (!deleteFiles) message.success(successMessage)
+  else if (failed === null) message.warning(t('results.removedTrashUnknown'))
   else if (failedFolders) {
     const files = failed + retained
     message.warning(files ? t('results.removedWithFoldersRemaining', { files, folders: failedFolders })
@@ -359,17 +358,7 @@ function handleRemoveResult(group: ResultGroup) {
     positiveText: t('results.removeAction'),
     negativeText: t('common.cancel'),
     positiveButtonProps: { type: 'error' },
-    onPositiveClick: async () => {
-      const finishRemove = async () => {
-        return removeResultRecords(items)
-      }
-      if (!deleteFiles.value) {
-        if (!await finishRemove()) return false
-        message.success(t('results.removeSuccess'))
-        return
-      }
-      return recycleAndRemoveResults(items, 'single', finishRemove)
-    },
+    onPositiveClick: () => removeResultRecords(items, 'single', deleteFiles.value, t('results.removeSuccess')),
   })
 }
 
@@ -394,22 +383,8 @@ function handleRemoveSelected() {
     positiveText: t('results.removeSelectedPositive'),
     negativeText: t('common.cancel'),
     positiveButtonProps: { type: 'error' },
-    onPositiveClick: async () => {
-      const finishRemove = async (silent = false) => {
-        if (!await removeResultRecords(items)) return false
-        if (!silent) {
-          message.success(t('results.removeSelectedSuccess', { count: ids.length }))
-        }
-        selectedResultIds.value = []
-        selecting.value = false
-        return true
-      }
-
-      if (!deleteFiles.value) {
-        return await finishRemove() ? undefined : false
-      }
-      return recycleAndRemoveResults(items, 'multiple', () => finishRemove(true))
-    },
+    onPositiveClick: () => removeResultRecords(items, 'multiple', deleteFiles.value,
+      t('results.removeSelectedSuccess', { count: ids.length })),
   })
 }
 
@@ -432,22 +407,8 @@ function handleClearResults() {
     positiveText: t('results.clearPositive'),
     negativeText: t('common.cancel'),
     positiveButtonProps: { type: 'error' },
-    onPositiveClick: async () => {
-      const finishClear = async (silent = false) => {
-        if (!await removeResultRecords(items)) return false
-        if (!silent) {
-          message.success(t('results.clearSuccess', { count: groups.length }))
-        }
-        selectedResultIds.value = []
-        selecting.value = false
-        return true
-      }
-
-      if (!deleteFiles.value) {
-        return await finishClear() ? undefined : false
-      }
-      return recycleAndRemoveResults(items, 'multiple', () => finishClear(true))
-    },
+    onPositiveClick: () => removeResultRecords(items, 'multiple', deleteFiles.value,
+      t('results.clearSuccess', { count: groups.length })),
   })
 }
 

@@ -2370,7 +2370,7 @@ export const useTaskStore = defineStore('task', () => {
   }
 
   // Result deletion owns the complete run record, including failed siblings.
-  // Editor projects and optional file recycling are handled before this call.
+  // The results page clears linked projects only after this write succeeds.
   function removeResult(id: string) {
     return removeResults([id])
   }

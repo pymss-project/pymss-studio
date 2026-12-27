@@ -9,7 +9,7 @@ const descriptor = parse(readFileSync(new URL('../src/views/ResultsView.vue', im
 const source = ts.createSourceFile('results.ts', descriptor.scriptSetup.content, ts.ScriptTarget.Latest, true)
 const names = new Set(['removalItems', 'removeResultRecords', 'cleanupLinkedEditorProjects', 'ensureLinkedEditorProjectsClosed',
   'handleRemoveResult', 'handleRemoveSelected', 'handleClearResults', 'groupTaskIds', 'trashEmptyDirs',
-  'trashTargetsForItems', 'trashEmptyDirsForItems', 'confirmRemovalAfterTrashFailure', 'recycleAndRemoveResults'])
+  'trashTargetsForItems', 'trashEmptyDirsForItems', 'confirmRemovalAfterTrashFailure'])
 const statements = source.statements.filter(statement => ts.isFunctionDeclaration(statement) && names.has(statement.name?.text))
 assert.equal(statements.length, names.size)
 const code = ts.transpileModule(statements.map(statement => statement.getText(source)).join('\n'), {
@@ -22,6 +22,7 @@ function environment({ open = false, cleanupFailed = false, writeFailed = false,
   const group = { id: 'run', items: [items[0]] }
   const state = {
     Error, Set, ref: value => ({ value }), NCheckbox: 'checkbox', studioLog: { warn() {} },
+    async refreshOrphanedEditorProjects(force) { assert.equal(force, true); calls.push('refresh-orphans') },
     h(type, props) { if (type === 'checkbox') checks.push(props); return {} }, t: key => key,
     selectedResultIds: { value: ['run'] }, selecting: { value: true }, resultGroups: { value: [group] },
     dialog: { warning(options) { dialogs.push(options); if (typeof options.content === 'function') options.content() } },
@@ -111,7 +112,7 @@ for (const action of ['handleRemoveResult', 'handleRemoveSelected', 'handleClear
         if (confirm) prompt.onPositiveClick()
         else prompt.onNegativeClick()
         await pending
-        assert.deepEqual(env.calls.slice(1).map(call => call[0]), confirm ? ['projects', 'records'] : [])
+        assert.deepEqual(env.calls.slice(1).map(call => call[0]), confirm ? ['records', 'projects'] : [])
         const expected = outcome === 'unknown' ? 'results.removedTrashUnknown' : 'results.removedWithFilesRemaining'
         assert.equal(env.messages.at(-1)[1], confirm ? expected : 'results.recordsAndProjectsKept')
       }
@@ -131,53 +132,76 @@ for (const action of ['handleRemoveResult', 'handleRemoveSelected', 'handleClear
     }
   })
 
-  test(`${action} retains records if project cleanup fails after the second confirmation`, async () => {
+  test(`${action} closes the prompt and refreshes orphaned projects when cleanup fails after confirmation`, async () => {
     const env = environment({ cleanupFailed: true })
     env.state.task.trashResultPaths = async paths => ({ failed: paths })
     env.open(action)
     const pending = env.confirm(true)
     await new Promise(resolve => setImmediate(resolve))
     env.dialogs.at(-1).onPositiveClick()
-    assert.equal(await pending, false)
-    assert.equal(env.messages.at(-1)[1], 'results.removeEditorProjectsFailed')
-    assert.ok(!env.calls.some(call => call[0] === 'records'))
+    assert.notEqual(await pending, false)
+    assert.equal(env.messages.at(-1)[1], 'results.removedProjectsPending')
+    assert.ok(!env.messages.some(([level]) => level === 'success'))
+    assert.deepEqual(env.calls.slice(1), [['records', ['success', 'failed-sibling']], ['projects', ['success', 'failed-sibling']], 'refresh-orphans'])
+    if (action !== 'handleRemoveResult') assert.equal(env.state.selecting.value, false)
   })
 
-  test(`${action} always removes projects and full batch records while retaining unchecked output files`, async () => {
+  test(`${action} writes history before cleaning linked projects and keeps unchecked outputs`, async () => {
     const env = environment()
     env.open(action)
     await env.confirm()
-    assert.deepEqual(env.calls, [['projects', ['success', 'failed-sibling']], ['records', ['success', 'failed-sibling']]])
+    assert.deepEqual(env.calls, ['check-projects', ['records', ['success', 'failed-sibling']], ['projects', ['success', 'failed-sibling']]])
     assert.ok(env.messages.some(([level]) => level === 'success'))
   })
 
-  test(`${action} recycles outputs only when selected and cleans records afterwards`, async () => {
+  test(`${action} recycles only selected outputs before saving the removal and cleaning projects`, async () => {
     const env = environment()
     env.open(action)
     await env.confirm(true)
     assert.deepEqual(env.calls, ['check-projects', ['trash', ['D:/out/success.wav', 'D:/out/failed-sibling.wav']],
-      ['projects', ['success', 'failed-sibling']], ['records', ['success', 'failed-sibling']]])
+      ['records', ['success', 'failed-sibling']], ['projects', ['success', 'failed-sibling']]])
   })
 
-  test(`${action} retains records and files when an editor is open or project cleanup fails`, async () => {
-    for (const options of [{ open: true }, { cleanupFailed: true }]) {
-      const env = environment(options)
+  test(`${action} stops before any removal if the project is open or cannot be checked`, async () => {
+    for (const recycle of [false, true]) {
+      for (const unavailable of [false, true]) {
+        const env = environment({ open: true })
+        if (unavailable) env.state.editor.listOpenProjectsForTasks = async () => {
+          env.calls.push('check-projects')
+          throw Error('Window unavailable')
+        }
+        env.open(action)
+        assert.equal(await env.confirm(recycle), false)
+        assert.deepEqual(env.calls, ['check-projects'])
+        assert.ok(!env.messages.some(([level]) => level === 'success'))
+      }
+    }
+  })
+
+  test(`${action} preserves the project on history write failure, including after recycling`, async () => {
+    for (const recycle of [false, true]) {
+      const env = environment({ writeFailed: true })
       env.open(action)
-      assert.equal(await env.confirm(), false)
-      assert.ok(!env.calls.some(call => Array.isArray(call) && ['records', 'trash'].includes(call[0])))
+      assert.equal(await env.confirm(recycle), false)
+      assert.ok(!env.calls.some(call => call[0] === 'projects'))
+      assert.ok(env.messages.some(([level, detail]) => level === 'error' && detail === 'Disk write failed'))
+      assert.equal(env.messages.some(([, key]) => key === 'results.recordsAndProjectsKept'), recycle)
+    }
+  })
+
+  test(`${action} distinguishes a failed cleanup from a rejected record deletion`, async () => {
+    for (const blocked of [false, true]) {
+      const env = environment()
+      env.state.editor.deleteProjectsForTasks = async () => {
+        if (blocked) return { blockedProjectIds: ['opened-late'], failedProjectIds: [] }
+        throw Error('Cleanup unavailable')
+      }
+      env.open(action)
+      assert.notEqual(await env.confirm(), false)
+      assert.equal(env.messages.at(-1)[1], 'results.removedProjectsPending')
+      assert.equal(env.calls.at(-1), 'refresh-orphans')
       assert.ok(!env.messages.some(([level]) => level === 'success'))
     }
-    const open = environment({ open: true })
-    open.open(action)
-    assert.equal(await open.confirm(true), false)
-    assert.deepEqual(open.calls, ['check-projects'])
-  })
-
-  test(`${action} reports record persistence failure without reporting file recycling failure`, async () => {
-    const env = environment({ writeFailed: true })
-    env.open(action)
-    assert.equal(await env.confirm(), false)
-    assert.deepEqual(env.messages, [['error', 'Disk write failed']])
   })
 
   test(`${action} reports protected files while removing the result records`, async () => {
