@@ -1326,7 +1326,16 @@ pub struct OrphanedEditorProject {
     name: String,
 }
 
-// The manifest proves ownership on the next cleanup attempt if an audio file is busy.
+fn editor_project_directory_exists(directory: &Path) -> std::io::Result<bool> {
+    match std::fs::symlink_metadata(directory) {
+        Ok(metadata) if metadata.is_dir() && !is_link_metadata(&metadata) => Ok(true),
+        Ok(_) => Err(std::io::Error::other("Invalid editor project directory")),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+// The manifest keeps a project discoverable and proves ownership if cleanup needs a retry.
 fn remove_owned_editor_project(directory: &Path) -> std::io::Result<()> {
     for entry in std::fs::read_dir(directory)? {
         let entry = entry?;
@@ -1345,7 +1354,11 @@ fn remove_owned_editor_project(directory: &Path) -> std::io::Result<()> {
             std::fs::remove_file(entry.path())?;
         }
     }
-    std::fs::remove_file(directory.join("project.json"))?;
+    // Standalone deletion can also finish a directory left by an older partial cleanup.
+    match std::fs::remove_file(directory.join("project.json")) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error),
+        _ => {}
+    }
     std::fs::remove_dir(directory)
 }
 
@@ -1358,9 +1371,9 @@ fn remove_editor_project_dirs(root: &Path, project_ids: &[String], task_ids: &[S
             continue;
         }
         let project_dir = root.join(project_id);
-        let metadata = match std::fs::symlink_metadata(&project_dir) {
-            Ok(metadata) => metadata,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+        match editor_project_directory_exists(&project_dir) {
+            Ok(true) => {}
+            Ok(false) => {
                 result.missing_project_ids.push(project_id.clone());
                 continue;
             }
@@ -1368,10 +1381,6 @@ fn remove_editor_project_dirs(root: &Path, project_ids: &[String], task_ids: &[S
                 result.failed_project_ids.push(project_id.clone());
                 continue;
             }
-        };
-        if !metadata.is_dir() || is_link_metadata(&metadata) {
-            result.failed_project_ids.push(project_id.clone());
-            continue;
         }
         let project_path = project_dir.join("project.json");
         let project = std::fs::symlink_metadata(&project_path)
@@ -2071,12 +2080,14 @@ pub async fn delete_editor_project(app: AppHandle, project_id: String) -> AppRes
         return Err(AppError::Worker("请先关闭该工程窗口后再删除".into()));
     }
 
-    let project_dir = editor_project_dir(&app, &project_id)?;
-    if !project_dir.exists() {
+    delete_single_editor_project(&editor_project_dir(&app, &project_id)?)
+}
+
+fn delete_single_editor_project(project_dir: &Path) -> AppResult<bool> {
+    if !editor_project_directory_exists(project_dir)? {
         return Ok(false);
     }
-
-    std::fs::remove_dir_all(project_dir)?;
+    remove_owned_editor_project(project_dir)?;
     Ok(true)
 }
 
@@ -4353,6 +4364,26 @@ mod tests {
         assert!(!project.exists());
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn editor_project_cleanup_keeps_a_standalone_project_visible_while_locked() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let project = root.path().join("edit_blank_1");
+        let recordings = project.join("recordings");
+        fs::create_dir_all(&recordings).unwrap();
+        let manifest = project.join("project.json");
+        fs::write(&manifest, r#"{"id":"edit_blank_1"}"#).unwrap();
+        let audio = recordings.join("take.wav");
+        fs::write(&audio, b"audio").unwrap();
+        let locked = OpenOptions::new().read(true).share_mode(0).open(&audio).unwrap();
+        assert!(delete_single_editor_project(&project).is_err());
+        assert!(manifest.is_file());
+        drop(locked);
+        assert!(delete_single_editor_project(&project).unwrap());
+        assert!(!delete_single_editor_project(&project).unwrap());
+    }
+
     #[test]
     fn orphaned_editor_projects_only_returns_unlinked_task_projects() {
         let root = temp_test_dir("orphaned-editor-projects");
@@ -4442,6 +4473,7 @@ mod tests {
         }
         assert!(!is_effectively_empty_dir(&link).unwrap());
         assert!(!is_effectively_empty_dir(&root).unwrap());
+        assert!(delete_single_editor_project(&link).is_err());
         let result = remove_editor_project_dirs(&root, &["loop".to_string()], &["task".to_string()]);
         assert_eq!(result.failed_project_ids, vec!["loop".to_string()]);
         assert!(root.is_dir());
