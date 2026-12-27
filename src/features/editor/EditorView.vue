@@ -222,6 +222,13 @@ const {
   pausePlayback: () => playbackRequestPause(false),
   followPlayhead: () => playbackFollowPlayhead('recording'),
   onCaptureError: detail => message.error(t('editor.recordingFailed', { detail })),
+  onInputEnded: (take, detail) => {
+    const notice = t('editor.recordingInputEnded')
+    if (take) {
+      const saved = t(take.lockedOverlap ? 'editor.recordingSavedOnSeparateTrack' : 'editor.recordingSaved')
+      message.warning(`${notice} ${saved}`)
+    } else message.error(detail ? `${notice} ${detail}` : notice)
+  },
 })
 useDiagnosticWindowState('editor', () => ({
   kind: 'editor', projectId: editor.session?.id || '', loading: editor.loading, saving: editor.saving,

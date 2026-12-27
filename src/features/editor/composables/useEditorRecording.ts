@@ -17,6 +17,7 @@ type RecordingOptions = {
   pausePlayback: () => boolean | Promise<boolean>
   followPlayhead?: () => void
   onCaptureError?: (detail: string) => void
+  onInputEnded?: (result: CompletedRecording | null, detail: string | null) => void
 }
 
 type RecordingHandle = {
@@ -204,6 +205,17 @@ export function useEditorRecording(options: RecordingOptions) {
     if (!hasWrittenAudio) options.onCaptureError?.(error.value)
   }
 
+  async function handleInputEnded() {
+    if (state.value !== 'recording') return
+    if (capturedFrames === 0) {
+      failCapture(new Error(message('editor.recordingInputEnded')))
+      return
+    }
+    // A disconnected device does not invalidate PCM already captured or queued.
+    const result = await stopRecording()
+    options.onInputEnded?.(result, error.value)
+  }
+
   function updateRecordingTimer() {
     if (state.value !== 'recording') return
     elapsed.value = nativeRecording ? capturedFrames / recordingSampleRate
@@ -220,7 +232,10 @@ export function useEditorRecording(options: RecordingOptions) {
     processor?.disconnect()
     mediaSource?.disconnect()
     silentGain?.disconnect()
-    mediaStream?.getTracks().forEach((track) => track.stop())
+    mediaStream?.getTracks().forEach((track) => {
+      track.removeEventListener('ended', handleInputEnded)
+      track.stop()
+    })
     mediaStream = null
     mediaSource = null
     processor = null
@@ -378,6 +393,9 @@ export function useEditorRecording(options: RecordingOptions) {
         }
         if (!started) throw new Error(playback.error || message('editor.recordingPlaybackFailed'))
       }
+      const input = acquiredStream.getAudioTracks()[0]
+      if (!input || input.readyState === 'ended') throw new Error(message('editor.recordingInputEnded'))
+      input.addEventListener('ended', handleInputEnded)
       state.value = 'recording'
       recordingStartedAt = performance.now() / 1000
       elapsed.value = 0

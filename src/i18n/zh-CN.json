@@ -917,6 +917,7 @@
     "recordingSavedOnSeparateTrack": "录音已保存到新音轨，原音轨的锁定片段已保留。",
     "recordingCancelled": "已放弃本次录音",
     "recordingFailed": "录音失败：{detail}",
+    "recordingInputEnded": "音频输入已中断，录音已停止。",
     "recordingDeviceFailed": "无法读取音频输入设备：{detail}",
     "recordingUnsupported": "当前系统 WebView 不支持麦克风录音。",
     "recordingPlaybackFailed": "无法启动录音伴奏，请检查音频输出及插件状态后重试。",

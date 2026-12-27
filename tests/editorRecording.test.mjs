@@ -27,9 +27,11 @@ const renderer = createRenderer({
   parentNode: () => null, nextSibling: () => null,
 })
 
-async function capture(t, failure, configure) {
+async function capture(t, failure, configure, { feedFirst = true } = {}) {
   const calls = []
   const captureErrors = []
+  const interruptions = []
+  const inputs = []
   let writes = 0
   let processor
   const node = () => ({ connect() {}, disconnect() {}, gain: { value: 0 } })
@@ -43,7 +45,15 @@ async function capture(t, failure, configure) {
   }
   navigator.mediaDevices = {
     enumerateDevices: async () => [],
-    getUserMedia: async () => ({ getTracks: () => [{ stop: () => calls.push('release') }] }),
+    getUserMedia: async () => {
+      const track = Object.assign(new EventTarget(), {
+        readyState: 'live',
+        stop() { this.readyState = 'ended'; calls.push('release') },
+        disconnect() { this.readyState = 'ended'; this.dispatchEvent(new Event('ended')) },
+      })
+      inputs.push(track)
+      return { getTracks: () => [track], getAudioTracks: () => [track] }
+    },
   }
   const pinia = createPinia()
   const editor = useEditorStore(pinia)
@@ -60,6 +70,7 @@ async function capture(t, failure, configure) {
   const projects = []
   window.__TAURI_INTERNALS__ = {
     async invoke(command, args) {
+      if (command === 'plugin_host_capabilities') return { enabled: true, recording: true, formats: ['vst3'] }
       if (command === 'generate_waveform_peaks') return { peaks: [0.2] }
       if (command === 'save_editor_project') {
         if (failure === 'save') throw new Error('Project save failed')
@@ -85,6 +96,7 @@ async function capture(t, failure, configure) {
       recording = useEditorRecording({
         editor, currentTime: ref(0), pausePlayback: () => true, requestPlayback: async () => true,
         onCaptureError: detail => captureErrors.push(detail),
+        onInputEnded: (result, detail) => interruptions.push({ result, detail }),
       })
       return () => null
     },
@@ -97,9 +109,57 @@ async function capture(t, failure, configure) {
   })
   assert.ok(await recording.startRecording(), recording.error.value)
   const feed = () => processor.onaudioprocess({ inputBuffer: { getChannelData: () => new Float32Array(4096).fill(0.2) } })
-  feed()
-  return { editor, recording, calls, projects, feed, captureErrors, recover: () => { failure = null } }
+  if (feedFirst) feed()
+  return { editor, recording, calls, projects, feed, captureErrors, inputs, interruptions, recover: () => { failure = null } }
 }
+
+for (const native of [false, true]) {
+  test(`ending the active input flushes the last partial chunk once with ${native ? 'native' : 'web'} playback`, async t => {
+    const { recording, calls, projects, inputs, interruptions, feed } = await capture(t, null, editor => {
+      if (native) editor.session.pluginChain = [{ id: 'slot', path: 'effect.vst3', pluginId: 'fx', format: 'vst3', bypassed: false }]
+    })
+    for (let i = 0; i < 4; i++) feed()
+    await new Promise(resolve => setImmediate(resolve))
+    assert.equal(calls.filter(call => call === 'append_editor_recording_chunk').length, 1)
+    inputs[0].disconnect()
+    await new Promise(resolve => setImmediate(resolve))
+    assert.equal(recording.state.value, 'idle')
+    assert.equal(calls.filter(call => call === 'append_editor_recording_chunk').length, 2)
+    assert.equal(calls.filter(call => call === 'attach').length, 1)
+    assert.equal(projects.at(-1).tracks[0].clips.length, 1)
+    assert.equal(interruptions.length, 1)
+    assert.equal(interruptions[0].result.path, 'take.wav')
+    assert.equal(interruptions[0].detail, null)
+    assert.ok(await recording.startRecording())
+    inputs[0].disconnect()
+    assert.equal(recording.state.value, 'recording')
+    await recording.cancelRecording()
+    assert.equal(interruptions.length, 1)
+  })
+}
+
+test('loss of input preserves a failed save for retry', async t => {
+  const { recording, calls, inputs, interruptions, recover } = await capture(t, 'finish')
+  inputs[0].disconnect()
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(recording.state.value, 'unsaved')
+  assert.equal(interruptions[0].result, null)
+  assert.match(interruptions[0].detail, /Disk full/)
+  assert.ok(!calls.includes('cancel_editor_recording'))
+  recover()
+  await recording.stopRecording()
+  assert.equal(calls.filter(call => call === 'attach').length, 1)
+})
+
+test('loss of input before the first audio frame reports the empty take without publishing a WAV', async t => {
+  const { recording, calls, inputs, captureErrors } = await capture(t, null, undefined, { feedFirst: false })
+  inputs[0].disconnect()
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(recording.state.value, 'idle')
+  assert.equal(captureErrors.length, 1)
+  assert.ok(!calls.includes('finish_editor_recording'))
+  assert.equal(calls.filter(call => call === 'cancel_editor_recording').length, 1)
+})
 
 test('removing the only reference cannot delete the recording target, even from a pending confirmation', async t => {
   let assets, source, confirm, busy = false

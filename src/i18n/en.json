@@ -917,6 +917,7 @@
     "recordingSavedOnSeparateTrack": "Recording added to a new track to preserve locked clips.",
     "recordingCancelled": "Recording discarded",
     "recordingFailed": "Recording failed: {detail}",
+    "recordingInputEnded": "Audio input was interrupted. Recording stopped.",
     "recordingDeviceFailed": "Could not read audio input devices: {detail}",
     "recordingUnsupported": "The current system WebView does not support microphone recording.",
     "recordingPlaybackFailed": "Recording accompaniment could not start. Check the audio output and plugin status, then try again.",
