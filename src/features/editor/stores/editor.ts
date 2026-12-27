@@ -752,8 +752,11 @@ export const useEditorStore = defineStore('editor', () => {
     const change = next.sourceChange
     if (change) {
       const sources = session.value.sources
-      if (change.source) sources.splice(change.index, 0, change.source)
-      else session.value.sources = sources.filter(source => source.id !== change.id)
+      if (change.source) {
+        sources.splice(change.index, 0, change.source)
+        // A background decode may have completed while the source was removed.
+        if (!change.source.missing && !hasRenderablePeaks(change.source)) ensurePeaksInBackground(change.id)
+      } else session.value.sources = sources.filter(source => source.id !== change.id)
     }
     // Relinking keeps the new source live when an earlier edit is undone or redone.
     const tracks = cloneTracks(next.tracks)
@@ -1337,6 +1340,20 @@ export const useEditorStore = defineStore('editor', () => {
       .every((value) => Number.isFinite(value) && value > 0))
   }
 
+  // Keep the saved length and edits until a replacement covers every clip start.
+  // Marking it offline also prevents playback or export from reading the shorter file.
+  function rejectShortReplacement(source: EditorSource, duration: number) {
+    if (!session.value || !duration || duration >= source.duration
+        || coversClipStarts(session.value.tracks, source.id, duration)) return false
+    if (!source.missing) invalidateSourceAudio(source.path)
+    pendingPeaks.delete(source)
+    source.missing = true
+    source.peaksPath = null
+    source.peaks = []
+    source.channelPeaks = []
+    return true
+  }
+
   // Opening a project can still be probing the old file when the user reimports it.
   function sourceReadGuard(source: EditorSource) {
     const path = source.path
@@ -1377,7 +1394,7 @@ export const useEditorStore = defineStore('editor', () => {
             resolution: WAVEFORM_FULL_RESOLUTION,
           },
         })
-        if (!isCurrent()) return source
+        if (!isCurrent() || rejectShortReplacement(source, result.duration)) return source
         source.peaks = result.peaks?.length ? result.peaks : [-1]
         source.channelPeaks = result.channelPeaks || []
         source.peaksPath = result.peaksPath
@@ -1440,8 +1457,9 @@ export const useEditorStore = defineStore('editor', () => {
         missing: Boolean(source.missing),
       }
       const isCurrent = sourceReadGuard(source)
-      const metadata = await getMetadata(source.path).catch(() => null)
+      let metadata = await getMetadata(source.path).catch(() => null)
       if (!isCurrent()) return
+      if (metadata && rejectShortReplacement(source, metadata.duration)) metadata = null
       source.missing = !metadata
       if (metadata) {
         source.name = metadata.name || source.name
@@ -1484,9 +1502,10 @@ export const useEditorStore = defineStore('editor', () => {
       }
 
       const isCurrent = sourceReadGuard(source)
-      const metadata = await getMetadata(source.path).catch(() => null)
+      let metadata = await getMetadata(source.path).catch(() => null)
       if (!isCurrent()) return
 
+      if (metadata && rejectShortReplacement(source, metadata.duration)) metadata = null
       source.missing = !metadata
       if (source.missing) {
         source.duration = Number(source.duration || 0)
@@ -1573,6 +1592,10 @@ export const useEditorStore = defineStore('editor', () => {
     if (existing) {
       // The file at this path may have been replaced since the asset was first imported.
       const duration = Number(metadata.duration)
+      if (rejectShortReplacement(existing, duration)) {
+        scheduleSave()
+        throw new Error(String(i18n.global.t('editor.assetReimportTooShort')))
+      }
       const sampleRate = Number(metadata.sampleRate)
       const channels = Number(metadata.channels)
       // Durations stored by older projects can differ from a fresh probe by less than a sample.

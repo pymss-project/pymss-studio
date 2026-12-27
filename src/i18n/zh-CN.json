@@ -849,6 +849,7 @@
     "assetRelink": "重新定位",
     "assetRelinkByName": "按文件名批量重连",
     "assetRelinkByNameHint": "选择音频文件后，将在相应目录中查找同名素材。已改名的文件请在素材列表中单独定位。",
+    "assetReimportTooShort": "替换文件未覆盖所有片段的起点。已保留原剪辑并将素材标为离线，请重新连接时长足够的音频。",
     "assetRelinkTooShort": "所选音频短于部分片段的起始偏移，原素材未更改。请选择更长的文件。",
     "assetRelinkTrimmed": "已根据新音频的时长调整超出范围的片段和淡入淡出。",
     "assetRelinkSuccess": "已重连 {count} 个素材",

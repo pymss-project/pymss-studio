@@ -849,6 +849,7 @@
     "assetRelink": "Relink",
     "assetRelinkByName": "Relink by filename",
     "assetRelinkByNameHint": "Select an audio file to search its directory for matching filenames. Relink renamed files individually in the asset list.",
+    "assetReimportTooShort": "The replacement ends before one or more clips can start. Your edits were kept and the asset was marked offline. Relink it to a longer file.",
     "assetRelinkTooShort": "The selected audio ends at or before a clip’s start offset. Choose a longer file. The original asset is unchanged.",
     "assetRelinkTrimmed": "Clips and fades extending beyond the replacement audio have been trimmed.",
     "assetRelinkSuccess": "Relinked {count} assets",

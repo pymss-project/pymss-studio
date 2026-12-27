@@ -326,6 +326,84 @@ test('a rejected manual file is available for a later batch', async t => {
   assert.equal(editor.sourceMap.get('other').path, 'new/take.wav')
 })
 
+test('a shorter reimport cannot erase a clip on another track, even after undo and reopening', async t => {
+  const { editor } = environment(t)
+  const source = editor.session.sources[0]
+  source.role = 'reference'
+  const tail = editor.session.tracks[1].clips[0]
+  Object.assign(tail, { offset: 6, duration: 2 })
+  const invoke = window.__TAURI_INTERNALS__.invoke
+  let duration = 3
+  window.__TAURI_INTERNALS__.invoke = async (command, args) => {
+    if (command === 'import_editor_assets') return { files: [{ path: source.path }], warnings: [] }
+    if (command === 'get_audio_metadata' || command === 'generate_waveform_peaks') {
+      return { name: 'Keys', duration, sampleRate: 48000, channels: 1, peaks: [0.5] }
+    }
+    return invoke(command, args)
+  }
+  const edits = () => editor.session.tracks.flatMap(track => track.clips.map(clip => [clip.id, clip.offset, clip.duration]))
+  const original = edits()
+  const result = await editor.scanAssets([source.path], { addTracks: false })
+  assert.equal(result.warnings.length, 1)
+  assert.deepEqual(result.files, [])
+  assert.deepEqual(edits(), original)
+  assert.equal(source.duration, 12)
+  assert.equal(source.missing, true)
+  assert.equal(editor.canUndo, false)
+  editor.undo()
+  await editor.flushSave()
+  await editor.loadProject('project')
+  await editor.hydrateSessionSources()
+  assert.equal(editor.session.sources[0].missing, true)
+  assert.deepEqual(edits(), original)
+  await editor.flushSave()
+  duration = 12
+  await editor.loadProject('project')
+  assert.equal(editor.session.sources[0].missing, false)
+  assert.deepEqual(edits(), original)
+})
+
+test('a shorter reimport still trims the ends of clips that start inside the new file', async t => {
+  const { editor } = environment(t)
+  const invoke = window.__TAURI_INTERNALS__.invoke
+  window.__TAURI_INTERNALS__.invoke = async (command, args) => {
+    if (command === 'get_audio_metadata' || command === 'generate_waveform_peaks') {
+      return { duration: 4, sampleRate: 48000, channels: 1, peaks: [0.5] }
+    }
+    return invoke(command, args)
+  }
+  const source = await editor.ensureSourceByPath('keys.wav')
+  assert.equal(source.missing, false)
+  assert.equal(source.duration, 4)
+  assert.deepEqual(editor.session.tracks.map(track => track.clips[0].duration), [3, 3])
+})
+
+test('undo restarts missing peaks when a removed reference finished decoding off the timeline', async t => {
+  const { editor } = environment(t)
+  const invoke = window.__TAURI_INTERNALS__.invoke
+  const old = Promise.withResolvers()
+  let reads = 0
+  window.__TAURI_INTERNALS__.invoke = async (command, args) => {
+    if (command === 'import_editor_assets') return { files: [{ path: 'new.wav' }], warnings: [] }
+    if (command === 'generate_waveform_peaks') return ++reads === 1 ? old.promise : { peaks: [0.7] }
+    return invoke(command, args)
+  }
+  await editor.scanAssets(['new.wav'], { addTracks: true })
+  const source = editor.session.sources.find(item => item.path === 'new.wav')
+  assert.equal(reads, 1)
+  editor.removeSource(source.id)
+  old.resolve({ peaks: [0.2] })
+  await new Promise(resolve => setImmediate(resolve))
+  editor.undo()
+  await new Promise(resolve => setImmediate(resolve))
+  assert.deepEqual(editor.sourceMap.get(source.id).peaks, [0.7])
+  assert.equal(reads, 2)
+  editor.redo()
+  editor.undo()
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(reads, 2)
+})
+
 test('reimporting a replaced file refreshes cached and pending zoomed waveform blocks', async t => {
   const { editor } = environment(t)
   const { requestDetailBlocks, detailBlock } = await vite.ssrLoadModule('/src/features/editor/utils/editorWaveformDetail.ts')
