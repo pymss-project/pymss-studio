@@ -510,6 +510,7 @@ test('migration views distinguish a real zero byte count from an unavailable mea
 test('the close prompt only offers recovery actions available for the failed operation', async () => {
   for (const [operation, expected] of [
     ['empty-recording', ['common.continueUsing', 'common.close']],
+    ['partial-recording', ['common.continueUsing', 'tasks.discardAndClose', 'tasks.savePartialRecordingAndClose']],
     ['delete-recording', ['common.continueUsing', 'tasks.keepRecordingAndClose', 'tasks.retryRecordingDeleteAndClose']],
     ['save', ['common.continueUsing', 'tasks.discardAndClose', 'tasks.retrySaveAndClose']],
   ]) {
@@ -527,6 +528,7 @@ test('the close prompt only offers recovery actions available for the failed ope
       const content = Array.from(prompt.content().children).filter(Boolean).map(node => node.children)
       assert.equal(content.includes('tasks.closeSaveFailedContent'), operation === 'save')
       assert.equal(content.includes('tasks.closeRecordingEmpty'), operation === 'empty-recording')
+      assert.equal(content.includes('editor.recordingPartial'), operation === 'partial-recording')
       assert.ok(content.includes('File locked'))
       buttons[index].props.onClick()
       assert.equal(await decision, action)

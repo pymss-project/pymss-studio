@@ -27,7 +27,7 @@ const renderer = createRenderer({
   parentNode: () => null, nextSibling: () => null,
 })
 
-async function capture(t, failure, configure, { feedFirst = true } = {}) {
+async function capture(t, failure, configure, { feedFirst = true, duringPlayback } = {}) {
   const calls = []
   const captureErrors = []
   const interruptions = []
@@ -94,7 +94,12 @@ async function capture(t, failure, configure, { feedFirst = true } = {}) {
   const app = renderer.createApp({
     setup() {
       recording = useEditorRecording({
-        editor, currentTime: ref(0), pausePlayback: () => true, requestPlayback: async () => true,
+        editor, currentTime: ref(0), pausePlayback: () => true,
+        requestPlayback: async () => {
+          if (duringPlayback) await duringPlayback(editor)
+          if (failure === 'input-ended') inputs.at(-1).disconnect()
+          return failure !== 'playback'
+        },
         onCaptureError: detail => captureErrors.push(detail),
         onInputEnded: (result, detail) => interruptions.push({ result, detail }),
       })
@@ -107,11 +112,70 @@ async function capture(t, failure, configure, { feedFirst = true } = {}) {
     app.unmount()
     disposePinia(pinia)
   })
-  assert.ok(await recording.startRecording(), recording.error.value)
+  const started = await recording.startRecording()
+  assert.equal(started, failure !== 'input-ended' && failure !== 'playback', recording.error.value)
   const feed = () => processor.onaudioprocess({ inputBuffer: { getChannelData: () => new Float32Array(4096).fill(0.2) } })
   if (feedFirst) feed()
   return { editor, recording, calls, projects, feed, captureErrors, inputs, interruptions, recover: () => { failure = null } }
 }
+
+for (const failure of ['input-ended', 'playback']) {
+  for (const existing of [false, true]) {
+    test(`failed recording preparation (${failure}) preserves ${existing ? 'an existing recording' : 'the original non-recording'} track and history`, async t => {
+      const { editor, recording, projects, calls } = await capture(t, failure, editor => {
+        if (!existing) editor.session.tracks[0].role = 'stem'
+        editor.session.pluginChain = [{ id: 'slot', path: 'effect.vst3', pluginId: 'fx', format: 'vst3', bypassed: false }]
+      }, { feedFirst: false })
+      assert.equal(recording.state.value, 'idle')
+      assert.equal(recording.targetTrackId.value, null)
+      assert.equal(calls.filter(cmd => cmd === 'cancel_editor_recording').length, 1)
+      await editor.flushSave()
+      assert.deepEqual(projects.at(-1).tracks.map(track => track.id), ['track'])
+      assert.equal(editor.selectedTrackId, 'track')
+      assert.equal(editor.canUndo, false)
+    })
+  }
+}
+
+for (const failure of ['input-ended', null]) {
+  test(`mix edits during ${failure ? 'failed' : 'successful'} preparation keep their own undo step`, async t => {
+    const { editor, recording, projects } = await capture(t, failure, editor => {
+      Object.assign(editor.session.tracks[0], { role: 'stem', muted: false })
+      editor.session.pluginChain = [{ id: 'slot', path: 'effect.vst3', pluginId: 'fx', format: 'vst3', bypassed: false }]
+    }, { feedFirst: false, duringPlayback: async editor => {
+      editor.toggleTrackFlag('track', 'muted')
+      await editor.flushSave()
+    } })
+    assert.equal(projects[0].tracks.length, 1)
+    assert.equal(projects[0].tracks[0].muted, true)
+    if (!failure) {
+      await recording.cancelRecording()
+      editor.undo()
+    }
+    assert.equal(editor.session.tracks.length, 1)
+    assert.equal(editor.session.tracks[0].muted, true)
+    editor.undo()
+    assert.equal(editor.session.tracks[0].muted, false)
+    assert.equal(editor.session.tracks.length, 1)
+    assert.equal(editor.canUndo, false)
+  })
+}
+
+test('a new recording track is committed once when preparation succeeds', async t => {
+  const { editor, recording } = await capture(t, null, editor => {
+    editor.session.tracks[0].role = 'stem'
+    editor.session.pluginChain = [{ id: 'slot', path: 'effect.vst3', pluginId: 'fx', format: 'vst3', bypassed: false }]
+  })
+  assert.equal(editor.session.tracks.length, 2)
+  assert.equal(editor.selectedTrackId, recording.targetTrackId.value)
+  const result = await recording.stopRecording()
+  assert.equal(result.partial, false)
+  assert.equal(editor.session.tracks[1].clips.length, 1)
+  editor.undo()
+  assert.equal(editor.session.tracks[1].clips.length, 0)
+  editor.undo()
+  assert.deepEqual(editor.session.tracks.map(track => track.id), ['track'])
+})
 
 for (const native of [false, true]) {
   test(`ending the active input flushes the last partial chunk once with ${native ? 'native' : 'web'} playback`, async t => {
@@ -439,6 +503,48 @@ test('closing joins the first failed write already being stopped, without prompt
   await runWindowCloseGuards()
 })
 
+for (const duringClose of [false, true]) {
+  test(`a partial recording requires explicit confirmation ${duringClose ? 'during close' : 'after capture stops'}`, async t => {
+    const { calls, recording, feed, recover, projects } = await capture(t, 'append')
+    for (let i = 0; i < (duringClose ? 4 : 7); i++) feed()
+    await new Promise(resolve => setImmediate(resolve))
+    assert.equal(recording.state.value, duringClose ? 'recording' : 'unsaved')
+    const decisions = []
+    await assert.rejects(runWindowCloseGuards(async error => {
+      decisions.push(error.operation)
+      return 'cancel'
+    }), /Write interrupted/)
+    assert.deepEqual(decisions, ['partial-recording'])
+    assert.equal(recording.state.value, 'unsaved')
+    assert.equal(recording.isPartial.value, true)
+    assert.ok(!calls.includes('finish_editor_recording'))
+    recover()
+    await runWindowCloseGuards(async error => {
+      decisions.push(error.operation)
+      assert.equal(decisions.length, 2)
+      return 'retry'
+    })
+    assert.deepEqual(decisions, ['partial-recording', 'partial-recording'])
+    assert.equal(recording.state.value, 'idle')
+    assert.equal(recording.isPartial.value, false)
+    assert.equal(projects.at(-1).tracks[0].clips.length, 1)
+    assert.equal(calls.filter(call => call === 'append_editor_recording_chunk').length, 2)
+    assert.equal(calls.filter(call => call === 'finish_editor_recording').length, 1)
+  })
+}
+
+test('discarding a partial recording from close never publishes a WAV', async t => {
+  const { recording, feed, calls } = await capture(t, 'append')
+  for (let i = 0; i < 4; i++) feed()
+  await runWindowCloseGuards(async error => {
+    assert.equal(error.operation, 'partial-recording')
+    return 'discard'
+  })
+  assert.equal(recording.state.value, 'idle')
+  assert.ok(!calls.includes('finish_editor_recording'))
+  assert.equal(calls.at(-1), 'cancel_editor_recording')
+})
+
 test('a failed later chunk allows saving the audio already written', async t => {
   const { calls, recording, feed, recover } = await capture(t, 'append')
   for (let i = 0; i < 4; i++) feed()
@@ -447,7 +553,8 @@ test('a failed later chunk allows saving the audio already written', async t => 
   assert.match(recording.error.value, /Write interrupted/)
   assert.ok(!calls.includes('cancel_editor_recording'))
   recover()
-  await Promise.all([recording.stopRecording(), recording.stopRecording()])
+  const [saved] = await Promise.all([recording.stopRecording(), recording.stopRecording()])
+  assert.equal(saved.partial, true)
   assert.equal(calls.filter(call => call === 'append_editor_recording_chunk').length, 2)
   assert.deepEqual(calls.slice(-2), ['finish_editor_recording', 'attach'])
   assert.equal(calls.filter(call => call === 'attach').length, 1)

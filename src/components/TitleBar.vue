@@ -71,6 +71,11 @@ async function toggleMaximize() {
 function confirmPersistenceFailure(error: WindowClosePersistenceError) {
   const deletingRecording = error.operation === 'delete-recording'
   const emptyRecording = error.operation === 'empty-recording'
+  const partialRecording = error.operation === 'partial-recording'
+  const description = emptyRecording ? 'tasks.closeRecordingEmpty'
+    : partialRecording ? 'editor.recordingPartial' : 'tasks.closeSaveFailedContent'
+  const retryText = deletingRecording ? 'tasks.retryRecordingDeleteAndClose'
+    : partialRecording ? 'tasks.savePartialRecordingAndClose' : 'tasks.retrySaveAndClose'
   return new Promise<WindowCloseRecovery>(resolve => {
     let settled = false
     const finish = (action: WindowCloseRecovery) => {
@@ -85,7 +90,7 @@ function confirmPersistenceFailure(error: WindowClosePersistenceError) {
     const prompt = dialog.warning({
       title: t('tasks.closeSaveFailedTitle'),
       content: () => h('div', [
-        deletingRecording ? null : h('p', t(emptyRecording ? 'tasks.closeRecordingEmpty' : 'tasks.closeSaveFailedContent')),
+        deletingRecording ? null : h('p', t(description)),
         h('p', { style: 'white-space: pre-wrap; overflow-wrap: anywhere' }, error.message),
       ]),
       action: () => h('div', { style: 'display: flex; flex-wrap: wrap; gap: 8px; justify-content: flex-end', onKeydown: (event: KeyboardEvent) => {
@@ -96,7 +101,7 @@ function confirmPersistenceFailure(error: WindowClosePersistenceError) {
         emptyRecording
           ? h(NButton, { type: 'primary', onClick: () => finish('discard') }, { default: () => t('common.close') })
           : h(NButton, { type: 'error', secondary: true, onClick: () => finish('discard') }, { default: () => t(deletingRecording ? 'tasks.keepRecordingAndClose' : 'tasks.discardAndClose') }),
-        emptyRecording ? null : h(NButton, { type: 'primary', onClick: () => finish('retry') }, { default: () => t(deletingRecording ? 'tasks.retryRecordingDeleteAndClose' : 'tasks.retrySaveAndClose') }),
+        emptyRecording ? null : h(NButton, { type: 'primary', onClick: () => finish('retry') }, { default: () => t(retryText) }),
       ]),
       onClose: () => finish('cancel'),
       onMaskClick: () => finish('cancel'),

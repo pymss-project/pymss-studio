@@ -62,6 +62,7 @@ const props = defineProps<{
   missingAssetPreview?: string[]
   relinkingMissingAssets?: boolean
   recordingState?: RecordingState
+  recordingPartial?: boolean
   recordingStartDisabled?: boolean
   recordingDevices?: Array<{ deviceId: string; label: string }>
   recordingDeviceId?: string
@@ -143,8 +144,9 @@ const recordingUnsaved = computed(() => recordingState.value === 'unsaved')
 const discardFailed = computed(() => recordingState.value === 'discard-failed')
 const recordingActive = computed(() => recordingState.value === 'recording' || recordingUnsaved.value || discardFailed.value)
 const recordingPending = computed(() => recordingState.value === 'preparing' || recordingState.value === 'stopping')
+const retryRecordingLabel = computed(() => t(props.recordingPartial ? 'editor.recordingSavePartial' : 'editor.recordingRetry'))
 const recordAction = computed(() => discardFailed.value ? t('editor.recordingRetryDiscard')
-  : recordingUnsaved.value ? t('editor.recordingRetry')
+  : recordingUnsaved.value ? retryRecordingLabel.value
   : recordingActive.value ? t('editor.recordingStop') : t('editor.recordingStart'))
 watch([recordingUnsaved, discardFailed], ([unsaved, failed]) => { recordingPopoverOpen.value = unsaved || failed })
 const recordingDeviceOptions = computed(() => [
@@ -355,10 +357,10 @@ function clearTransportPressed() {
               </div>
               <p v-if="recordingError" class="recording-popover__error">{{ recordingError }}</p>
               <p v-else class="recording-popover__hint">{{ t('editor.recordingHint') }}</p>
-              <p v-if="recordingUnsaved" class="recording-popover__hint">{{ t('editor.recordingUnsaved') }}</p>
+              <p v-if="recordingUnsaved" class="recording-popover__hint">{{ t(recordingPartial ? 'editor.recordingPartial' : 'editor.recordingUnsaved') }}</p>
               <div class="recording-popover__actions">
                 <n-button v-if="recordingUnsaved" size="tiny" type="primary" @click="emit('toggleRecording')">
-                  {{ t('editor.recordingRetry') }}
+                  {{ retryRecordingLabel }}
                 </n-button>
                 <n-button
                   v-if="!recordingActive && !recordingPending"

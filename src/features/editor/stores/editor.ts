@@ -516,20 +516,6 @@ function normalizeSession(session: PersistedSession): EditorSession {
   }
 }
 
-function toPersistedSession(session: EditorSession) {
-  return {
-    ...session,
-    version: pluginProjectVersion(session),
-    pluginChain: clonePluginChain(session.pluginChain),
-    tracks: cloneTracks(session.tracks),
-    sources: session.sources.map((source) => ({
-      ...source,
-      peaks: [],
-      channelPeaks: [],
-    })),
-  }
-}
-
 const hasPeaks = (p?: number[]) => p !== undefined && p.length > 0 && !(p.length === 1 && p[0] === -1)
 
 function hasRenderablePeaks(source: EditorSource) {
@@ -730,13 +716,34 @@ export const useEditorStore = defineStore('editor', () => {
     return session.value ? timelineDuration(session.value.tracks, sourceMap.value) : 0
   })
 
+  // The playback graph includes a provisional recording track. Saves and unrelated
+  // mixer edits must only see committed tracks until capture actually starts.
+  let preparingTrackId: string | null = null
+  function committedTracks(tracks: EditorTrack[]) {
+    return cloneTracks(preparingTrackId ? tracks.filter(track => track.id !== preparingTrackId) : tracks)
+  }
+
+  function toPersistedSession(project: EditorSession) {
+    return {
+      ...project,
+      version: pluginProjectVersion(project),
+      pluginChain: clonePluginChain(project.pluginChain),
+      tracks: committedTracks(project.tracks),
+      sources: project.sources.map((source) => ({
+        ...source,
+        peaks: [],
+        channelPeaks: [],
+      })),
+    }
+  }
+
   function snapshot(sourceId?: string): HistorySnapshot | null {
     if (!session.value) return null
     // A removal changes one asset. Keep unrelated imports, relinks and waveform caches live.
     const sources = session.value.sources
     const index = sourceId ? sources.findIndex(source => source.id === sourceId) : -1
     return {
-      tracks: cloneTracks(session.value.tracks),
+      tracks: committedTracks(session.value.tracks),
       sourceChange: sourceId ? { id: sourceId, index, source: sources[index] } : undefined,
       masterVolume: session.value.masterVolume,
       masterPan: session.value.masterPan,
@@ -1726,6 +1733,33 @@ export const useEditorStore = defineStore('editor', () => {
     return track
   }
 
+  // The native graph needs the target before playback starts. Commit the edit only once
+  // the input and accompaniment are ready, without undoing unrelated changes on failure.
+  function prepareRecordingTrack() {
+    const project = session.value
+    if (!project) throw new Error('Editor session is not loaded')
+    const previousSelection = selectedTrackId.value
+    const track = newRecordingTrack(project.tracks)
+    preparingTrackId = track.id
+    project.tracks.push(track)
+    return {
+      track,
+      commit() {
+        pushHistory()
+        preparingTrackId = null
+        selectTrack(track.id)
+        scheduleSave()
+      },
+      cancel() {
+        preparingTrackId = null
+        const index = project.tracks.indexOf(track)
+        if (index < 0 || track.clips?.length || track.pluginChain?.length) return
+        project.tracks.splice(index, 1)
+        if (project === session.value && selectedTrackId.value === track.id) selectTrack(previousSelection)
+      },
+    }
+  }
+
   function addRecordingTrack() {
     if (!session.value) throw new Error('Editor session is not loaded')
     pushHistory()
@@ -2696,6 +2730,7 @@ export const useEditorStore = defineStore('editor', () => {
     addReferenceSourceByPath,
     addTrackFromSourceId,
     addEmptyTrack,
+    prepareRecordingTrack,
     addRecordingTrack,
     addRecordingClip,
     scanAssets,

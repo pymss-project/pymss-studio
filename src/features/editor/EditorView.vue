@@ -200,6 +200,7 @@ const {
   devices: recordingDevices,
   selectedDeviceId: recordingDeviceId,
   state: recordingState,
+  isPartial: recordingPartial,
   isRecording,
   isBusy: recordingBusy,
   inputLevel: recordingInputLevel,
@@ -335,7 +336,9 @@ async function handleRecordingToggle() {
     return
   }
   if (completed) {
-    message.success(t(completed.lockedOverlap ? 'editor.recordingSavedOnSeparateTrack' : 'editor.recordingSaved'))
+    const saved = t(completed.lockedOverlap ? 'editor.recordingSavedOnSeparateTrack' : 'editor.recordingSaved')
+    if (completed.partial) message.warning(`${saved} ${t('editor.recordingPartialSaved')}`)
+    else message.success(saved)
   }
 }
 
@@ -753,6 +756,7 @@ watch(
         :missing-asset-preview="missingAssetPreview"
         :relinking-missing-assets="relinkingMissingAssets"
         :recording-state="recordingState"
+        :recording-partial="recordingPartial"
         :recording-start-disabled="isImportingExternal || isTutorialFrame()"
         :recording-devices="recordingDevices"
         :recording-device-id="recordingDeviceId"
