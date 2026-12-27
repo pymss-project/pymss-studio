@@ -3,8 +3,8 @@ export type WindowCloseRecovery = 'retry' | 'discard' | 'cancel'
 
 export class WindowClosePersistenceError extends Error {
   readonly discardAndRelease?: () => Promise<void>
-  readonly operation: 'save' | 'delete-recording'
-  constructor(cause: unknown, discardAndRelease?: () => Promise<void>, operation: 'save' | 'delete-recording' = 'save') {
+  readonly operation: 'save' | 'delete-recording' | 'empty-recording'
+  constructor(cause: unknown, discardAndRelease?: () => Promise<void>, operation: WindowClosePersistenceError['operation'] = 'save') {
     super(cause instanceof Error ? cause.message : String(cause))
     this.name = 'WindowClosePersistenceError'
     this.discardAndRelease = discardAndRelease

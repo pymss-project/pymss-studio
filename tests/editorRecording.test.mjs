@@ -343,6 +343,42 @@ test('an explicit stop leaves reporting of its first write error to the caller',
   assert.deepEqual(captureErrors, [])
 })
 
+for (const decision of ['cancel', 'discard']) {
+  test(`a first write failure during close requires acknowledgement (${decision})`, async t => {
+    const { recording, calls, captureErrors, projects } = await capture(t, 'first-append')
+    let prompts = 0
+    const closing = runWindowCloseGuards(async error => {
+      prompts++
+      assert.equal(error.operation, 'empty-recording')
+      assert.match(error.message, /Write interrupted/)
+      assert.equal(error.discardAndRelease, undefined)
+      return decision
+    })
+    if (decision === 'cancel') {
+      await assert.rejects(closing, /Write interrupted/)
+      await runWindowCloseGuards()
+    } else await closing
+    assert.equal(prompts, 1)
+    assert.deepEqual(captureErrors, [])
+    assert.equal(recording.state.value, 'idle')
+    assert.equal(calls.filter(call => call === 'cancel_editor_recording').length, 1)
+    assert.ok(!calls.includes('finish_editor_recording'))
+    assert.equal(projects.at(-1).sources.length, 0)
+  })
+}
+
+test('closing joins the first failed write already being stopped, without prompting on the next close', async t => {
+  const { recording } = await capture(t, 'first-append')
+  const stopping = recording.stopRecording()
+  const closing = runWindowCloseGuards(async error => {
+    assert.equal(error.operation, 'empty-recording')
+    return 'cancel'
+  })
+  await assert.rejects(closing, /Write interrupted/)
+  assert.equal(await stopping, null)
+  await runWindowCloseGuards()
+})
+
 test('a failed later chunk allows saving the audio already written', async t => {
   const { calls, recording, feed, recover } = await capture(t, 'append')
   for (let i = 0; i < 4; i++) feed()

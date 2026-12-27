@@ -338,6 +338,7 @@
     "closeForceFailed": "强制退出失败，应用保持打开。",
     "closeFailed": "关闭窗口失败，应用保持打开。",
     "closeSaveFailedTitle": "无法完成窗口关闭",
+    "closeRecordingEmpty": "本次录音写入失败，未保存任何音频。是否继续关闭窗口？",
     "closeSaveFailedContent": "保存数据或释放资源时发生错误。请重试或继续使用。若选择放弃修改并关闭，未保存的更改将丢失。",
     "discardAndClose": "放弃修改并关闭",
     "retrySaveAndClose": "重试保存并关闭",

@@ -558,6 +558,7 @@ export function useEditorRecording(options: RecordingOptions) {
   }
 
   async function settleRecording(finalizeActive: boolean) {
+    const closingTake = finalizeActive && (stopTask !== null || state.value === 'recording')
     try {
       if (stopTask) await stopTask
       else if (finalizeActive && (state.value === 'recording' || state.value === 'unsaved')) await stopRecording()
@@ -567,6 +568,10 @@ export function useEditorRecording(options: RecordingOptions) {
     } catch (cause) {
       if (state.value !== 'discard-failed') throw cause
       throw new WindowClosePersistenceError(cause, async () => keepRecordingFile(), 'delete-recording')
+    }
+    // When close flushes the first chunk, there is no saved audio to retry.
+    if (closingTake && state.value === 'idle' && appendError && !hasWrittenAudio) {
+      throw new WindowClosePersistenceError(appendError, undefined, 'empty-recording')
     }
     if (finalizeActive && state.value === 'unsaved') {
       throw new WindowClosePersistenceError(error.value || message('editor.recordingUnsaved'), async () => { await cancelRecording() })

@@ -338,6 +338,7 @@
     "closeForceFailed": "Force quit failed. The app stays open.",
     "closeFailed": "Failed to close the window. The app stays open.",
     "closeSaveFailedTitle": "Unable to finish closing",
+    "closeRecordingEmpty": "The recording could not be written. No audio was saved. Close the window anyway?",
     "closeSaveFailedContent": "Data could not be saved or resources could not be released. Retry or continue using the app. Closing without saving will discard unsaved changes.",
     "discardAndClose": "Discard changes and close",
     "retrySaveAndClose": "Retry saving and close",
