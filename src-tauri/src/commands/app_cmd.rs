@@ -3549,11 +3549,20 @@ fn finalize_recording(
     let data_len = data_len_u64 as u32;
     let output_path = recordings_dir.join(format!("{recording_id}.wav"));
     let output_partial_path = recordings_dir.join(format!("{recording_id}.wav.partial"));
+    if output_path.is_file() {
+        return Err(AppError::Worker("The recording WAV has already been published".into()));
+    }
     let mut input = std::fs::File::open(&partial_path)?;
-    let mut output = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&output_partial_path)?;
+    let create_wave = || OpenOptions::new().write(true).create_new(true).open(&output_partial_path);
+    let mut output = match create_wave() {
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            // A failed publication may have left this take's temporary WAV locked.
+            // Rebuild it from the retained PCM only after the file can be removed.
+            std::fs::remove_file(&output_partial_path)?;
+            create_wave()?
+        }
+        result => result?,
+    };
     let write_result = (|| -> AppResult<()> {
         output.write_all(&pcm_wav_header(data_len, sample_rate, channels)?)?;
         std::io::copy(&mut input, &mut output)?;
@@ -4188,6 +4197,46 @@ mod tests {
         assert_eq!(result.name, "recording_1.wav");
         assert_eq!(&fs::read(wav).unwrap()[44..], &samples);
         assert!(!pcm.exists());
+    }
+
+    #[test]
+    fn recording_retry_replaces_only_its_unpublished_wave() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let pcm = root.join("recording_1.pcm.partial");
+        let partial = root.join("recording_1.wav.partial");
+        let other = root.join("recording_2.wav.partial");
+        let samples = [1_u8, 0, 2, 0];
+        fs::write(&pcm, samples).unwrap();
+        fs::write(&partial, b"unfinished").unwrap();
+        fs::write(&other, b"other take").unwrap();
+
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            let locked = OpenOptions::new().read(true).share_mode(0).open(&partial).unwrap();
+            assert!(finalize_recording(root, "recording_1", 48_000, 1).is_err());
+            assert_eq!(fs::read(&pcm).unwrap(), samples);
+            drop(locked);
+        }
+        finalize_recording(root, "recording_1", 48_000, 1).unwrap();
+        assert_eq!(&fs::read(root.join("recording_1.wav")).unwrap()[44..], &samples);
+        assert_eq!(fs::read(other).unwrap(), b"other take");
+        assert!(!partial.exists() && !pcm.exists());
+    }
+
+    #[test]
+    fn recording_retry_preserves_an_already_published_wave() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let pcm = root.join("recording_1.pcm.partial");
+        let published = root.join("recording_1.wav");
+        let samples = [1_u8, 0, 2, 0];
+        fs::write(&pcm, samples).unwrap();
+        fs::write(&published, b"published").unwrap();
+        assert!(finalize_recording(root, "recording_1", 48_000, 1).is_err());
+        assert_eq!(fs::read(&pcm).unwrap(), samples);
+        assert_eq!(fs::read(published).unwrap(), b"published");
     }
 
     #[test]
