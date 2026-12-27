@@ -858,7 +858,10 @@ export const useEditorStore = defineStore('editor', () => {
 
   async function capturePluginState(project: EditorSession, force = false, recovery = false) {
     try {
-      return await snapshotPluginStates(project, { force, recovery })
+      // The host cannot load an audible offline source. Capture the surviving graph
+      // so the project can still be saved before relinking, without replacing edited slots.
+      const offline = project === session.value && missingSourcesInUse({ skipZeroGain: true }).length > 0
+      return await snapshotPluginStates(project, { force, recovery: recovery || offline })
     } catch (cause) {
       const detail = cause instanceof Error ? cause.message : String(cause)
       const error = cause instanceof PluginHostDialogPendingError ? detail : String(i18n.global.t('editor.plugins.stateCaptureFailed', { detail }))
@@ -1342,16 +1345,19 @@ export const useEditorStore = defineStore('editor', () => {
 
   // Keep the saved length and edits until a replacement covers every clip start.
   // Marking it offline also prevents playback or export from reading the shorter file.
-  function rejectShortReplacement(source: EditorSource, duration: number) {
-    if (!session.value || !duration || duration >= source.duration
-        || coversClipStarts(session.value.tracks, source.id, duration)) return false
-    if (!source.missing) invalidateSourceAudio(source.path)
-    pendingPeaks.delete(source)
+  function rejectShortReplacement(source: EditorSource, duration: number, tracks = session.value?.tracks) {
+    if (!tracks || !duration || duration >= source.duration || coversClipStarts(tracks, source.id, duration)) return false
+    if (!source.missing) clearReplacedAudio(source)
     source.missing = true
+    return true
+  }
+
+  function clearReplacedAudio(source: EditorSource) {
+    invalidateSourceAudio(source.path)
+    pendingPeaks.delete(source)
     source.peaksPath = null
     source.peaks = []
     source.channelPeaks = []
-    return true
   }
 
   // Opening a project can still be probing the old file when the user reimports it.
@@ -1398,7 +1404,7 @@ export const useEditorStore = defineStore('editor', () => {
         source.peaks = result.peaks?.length ? result.peaks : [-1]
         source.channelPeaks = result.channelPeaks || []
         source.peaksPath = result.peaksPath
-        source.duration = Number(result.duration || source.duration)
+        updateSourceDuration(source, result.duration)
         source.sampleRate = Number(result.sampleRate || source.sampleRate)
         source.channels = Number(result.channels || source.channels)
         return source
@@ -1441,6 +1447,30 @@ export const useEditorStore = defineStore('editor', () => {
       .catch(() => {})
   }
 
+  function updateSourceDuration(source: EditorSource, duration: number) {
+    if (!duration) return
+    const shortened = duration < source.duration
+    source.duration = Number(duration)
+    if (shortened && session.value) fitClipsToSource(session.value.tracks, source)
+  }
+
+  function applySourceMetadata(source: EditorSource, metadata: AudioMetadata | null) {
+    if (!metadata || rejectShortReplacement(source, metadata.duration)) {
+      source.missing = true
+      return
+    }
+    // Cached peaks may already have been loaded using the old project duration.
+    if (metadata.duration > 0 && Math.abs(metadata.duration - source.duration) * metadata.sampleRate >= 0.5) {
+      clearReplacedAudio(source)
+    }
+    source.missing = false
+    source.name = metadata.name || source.name
+    updateSourceDuration(source, metadata.duration)
+    source.sampleRate = Number(metadata.sampleRate || source.sampleRate)
+    const peakChannels = source.channelPeaks?.filter(channel => channel.length).length || 0
+    source.channels = Math.max(Number(metadata.channels || 0), peakChannels, Number(source.channels || 0))
+  }
+
   async function hydrateSourceMetadataState(projectId = session.value?.id || '') {
     if (!session.value || !projectId || session.value.id !== projectId) return false
 
@@ -1457,17 +1487,9 @@ export const useEditorStore = defineStore('editor', () => {
         missing: Boolean(source.missing),
       }
       const isCurrent = sourceReadGuard(source)
-      let metadata = await getMetadata(source.path).catch(() => null)
+      const metadata = await getMetadata(source.path).catch(() => null)
       if (!isCurrent()) return
-      if (metadata && rejectShortReplacement(source, metadata.duration)) metadata = null
-      source.missing = !metadata
-      if (metadata) {
-        source.name = metadata.name || source.name
-        source.duration = Number(metadata.duration || source.duration)
-        source.sampleRate = Number(metadata.sampleRate || source.sampleRate)
-        const peakChannels = source.channelPeaks?.filter(channel => channel.length).length || 0
-        source.channels = Math.max(Number(metadata.channels || 0), peakChannels, Number(source.channels || 0))
-      }
+      applySourceMetadata(source, metadata)
       if (
         source.name !== before.name
         || source.duration !== before.duration
@@ -1502,27 +1524,11 @@ export const useEditorStore = defineStore('editor', () => {
       }
 
       const isCurrent = sourceReadGuard(source)
-      let metadata = await getMetadata(source.path).catch(() => null)
+      const metadata = await getMetadata(source.path).catch(() => null)
       if (!isCurrent()) return
-
-      if (metadata && rejectShortReplacement(source, metadata.duration)) metadata = null
-      source.missing = !metadata
-      if (source.missing) {
-        source.duration = Number(source.duration || 0)
-        source.sampleRate = Number(source.sampleRate || 0)
-        source.channels = Number(source.channels || 0)
-        source.peaks = Array.isArray(source.peaks) ? source.peaks : []
-      } else if (!hasPeaks(source.peaks)) {
+      applySourceMetadata(source, metadata)
+      if (!source.missing && !hasPeaks(source.peaks)) {
         await ensurePeaks(source.id)
-        if (!isCurrent()) return
-      }
-
-      if (metadata) {
-        source.name = metadata.name || source.name
-        source.duration = Number(metadata.duration || source.duration)
-        source.sampleRate = Number(metadata.sampleRate || source.sampleRate)
-        const peakChannels = source.channelPeaks?.filter(channel => channel.length).length || 0
-        source.channels = Math.max(Number(metadata.channels || 0), peakChannels, Number(source.channels || 0))
       }
 
       if (
@@ -1566,13 +1572,17 @@ export const useEditorStore = defineStore('editor', () => {
     return source
   }
 
-  function referenceIdForImport(pathKey: string) {
+  function referenceIdForImport(pathKey: string, duration: number) {
     // Reimport makes the reference live independently of its previous removal.
     // Keep its ID for older track snapshots, but undo/redo must now only change tracks.
     for (let index = undoStack.value.length - 1; index >= 0; index--) {
       const snapshot = undoStack.value[index]
       const removed = snapshot.sourceChange?.source
       if (removed?.role === 'reference' && normalizePathKey(removed.path) === pathKey) {
+        // An undo must still be able to restore the original clips if the replacement is too short.
+        if (rejectShortReplacement(removed, duration, snapshot.tracks)) {
+          throw new Error(String(i18n.global.t('editor.assetReimportTooShort')))
+        }
         invalidateSourceAudio(removed.path)
         delete snapshot.sourceChange
         return removed.id
@@ -1615,7 +1625,7 @@ export const useEditorStore = defineStore('editor', () => {
     const concurrentSource = targetSession.sources.find((source) => normalizePathKey(source.path) === normalized)
     if (concurrentSource) return concurrentSource
     const source: EditorSource = {
-      id: referenceIdForImport(normalized),
+      id: referenceIdForImport(normalized, metadata.duration),
       role: 'reference',
       stemKey: null,
       path,

@@ -325,6 +325,58 @@ function setupPreload(t) {
   return { editor, ops, open, mount, hold() { let release; gate = new Promise(resolve => { release = resolve }); return release } }
 }
 
+test('an offline replacement can be saved and relinked with a live plugin session', async t => {
+  const { editor, mount } = setupPreload(t)
+  const source = { id: 'audio', role: 'reference', path: 'original.wav', name: 'Audio', duration: 12, sampleRate: 48000, channels: 1 }
+  editor.session.sources = [source]
+  editor.session.tracks = [{ id: 'track', sourceId: source.id, volume: 1, pan: 0, muted: false, solo: false,
+    clips: [{ id: 'clip', assetId: source.id, start: 0, offset: 6, duration: 2, volume: 1, muted: false }] }]
+  const invoke = window.__TAURI_INTERNALS__.invoke
+  let failSnapshot = false, matches = 0, saved, updated
+  window.__TAURI_INTERNALS__.invoke = async (command, args) => {
+    if (command === 'import_editor_assets') return { files: [{ path: source.path }], warnings: [] }
+    if (command === 'get_audio_metadata') return { ...source, duration: args.payload.path === 'fixed.wav' ? 12 : 3 }
+    if (command === 'generate_waveform_peaks') return { ...source, peaks: [0.5] }
+    if (command === 'save_editor_project') saved = args.project
+    if (command === 'relink_editor_sources') {
+      matches++
+      assert.equal(saved.sources[0].missing, true)
+      return { project: { sources: [{ ...source, missing: false, path: 'fixed.wav' }] }, relinked: 1, unresolved: [] }
+    }
+    if (args?.request?.op === 'snapshot' && failSnapshot) throw Error('Snapshot failed')
+    if (args?.request?.op === 'update') {
+      if (args.request.project.sources[0].missing) throw Error('Offline source')
+      updated = args.request.project
+    }
+    return invoke(command, args)
+  }
+  const { native, app } = mount()
+  try {
+    assert.equal(await native.play(0), true)
+    await native.pause()
+    const result = await editor.scanAssets([source.path], { addTracks: false })
+    assert.equal(result.warnings.length, 1)
+    assert.equal(saved.pluginChain[0].state, 'captured')
+    failSnapshot = true
+    await assert.rejects(editor.flushSave(), /Snapshot failed/)
+    await assert.rejects(editor.relinkSource(source.id, 'fixed.wav'), /Snapshot failed/)
+    assert.equal(matches, 0)
+    failSnapshot = false
+    await editor.relinkSource(source.id, 'fixed.wav')
+    assert.equal(matches, 1)
+    // Relinking starts background waveform generation. Flush its scheduled save before teardown.
+    await new Promise(resolve => setImmediate(resolve))
+    await editor.flushSave()
+    assert.equal(updated.sources[0].path, 'fixed.wav')
+    assert.equal(saved.sources[0].missing, false)
+    assert.equal(saved.tracks[0].clips[0].offset, 6)
+    assert.equal(saved.pluginChain[0].state, 'captured')
+  } finally {
+    failSnapshot = false
+    app.unmount()
+  }
+})
+
 for (const tempoOnly of [true, false]) {
   test(`same-path reimport updates the native ${tempoOnly ? 'tempo preview' : 'plugin session'} without persisting a revision`, async t => {
     const { editor, ops, mount } = setupPreload(t)

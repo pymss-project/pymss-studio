@@ -363,6 +363,74 @@ test('a shorter reimport cannot erase a clip on another track, even after undo a
   assert.deepEqual(edits(), original)
 })
 
+test('a short reimport after removal preserves the undo snapshot and its source ID', async t => {
+  const { editor } = environment(t)
+  const source = editor.session.sources[0]
+  source.role = 'reference'
+  Object.assign(editor.session.tracks[1].clips[0], { offset: 6, duration: 2 })
+  const invoke = window.__TAURI_INTERNALS__.invoke
+  window.__TAURI_INTERNALS__.invoke = async (command, args) => {
+    if (command === 'import_editor_assets') return { files: [{ path: source.path }], warnings: [] }
+    if (command === 'get_audio_metadata' || command === 'generate_waveform_peaks') {
+      return { ...source, duration: 3, peaks: [0.8] }
+    }
+    return invoke(command, args)
+  }
+  editor.removeSource(source.id)
+  const result = await editor.scanAssets([source.path], { addTracks: false })
+  assert.deepEqual(result.files, [])
+  assert.equal(result.warnings.length, 1)
+  assert.equal(editor.session.sources.length, 0)
+  editor.undo()
+  const restored = () => {
+    assert.equal(editor.sourceMap.get(source.id).duration, 12)
+    assert.equal(editor.sourceMap.get(source.id).missing, true)
+    assert.deepEqual(editor.session.tracks.map(track => track.clips[0].assetId), [source.id, source.id])
+    assert.equal(editor.session.tracks[1].clips[0].offset, 6)
+  }
+  restored()
+  editor.redo()
+  assert.equal(editor.session.sources.length, 0)
+  editor.undo()
+  restored()
+  await editor.flushSave()
+  await editor.loadProject('project')
+  restored()
+})
+
+test('the first open after an external trim fits clips and fades before saving', async t => {
+  const { editor } = environment(t)
+  editor.session.sources[0].peaksPath = 'old-peaks.json'
+  t.mock.method(globalThis, 'fetch', async () => ({ ok: true, json: async () => ({ path: 'keys.wav', peaks: [0.1] }) }))
+  const track = editor.session.tracks[0]
+  Object.assign(track.clips[0], { offset: 1, duration: 10, fadeIn: 6, fadeOut: 4 })
+  Object.assign(track, { fadeIn: 6, fadeOut: 4 })
+  const invoke = window.__TAURI_INTERNALS__.invoke
+  let saved
+  window.__TAURI_INTERNALS__.invoke = async (command, args) => {
+    if (command === 'save_editor_project') saved = args.project
+    if (command === 'get_audio_metadata' || command === 'generate_waveform_peaks') {
+      return { name: 'Keys', duration: 4, sampleRate: 48000, channels: 1, peaks: [0.7] }
+    }
+    return invoke(command, args)
+  }
+  await editor.saveProject()
+  await editor.loadProject('project')
+  await new Promise(resolve => setImmediate(resolve))
+  assert.deepEqual(editor.session.sources[0].peaks, [0.7])
+  for (const project of [editor.session, saved]) {
+    assert.equal(project.sources[0].duration, 4)
+    for (const item of project.tracks) {
+      const clip = item.clips[0]
+      assert.equal(clip.duration, 3)
+      assert.ok(clip.fadeIn <= 3 && clip.fadeOut <= 3)
+      assert.equal(item.fadeIn, clip.fadeIn)
+      assert.equal(item.fadeOut, clip.fadeOut)
+    }
+  }
+  assert.equal(editor.canUndo, false)
+})
+
 test('a shorter reimport still trims the ends of clips that start inside the new file', async t => {
   const { editor } = environment(t)
   const invoke = window.__TAURI_INTERNALS__.invoke
