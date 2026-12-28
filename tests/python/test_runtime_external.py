@@ -690,6 +690,47 @@ class RegisteredRuntimeTests(unittest.TestCase):
             external._candidate_python("relative/python")
         self.assertEqual(raised.exception.code, "EXTERNAL_RUNTIME_PYTHON_INVALID")
 
+    def test_registered_windows_pythons_ignores_non_string_and_blank_registry_values(self):
+        class FakeKey:
+            def __init__(self, path):
+                self.path = path
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                return False
+
+        values = {
+            r"bad-int\InstallPath": {"ExecutablePath": 123, "": ""},
+            r"blank-exe\InstallPath": {"ExecutablePath": "   ", "": r"C:\Python312"},
+            r"good-exe\InstallPath": {"ExecutablePath": r"C:\Python311\python.exe"},
+        }
+        tags = ["bad-int", "blank-exe", "good-exe"]
+
+        class FakeWinreg:
+            HKEY_CURRENT_USER = 1
+            HKEY_LOCAL_MACHINE = 2
+            @staticmethod
+            def OpenKey(hive_or_key, subkey):
+                if hive_or_key == 2:
+                    raise OSError("missing")
+                return FakeKey(subkey)
+            @staticmethod
+            def QueryInfoKey(key):
+                return (len(tags), 0, 0)
+            @staticmethod
+            def EnumKey(key, index):
+                return tags[index]
+            @staticmethod
+            def QueryValueEx(key, name):
+                entry = values.get(key.path, {})
+                if name not in entry:
+                    raise FileNotFoundError(name)
+                return (entry[name], 1)
+
+        with mock.patch.dict(sys.modules, {"winreg": FakeWinreg}):
+            found = list(external._registered_windows_pythons())
+        self.assertEqual(found, [Path(r"C:\Python312") / "python.exe", Path(r"C:\Python311\python.exe")])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1998,9 +1998,34 @@ fn update_inno_display_version(_version: &str) -> AppResult<()> {
     Err(AppError::Worker("Managed updates are supported only on Windows".into()))
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 fn quote_windows_arg(value: &std::ffi::OsStr) -> String {
-    format!("\"{}\"", value.to_string_lossy().replace('"', "\\\""))
+    let text = value.to_string_lossy();
+    let mut out = String::with_capacity(text.len() + 2);
+    out.push('"');
+    let mut backslashes = 0usize;
+    for ch in text.chars() {
+        if ch == '\\' {
+            backslashes += 1;
+        } else if ch == '"' {
+            for _ in 0..(backslashes * 2 + 1) {
+                out.push('\\');
+            }
+            out.push('"');
+            backslashes = 0;
+        } else {
+            for _ in 0..backslashes {
+                out.push('\\');
+            }
+            out.push(ch);
+            backslashes = 0;
+        }
+    }
+    for _ in 0..(backslashes * 2) {
+        out.push('\\');
+    }
+    out.push('"');
+    out
 }
 
 #[cfg(windows)]
@@ -2528,5 +2553,21 @@ mod tests {
         assert_eq!(fs::read_to_string(root.join("python").join("original.txt")).unwrap(), "original");
         assert_eq!(fs::read_to_string(root.join("bin").join("original.txt")).unwrap(), "original-bin");
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn quote_windows_arg_escapes_trailing_and_pre_quote_backslashes() {
+        assert_eq!(
+            super::quote_windows_arg(std::ffi::OsStr::new(r"C:\Program Files\App\")),
+            r#""C:\Program Files\App\\""#
+        );
+        assert_eq!(
+            super::quote_windows_arg(std::ffi::OsStr::new(r#"a\"b"#)),
+            r#""a\\\"b""#
+        );
+        assert_eq!(
+            super::quote_windows_arg(std::ffi::OsStr::new(r"C:\plain\dir")),
+            r#""C:\plain\dir""#
+        );
     }
 }

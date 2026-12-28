@@ -878,6 +878,111 @@ class OptionalRuntimePackageTests(unittest.TestCase):
             optional_packages._install_package("funasr", optional_packages.OPTIONAL_PACKAGES["funasr"], "pypi", "en", runtime=runtime)
         self.assertEqual(previous.read_text(encoding="utf-8"), "preserved")
 
+    def test_external_runtime_treats_base_environment_as_read_only_for_uninstall(self) -> None:
+        runtime = optional_packages.RuntimeContext(
+            Path(sys.executable),
+            "external",
+            "external-demo",
+            self.root / "optional-packages" / "external-demo",
+        )
+        with mock.patch.object(sys, "platform", "win32"), \
+             mock.patch.object(optional_packages, "_environment_version", side_effect=lambda name, rt=None: "1.3.26" if name == "funasr" else None), \
+             mock.patch.object(optional_packages, "_run_process") as run_process:
+            status = optional_packages.optional_package_status("funasr", runtime)
+            self.assertEqual(status["source"], "environment")
+            self.assertFalse(status["canUninstall"])
+            with self.assertRaisesRegex(RuntimeError, "read-only base runtime"):
+                optional_packages._uninstall_package("funasr", runtime=runtime)
+            run_process.assert_not_called()
+
+            # When both a managed sidecar and base copy exist, uninstall deletes only the sidecar.
+            sidecar = optional_packages._package_dir("funasr", runtime)
+            sidecar.mkdir(parents=True)
+            (sidecar / "marker.txt").write_text("sidecar", encoding="utf-8")
+            optional_packages._uninstall_package("funasr", runtime=runtime)
+            self.assertFalse(sidecar.exists())
+            run_process.assert_not_called()
+
+    def test_external_runtime_derives_pytorch_audio_index_from_local_tag(self) -> None:
+        runtime = optional_packages.RuntimeContext(
+            Path(sys.executable),
+            "external",
+            "external-demo",
+            self.root / "optional-packages" / "external-demo",
+        )
+        for torch_version, platform_name, expected in [
+            ("2.7.1+cu128", "win32", ("torchaudio==2.7.1", "https://download.pytorch.org/whl/cu128")),
+            ("2.7.1+xpu", "win32", ("torchaudio==2.7.1", "https://download.pytorch.org/whl/xpu")),
+            ("2.7.1+cpu", "win32", ("torchaudio==2.7.1", "https://download.pytorch.org/whl/cpu")),
+            ("2.7.1+rocm6.3", "linux", ("torchaudio==2.7.1", "https://download.pytorch.org/whl/rocm6.3")),
+            ("2.7.1", "darwin", ("torchaudio==2.7.1", None)),
+        ]:
+            with self.subTest(torch_version=torch_version, platform=platform_name), \
+                 mock.patch.object(sys, "platform", platform_name), \
+                 mock.patch.object(optional_packages, "_environment_version", side_effect=lambda name, rt=None, tv=torch_version: {
+                     "torch": tv, "torchaudio": None,
+                 }.get(name)):
+                self.assertEqual(optional_packages._torchaudio_requirement(runtime), expected)
+
+    def test_external_runtime_supports_windows_rocm_manifest_and_matching_local_tag_pairings(self) -> None:
+        runtime = optional_packages.RuntimeContext(
+            Path(sys.executable),
+            "external",
+            "external-demo",
+            self.root / "optional-packages" / "external-demo",
+        )
+        with mock.patch.object(sys, "platform", "win32"), \
+             mock.patch.object(optional_packages, "_environment_version", side_effect=lambda name, rt=None: {
+                 "torch": "2.13.0+rocm10.0.0", "torchaudio": "2.11.0.2+rocm10.0.0",
+             }.get(name)):
+            self.assertIsNone(optional_packages._torchaudio_requirement(runtime))
+        with mock.patch.object(sys, "platform", "win32"), \
+             mock.patch.object(optional_packages, "_environment_version", side_effect=lambda name, rt=None: {
+                 "torch": "2.13.0+rocm10.0.0", "torchaudio": None,
+             }.get(name)):
+            self.assertEqual(
+                optional_packages._torchaudio_requirement(runtime),
+                ("torchaudio==2.11.0.2+rocm10.0.0", "https://stable.repo.amd.com/rocm/whl-next/"),
+            )
+            plan = optional_packages._component_plan("funasr", runtime, {})
+            self.assertEqual(plan.audio_version, "2.11.0.2+rocm10.0.0")
+            self.assertEqual(plan.fixed["torchaudio"], "2.11.0.2+rocm10.0.0")
+            self.assertEqual(
+                plan.audio_source,
+                ("torchaudio==2.11.0.2+rocm10.0.0", "https://stable.repo.amd.com/rocm/whl-next/"),
+            )
+        with mock.patch.object(sys, "platform", "win32"), \
+             mock.patch.object(optional_packages, "_environment_version", side_effect=lambda name, rt=None: {
+                 "torch": "2.14.0+rocm10.2.0", "torchaudio": "2.12.0+rocm10.2.0",
+             }.get(name)), \
+             mock.patch.object(optional_packages, "_verify_installed_torchaudio_compatible", return_value=True) as verify_ok:
+            self.assertIsNone(optional_packages._torchaudio_requirement(runtime))
+            verify_ok.assert_called_once_with(runtime)
+        with mock.patch.object(sys, "platform", "win32"), \
+             mock.patch.object(optional_packages, "_environment_version", side_effect=lambda name, rt=None: {
+                 "torch": "2.14.0+rocm10.2.0", "torchaudio": "2.0.0+rocm10.2.0",
+             }.get(name)), \
+             mock.patch.object(optional_packages, "_verify_installed_torchaudio_compatible", return_value=False) as verify_bad:
+            with self.assertRaisesRegex(RuntimeError, r"2\.14\.0\+rocm10\.2\.0"):
+                optional_packages._torchaudio_requirement(runtime)
+            verify_bad.assert_called_once_with(runtime)
+
+    def test_external_runtime_unknown_local_tag_skips_when_matching_audio_exists_and_errors_otherwise(self) -> None:
+        runtime = optional_packages.RuntimeContext(
+            Path(sys.executable),
+            "external",
+            "external-demo",
+            self.root / "optional-packages" / "external-demo",
+        )
+        with mock.patch.object(optional_packages, "_environment_version", side_effect=lambda name, rt=None: {
+            "torch": "2.7.1+npu", "torchaudio": "2.7.1+npu",
+        }.get(name)):
+            self.assertIsNone(optional_packages._torchaudio_requirement(runtime))
+        with mock.patch.object(optional_packages, "_environment_version", side_effect=lambda name, rt=None: {
+            "torch": "2.7.1+npu", "torchaudio": None,
+        }.get(name)), self.assertRaisesRegex(RuntimeError, r"2\.7\.1\+npu"):
+            optional_packages._torchaudio_requirement(runtime)
+
 
 class OfflineOptionalPackageTests(unittest.TestCase):
     def test_install_load_and_uninstall_preserve_the_read_only_base(self) -> None:
@@ -992,6 +1097,8 @@ class OfflineOptionalPackageTests(unittest.TestCase):
                     optional_packages._uninstall_package("funasr", runtime=runtime)
                 self.assertFalse(target.exists())
         self.assertEqual(snapshot(), before, "Component management must preserve the fixed runtime")
+
+
 
 
 if __name__ == "__main__":

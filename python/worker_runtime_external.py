@@ -322,9 +322,15 @@ def _registered_windows_pythons() -> Iterator[Path]:
                         tag = winreg.EnumKey(versions, index)
                         with winreg.OpenKey(versions, tag + r"\InstallPath") as key:
                             try:
-                                yield Path(winreg.QueryValueEx(key, "ExecutablePath")[0])
+                                executable = winreg.QueryValueEx(key, "ExecutablePath")[0]
+                                if isinstance(executable, str) and executable.strip():
+                                    yield Path(executable.strip())
+                                    continue
                             except FileNotFoundError:
-                                yield Path(winreg.QueryValueEx(key, "")[0]) / "python.exe"
+                                pass
+                            install_dir = winreg.QueryValueEx(key, "")[0]
+                            if isinstance(install_dir, str) and install_dir.strip():
+                                yield Path(install_dir.strip()) / "python.exe"
                     except OSError:
                         continue
         except OSError:

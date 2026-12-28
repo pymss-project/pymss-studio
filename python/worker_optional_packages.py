@@ -13,6 +13,7 @@ import importlib
 import json
 import os
 import platform
+import re
 import shutil
 import subprocess
 import sys
@@ -426,6 +427,71 @@ def _requirement_package(requirement: str) -> tuple[str, str | None]:
     return canonicalize_name(parsed.name), exact[0] if len(exact) == 1 else None
 
 
+def _is_read_only_base_runtime(runtime: RuntimeContext) -> bool:
+    return sys.platform == "darwin" or runtime.backend == "external"
+
+
+def _profile_audio_runtime_spec(profile: dict[str, Any]) -> tuple[str, str, str | None]:
+    expected = profile["packages"]["torchaudio"]
+    torch_spec = profile["torch"]
+    for value in torch_spec.get("requirements") or []:
+        package_name, version = _requirement_package(str(value))
+        if package_name == "torchaudio":
+            if not _same_version(version, expected):
+                raise RuntimeError("The runtime profile defines an incompatible torchaudio requirement")
+            return expected, str(value), str(torch_spec.get("indexUrl") or "").strip() or None
+    return expected, f"torchaudio=={expected}", str(torch_spec.get("indexUrl") or "").strip() or None
+
+
+def _verify_installed_torchaudio_compatible(runtime: RuntimeContext) -> bool:
+    try:
+        completed = subprocess.run(
+            [str(runtime.executable), "-c", "import torch, torchaudio"],
+            capture_output=True,
+            text=True,
+            timeout=20,
+            check=False,
+        )
+        return completed.returncode == 0
+    except Exception:
+        return False
+
+
+def _external_audio_runtime_spec(
+    runtime: RuntimeContext,
+    torch_version: str,
+    manifest: dict[str, Any] | None = None,
+) -> tuple[str, str, str | None]:
+    base, separator, local = torch_version.partition("+")
+    if not separator:
+        return torch_version, f"torchaudio=={torch_version}", None
+    tag = local.strip().lower()
+    if re.fullmatch(r"(?:cu\d+|cpu|xpu)", tag) or (
+        sys.platform != "win32" and re.fullmatch(r"rocm\d+(?:\.\d+)*", tag)
+    ):
+        return torch_version, f"torchaudio=={base}", f"https://download.pytorch.org/whl/{tag}"
+    if tag.startswith("rocm") and manifest is not None:
+        profile = resolve_profile_for_runtime(manifest, "rocm", torch_version)
+        if profile:
+            return _profile_audio_runtime_spec(profile)
+    installed_audio = _environment_version("torchaudio", runtime)
+    if installed_audio:
+        if _same_version(installed_audio, torch_version):
+            return torch_version, f"torchaudio=={torch_version}", None
+        _audio_base, audio_sep, audio_local = installed_audio.partition("+")
+        if (
+            audio_sep
+            and audio_local.strip().lower() == tag
+            and tag.startswith("rocm")
+            and _verify_installed_torchaudio_compatible(runtime)
+        ):
+            return installed_audio, f"torchaudio=={installed_audio}", None
+    raise RuntimeError(
+        f"Cannot infer a matching torchaudio package index for external PyTorch build {torch_version}. "
+        f"Install matching torchaudio=={torch_version} in the external environment first."
+    )
+
+
 def _audio_runtime_spec(runtime: RuntimeContext, torch_version: str | None = None) -> tuple[str, str, str | None]:
     from worker_bootstrap import _manifest
 
@@ -436,17 +502,11 @@ def _audio_runtime_spec(runtime: RuntimeContext, torch_version: str | None = Non
     spec = backend_spec(manifest, runtime.backend)
     profile = resolve_profile_for_runtime(manifest, runtime.backend, torch_version, profile_id=runtime.profile_id)
     if profile:
-        expected = profile["packages"]["torchaudio"]
-        torch_spec = profile["torch"]
-        for value in torch_spec.get("requirements") or []:
-            package_name, version = _requirement_package(str(value))
-            if package_name == "torchaudio":
-                if not _same_version(version, expected):
-                    raise RuntimeError("The runtime profile defines an incompatible torchaudio requirement")
-                return expected, str(value), str(torch_spec.get("indexUrl") or "").strip() or None
-        return expected, f"torchaudio=={expected}", str(torch_spec.get("indexUrl") or "").strip() or None
+        return _profile_audio_runtime_spec(profile)
     if runtime.backend == "rocm" and sys.platform == "win32":
         raise RuntimeError("The installed ROCm build does not match a runtime profile with a verified torchaudio pairing")
+    if runtime.backend == "external":
+        return _external_audio_runtime_spec(runtime, torch_version, manifest=manifest)
     # Existing CPU, CUDA and Linux ROCm channels pair matching Torch/audio
     # releases. Preserve those channels; Windows ROCm is always explicit above.
     return torch_version, f"torchaudio=={torch_version.split('+', 1)[0]}", str((spec.get("torch") or {}).get("indexUrl") or "").strip() or None
@@ -522,7 +582,7 @@ def optional_package_status(name: Any, runtime: RuntimeContext | None = None) ->
         "present": bool(version),
         "version": version,
         "source": source,
-        "canUninstall": source == "managed" or (source == "environment" and sys.platform != "darwin"),
+        "canUninstall": source == "managed" or (source == "environment" and not _is_read_only_base_runtime(runtime)),
         "issue": issue,
         "runtimeIdentity": runtime.identity,
     }
@@ -616,7 +676,11 @@ def _component_plan(name: str, runtime: RuntimeContext, fixed: dict[str, str]) -
         if not torch_version:
             raise RuntimeError("The active runtime does not include PyTorch")
         expected_audio, audio_requirement, audio_index = _audio_runtime_spec(runtime, torch_version)
-        explicit_pairing = runtime.backend == "rocm" and sys.platform == "win32"
+        _torch_base, torch_sep, torch_local = torch_version.partition("+")
+        explicit_pairing = sys.platform == "win32" and (
+            runtime.backend == "rocm"
+            or (runtime.backend == "external" and bool(torch_sep) and torch_local.strip().lower().startswith("rocm"))
+        )
         audio_version = expected_audio if explicit_pairing else expected_audio.split("+", 1)[0]
         fixed.update({"torch": torch_version, "torchaudio": audio_version})
         for package in ("pymss", "pymss-core"):
@@ -834,11 +898,12 @@ def _uninstall_package(
 ) -> None:
     runtime = runtime or _runtime_context()
     target = _package_dir(name, runtime)
+    read_only_base = _is_read_only_base_runtime(runtime)
     if target.is_dir():
         shutil.rmtree(target)
-    elif sys.platform == "darwin" and _environment_version(name, runtime):
+    elif read_only_base and _environment_version(name, runtime):
         raise RuntimeError("This component is supplied by the read-only base runtime and cannot be uninstalled. The runtime was preserved.")
-    if sys.platform != "darwin" and _environment_version(name, runtime):
+    if not read_only_base and _environment_version(name, runtime):
         _run_process(
             [str(runtime.executable), "-m", "pip", "uninstall", "--yes", name],
             name,

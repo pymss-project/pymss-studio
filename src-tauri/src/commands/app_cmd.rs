@@ -3558,11 +3558,25 @@ fn runtime_core_log_path(runtime_envs: &Path, path: &Path) -> AppResult<PathBuf>
     Ok(log)
 }
 
+#[cfg(any(target_os = "windows", test))]
+fn strip_windows_verbatim_prefix(path: &Path) -> PathBuf {
+    let raw = path.to_string_lossy();
+    if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+        PathBuf::from(format!(r"\\{unc}"))
+    } else if let Some(stripped) = raw.strip_prefix(r"\\?\") {
+        PathBuf::from(stripped)
+    } else {
+        path.to_path_buf()
+    }
+}
+
 #[tauri::command]
 pub async fn open_runtime_core_log(app: AppHandle, path: String) -> AppResult<()> {
     let log = runtime_core_log_path(&storage::runtime_envs_dir(&app)?, Path::new(&path))?;
     #[cfg(target_os = "windows")]
-    Command::new("notepad.exe").arg(log).spawn()?;
+    Command::new("notepad.exe")
+        .arg(strip_windows_verbatim_prefix(&log))
+        .spawn()?;
     #[cfg(target_os = "macos")]
     Command::new("open").arg("-t").arg(log).spawn()?;
     #[cfg(all(unix, not(target_os = "macos")))]
@@ -4715,6 +4729,22 @@ mod tests {
             fs::remove_file(&encoded).unwrap();
         }
         fs::remove_file(wave).unwrap();
+    }
+
+    #[test]
+    fn strip_windows_verbatim_prefix_handles_drive_unc_and_regular_paths() {
+        assert_eq!(
+            strip_windows_verbatim_prefix(Path::new(r"\\?\C:\Users\demo\pymss-core-update.log")),
+            PathBuf::from(r"C:\Users\demo\pymss-core-update.log")
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(Path::new(r"\\?\UNC\server\share\pymss-core-plan.log")),
+            PathBuf::from(r"\\server\share\pymss-core-plan.log")
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(Path::new(r"C:\plain\path.log")),
+            PathBuf::from(r"C:\plain\path.log")
+        );
     }
 
     #[test]
