@@ -15,10 +15,14 @@ mkdir -p .tmp
 
 curl -fsSL "https://api.github.com/orgs/${GH_ORG}/repos?per_page=100" | python3 -c "
 import json,sys
-for r in json.load(sys.stdin): print(r['name']+'\t'+(r['description'] or ''))" > .tmp/repo_list.tsv
+for r in json.load(sys.stdin.buffer):
+    desc = (r['description'] or '').replace('\r', ' ').replace('\n', ' ').replace('\t', ' ')
+    sys.stdout.buffer.write((r['name'] + '\t' + desc + '\n').encode('utf-8'))" > .tmp/repo_list.tsv
 
 failed=0
 while IFS=$'\t' read -r name desc; do
+  name="${name%$'\r'}"
+  desc="${desc%$'\r'}"
   echo "==> importing ${name}"
   if ! gitcode_create_repo "$name" "$desc" import; then
     ((failed+=1))
