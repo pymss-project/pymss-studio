@@ -3,14 +3,14 @@ import { defineStore } from 'pinia'
 import { computed, nextTick, onScopeDispose, ref, toRaw, watch } from 'vue'
 import { invoke } from '@tauri-apps/api/core'
 import i18n from '@/i18n'
-import { isTauriRuntime, loadAppStore, saveAppStore } from '@/utils/appStore'
+import { isTauriRuntime, loadAppStore, saveAppStore, supportsTaskHistoryPatches } from '@/utils/appStore'
 import { useSettingsStore } from '@/stores/settings'
 import { useModelStore, type ModelDefaultInferenceParams, type ModelEntry } from '@/stores/model'
 import { useAppStore } from '@/stores/app'
 import type { WorkflowEntry } from '@/stores/workflow'
 import { useWorkflowNodeStore } from '@/stores/workflowNodes'
 import { appendWorkflowNodeLogs, type WorkflowNodeLogs } from '@/workflows/nodeLogs'
-import { normalizeLogRecord, workerLogRecord, localLogRecord, type LogEntry } from '@/utils/logRecord'
+import { normalizeLogRecord, workerLogRecord, localLogRecord, type LogEntry, type LogRecord } from '@/utils/logRecord'
 import { detectWorkflowFormat, normalizeGraphWorkflowDefinition, WORKFLOW_FORMAT_VERSION } from '@/workflows/formats'
 import {
   countWorkflowSaveOutputs,
@@ -168,6 +168,7 @@ export type SeparationJob = {
 }
 
 type PersistedTaskState = {
+  revision?: string
   tasks?: Partial<SeparationTask>[]
 }
 
@@ -403,6 +404,17 @@ function clamp(value: number, minimum: number, maximum: number) {
 
 function getLogLimit(developerMode: boolean) {
   return developerMode ? DEVELOPER_LOG_LIMIT : NORMAL_LOG_LIMIT
+}
+
+// The worker and Rust collector attach these fields even to a blank log line.
+const GENERIC_LOG_EVENTS = new Set(['', 'legacy', 'log', 'task.log', 'worker.log', 'process.stderr'])
+const LOG_SCOPE_FIELDS = new Set(['processId', 'thread', 'command', 'operationId', 'requestId', 'jobId', 'taskId', 'nodeId', 'taskScope'])
+
+function isEmptyWorkerLog(record: LogRecord) {
+  if (record.message.trim() || record.detail?.trim() || !GENERIC_LOG_EVENTS.has(record.event.trim())) return false
+  return Object.entries(record.context).every(([key, value]) =>
+    LOG_SCOPE_FIELDS.has(key) || value == null || (typeof value === 'string' && !value.trim()),
+  )
 }
 
 function markTaskStarted(task: SeparationTask, at = Date.now()) {
@@ -747,6 +759,8 @@ export const useTaskStore = defineStore('task', () => {
   const pendingResultRemovals = new Set<Promise<number>>()
   let historyVersion = 0
   let savedHistoryVersion = 0
+  let historyRevision: string | undefined
+  const checkpointTasks = new Map<string, SeparationTask>()
   let historySave: { version: number; promise: Promise<void> } | undefined
   let separateStateSaveTimer: ReturnType<typeof setTimeout> | null = null
   let applyingModelDefaults = false
@@ -908,16 +922,33 @@ export const useTaskStore = defineStore('task', () => {
       return persistTasks()
     }
     const version = historyVersion
-    // saveAppStore captures a synchronous JSON snapshot. Skip Vue proxy traversal
-    // for history, including tasks retained by a filtered array.
-    const history = compactWorkbenchTasks(toRaw(tasks.value).map(toRaw))
-    const promise = saveAppStore('task-history', {
-      tasks: history.map(task => ({ ...task, logs: task.logs.slice(-120) })),
+    // Only a full desktop save with unfinished tasks opens a checkpoint series.
+    // Membership changes and batch completion invalidate it before the next write.
+    const patch = historyRevision !== undefined
+    const history = patch
+      ? Array.from(checkpointTasks.values())
+      : compactWorkbenchTasks(toRaw(tasks.value).map(toRaw))
+    if (!patch && supportsTaskHistoryPatches() && history.some(task => !isTerminalTaskStatus(task.status))) {
+      historyRevision = createRunId('history')
+    }
+    const promise = saveAppStore(patch ? 'task-history-patch' : 'task-history', {
+      revision: historyRevision,
+      tasks: history.map(task => ({
+        ...task,
+        // Configuration, including shared workbench inputs, stays in the snapshot.
+        runConfig: patch ? undefined : task.runConfig,
+        logs: task.logs.slice(-120),
+      })),
     } satisfies PersistedTaskState)
+    // New events during I/O belong to the next version, even for the same file.
+    checkpointTasks.clear()
     historySave = { version, promise }
     try {
       await promise
       savedHistoryVersion = version
+    } catch (error) {
+      historyRevision = undefined
+      throw error
     } finally {
       if (historySave?.promise === promise) historySave = undefined
     }
@@ -936,14 +967,16 @@ export const useTaskStore = defineStore('task', () => {
 
   function queuePersist() {
     if (!initialized.value || !ownsTaskHistory) return
+    historyRevision = undefined
     historyVersion++
     if (!saveTimer) saveTimer = setTimeout(savePendingHistory, 120)
   }
 
   // Running logs, progress and intermediate batch results share one snapshot.
   // Submission, batch completion, cancellation and explicit edits save sooner.
-  function queueHistoryCheckpoint() {
+  function queueHistoryCheckpoint(task: SeparationTask) {
     if (!initialized.value || !ownsTaskHistory) return
+    if (historyRevision) checkpointTasks.set(task.id, toRaw(task))
     historyVersion++
     if (saveTimer || progressPersistTimer) return
     progressPersistTimer = setTimeout(savePendingHistory, 3000)
@@ -1301,13 +1334,14 @@ export const useTaskStore = defineStore('task', () => {
     const normalized = values
       .flatMap<LogEntry>((line) => typeof line === 'string' ? line.split(/\r?\n/).map(value => value.trimEnd()).filter(Boolean) : [line])
       .filter(line => typeof line === 'string' || line.legacy || !task.logs.some(previous => typeof previous !== 'string' && previous.id === line.id))
-    if (!normalized.length) return
+    if (!normalized.length) return false
     task.logs.push(...normalized)
     const limit = getLogLimit(settings.developerMode)
     if (task.logs.length > limit) task.logs.splice(0, task.logs.length - limit)
     touch(task)
-    if (isTerminalTaskStatus(task.status)) queuePersist()
-    else queueHistoryCheckpoint()
+    // Terminal events decide when to save after checking the rest of the batch.
+    if (!isTerminalTaskStatus(task.status)) queueHistoryCheckpoint(task)
+    return true
   }
 
   function maxConcurrentSeparations() {
@@ -1868,7 +1902,7 @@ export const useTaskStore = defineStore('task', () => {
       markTaskFinished(task, task.updatedAt)
       queuePersist()
     } else {
-      queueHistoryCheckpoint()
+      queueHistoryCheckpoint(task)
     }
   }
 
@@ -1899,7 +1933,7 @@ export const useTaskStore = defineStore('task', () => {
           ...(typeof actual.fingerprint === 'string' ? { fingerprint: actual.fingerprint } : {}),
           ...(actual.nativeExtras ? { nativeExtras: actual.nativeExtras } : {}) } }
       touch(task)
-      queueHistoryCheckpoint()
+      queueHistoryCheckpoint(task)
     } else if (event.type === 'workflow_execution') {
       // Native graph execution supplies explicit lifecycle events. Do not infer
       // node completion from a progress fraction: output collection still runs
@@ -1966,7 +2000,7 @@ export const useTaskStore = defineStore('task', () => {
         }
       }
       touch(task)
-      queueHistoryCheckpoint()
+      queueHistoryCheckpoint(task)
     } else if (event.type === 'task_progress') {
       // Terminal states are monotonic. A worker may flush a progress line after
       // cancellation or failure has already been observed; never resurrect it.
@@ -2024,12 +2058,18 @@ export const useTaskStore = defineStore('task', () => {
         task.lastProgressAt = Date.now()
       }
       touch(task)
-      queueHistoryCheckpoint()
+      queueHistoryCheckpoint(task)
     } else if (event.type === 'task_log' || event.type === 'worker_log') {
       const record = workerLogRecord(event)
       if ((record.level === 'debug' || record.level === 'trace') && !useSettingsStore().developerMode) return
-      appendTaskLogs(task, record)
-      appendWorkflowNodeLogs(task, record.nodeId, record)
+      if (isEmptyWorkerLog(record)) return
+      const appendedTaskLog = appendTaskLogs(task, record)
+      const appendedNodeLog = appendWorkflowNodeLogs(task, record.nodeId, record)
+      if (!appendedTaskLog && !appendedNodeLog) return
+      if (!appendedTaskLog) {
+        touch(task)
+        if (!isTerminalTaskStatus(task.status)) queueHistoryCheckpoint(task)
+      }
     } else if (event.type === 'error') {
       if (isTerminalTaskStatus(task.status)) return
       if (task.runConfig?.workbench && Array.isArray(event.payload?.outputs)) {
@@ -2115,17 +2155,19 @@ export const useTaskStore = defineStore('task', () => {
       task.progressDetail = undefined
       touch(task)
       markTaskFinished(task, workerEventTime(event.timestamp))
-      queuePersist()
+    } else {
+      return
     }
     if (!isTerminalTaskStatus(task.status)) return
     // A failed or cancelled file also leaves the slot occupied until its batch finishes.
     const batch = task.batchStartedAt ? jobsById.value.get(taskJobId(task))?.members : undefined
     const stillRunning = batch?.some(item => !isTerminalTaskStatus(item.status))
-    if (event.type === 'task_done') {
-      if (stillRunning) queueHistoryCheckpoint()
-      else queuePersist()
+    if (stillRunning) {
+      queueHistoryCheckpoint(task)
+      return
     }
-    if (!stillRunning) scheduleQueue()
+    queuePersist()
+    scheduleQueue()
   }
 
   function addInputFiles(paths: string[]) {
@@ -2506,6 +2548,7 @@ export const useTaskStore = defineStore('task', () => {
     const removedIds = new Set(related.map(task => task.id))
     const previous = [...tasks.value]
     tasks.value = tasks.value.filter(task => !removedIds.has(task.id))
+    historyRevision = undefined
     historyVersion++
     try {
       await persistTasks()
@@ -2567,6 +2610,7 @@ export const useTaskStore = defineStore('task', () => {
     task.progress = 100
     markTaskFinished(task)
     appendTaskLogs(task, 'Cancelled before execution')
+    queuePersist()
     return true
   }
 

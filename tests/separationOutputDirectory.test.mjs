@@ -1813,7 +1813,7 @@ test('progress, stage and log bursts share a checkpoint and the batch end saves 
   await waitForSave()
   const writes = []
   window.__TAURI_INTERNALS__.invoke = async (command, args) => {
-    if (command === 'save_app_store' && args.name === 'task-history') writes.push(args.data)
+    if (command === 'save_app_store' && args.name.startsWith('task-history')) writes.push(args.data)
   }
   t.mock.timers.enable({ apis: ['setTimeout'] })
   const tick = async ms => {
@@ -1844,13 +1844,264 @@ test('progress, stage and log bursts share a checkpoint and the batch end saves 
   }
 })
 
+test('intermediate failures and late logs share the batch checkpoint, including the last error on completion', async t => {
+  const { task } = await resumeRestoredQueue(queuedBatch('errors', 1, 'model'))
+  await waitForSave()
+  const writes = []
+  window.__TAURI_INTERNALS__.invoke = async (command, args) => {
+    if (command === 'save_app_store' && args.name.startsWith('task-history')) writes.push(args.data)
+  }
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const tick = async ms => {
+    t.mock.timers.tick(ms)
+    await new Promise(resolve => setImmediate(resolve))
+  }
+  try {
+    task.handleWorkerEvent({ type: 'error', taskId: 'errors-0', payload: { message: 'Input unavailable' } })
+    await tick(380)
+    task.handleWorkerEvent({ type: 'task_log', taskId: 'errors-0', payload: { message: 'Decoder closed' } })
+    await tick(380)
+    assert.equal(writes.length, 0)
+    await tick(2400)
+    assert.equal(writes.length, 1)
+    const failed = writes[0].tasks.find(item => item.id === 'errors-0')
+    assert.equal(failed.status, 'failed')
+    assert.equal(failed.logs.at(-1).message, 'Decoder closed')
+    task.handleWorkerEvent({ type: 'error', taskId: 'errors-1', payload: { message: 'File offline' } })
+    await tick(150)
+    assert.equal(writes.length, 2)
+    assert.ok(writes[1].tasks.every(item => item.status === 'failed'))
+    assert.equal(writes[1].revision, undefined)
+  } finally {
+    t.mock.timers.reset()
+  }
+})
+
+test('duplicate late logs on terminal tasks do not trigger persistence or reset another batch revision', async t => {
+  const duplicateRecord = {
+    schemaVersion: 1,
+    id: 'dup-late-log-1',
+    timestamp: '2026-12-28T00:00:00.000Z',
+    source: 'worker',
+    level: 'info',
+    logger: 'worker',
+    event: 'task.log',
+    message: 'Already recorded',
+    context: {},
+  }
+  const completed = { ...queuedBatch('finished', 1)[0], status: 'done', logs: [duplicateRecord] }
+  const { task } = await resumeRestoredQueue([completed, ...queuedBatch('active', 1, 'model')])
+  await waitForSave()
+  const writes = []
+  window.__TAURI_INTERNALS__.invoke = async (command, args) => {
+    if (command === 'save_app_store' && args.name.startsWith('task-history')) writes.push(args)
+  }
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const tick = async ms => {
+    t.mock.timers.tick(ms)
+    await new Promise(resolve => setImmediate(resolve))
+  }
+  try {
+    // Replaying an already-recorded log on a finished task must be a no-op and keep active checkpointing intact.
+    task.handleWorkerEvent({ type: 'task_log', taskId: completed.id, payload: { logRecord: duplicateRecord } })
+    await tick(3200)
+    assert.equal(writes.length, 0)
+
+    task.handleWorkerEvent({ type: 'task_progress', taskId: 'active-0', payload: { stage: 'separating', done: 1, total: 3 } })
+    await tick(3200)
+    assert.equal(writes.length, 1)
+    assert.equal(writes[0].name, 'task-history-patch')
+
+    // Replaying a duplicate log on a failed sibling inside an active batch must also be a no-op.
+    task.handleWorkerEvent({ type: 'error', taskId: 'active-0', payload: { message: 'Input unavailable' } })
+    const failedLog = task.getTaskById('active-0').logs.at(-1)
+    await tick(3200)
+    assert.equal(writes.length, 2)
+    assert.equal(writes[1].name, 'task-history-patch')
+    task.handleWorkerEvent({ type: 'task_log', taskId: 'active-0', payload: { logRecord: failedLog } })
+    await tick(3200)
+    assert.equal(writes.length, 2)
+  } finally {
+    t.mock.timers.reset()
+  }
+})
+
+test('empty worker logs leave completed and active tasks untouched while diagnostic records survive', async t => {
+  const completed = { ...queuedBatch('finished', 1)[0], status: 'done' }
+  const { task } = await resumeRestoredQueue([completed, ...queuedBatch('active', 1)])
+  await waitForSave()
+  const writes = []
+  window.__TAURI_INTERNALS__.invoke = async (command, args) => {
+    if (command === 'save_app_store' && args.name.startsWith('task-history')) writes.push(args)
+  }
+  const blank = {
+    schemaVersion: 1, id: 'blank', event: 'log', message: ' \n ', nodeId: 'split',
+    context: { processId: 123, thread: 'MainThread', command: 'infer_workflow', operationId: 'op' },
+  }
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const checkpoint = async () => {
+    t.mock.timers.tick(3200)
+    await new Promise(resolve => setImmediate(resolve))
+  }
+  try {
+    for (const taskId of [completed.id, 'active-0']) {
+      const item = task.getTaskById(taskId)
+      const before = [item.updatedAt, item.logs.length, item.nodeLogs]
+      task.handleWorkerEvent({ type: 'task_log', taskId })
+      task.handleWorkerEvent({ type: 'worker_log', taskId, payload: { message: ' \t\r\n', nodeId: 'split' } })
+      task.handleWorkerEvent({ type: 'task_log', taskId, payload: { logRecord: blank } })
+      await checkpoint()
+      assert.deepEqual(writes.map(write => write.name), [])
+      assert.deepEqual([item.updatedAt, item.logs.length, item.nodeLogs], before)
+    }
+
+    for (const record of [
+      { id: 'detail', detail: 'Decoder failed' },
+      { id: 'event', event: 'model.loaded' },
+      { id: 'context', context: { ...blank.context, count: 0 } },
+    ]) {
+      task.handleWorkerEvent({ type: 'worker_log', taskId: 'active-0', payload: { logRecord: { ...blank, ...record } } })
+    }
+    await checkpoint()
+    assert.deepEqual(writes.map(write => write.name), ['task-history-patch'])
+    const saved = writes[0].data.tasks[0]
+    assert.deepEqual(saved.logs.slice(-3).map(row => row.id), ['detail', 'event', 'context'])
+    assert.deepEqual(saved.nodeLogs.split.map(row => row.id), ['detail', 'event', 'context'])
+  } finally {
+    t.mock.timers.reset()
+  }
+})
+
+test('a running checkpoint sends only changed files and never serializes prior logs', async t => {
+  const old = { ...queuedBatch('previous', 1)[0], status: 'done', logs: ['saved'] }
+  const { task } = await resumeRestoredQueue([old, ...queuedBatch('current', 1, 'model')])
+  await waitForSave()
+  const writes = []
+  let reads = 0
+  const history = task.getTaskById(old.id)
+  Object.defineProperty(history.logs, 0, { configurable: true, get() { reads++; return 'saved' } })
+  window.__TAURI_INTERNALS__.invoke = async (command, args) => {
+    if (command === 'save_app_store' && args.name.startsWith('task-history')) writes.push(args)
+  }
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const checkpoint = async () => {
+    t.mock.timers.tick(3100)
+    await new Promise(resolve => setImmediate(resolve))
+  }
+  try {
+    task.handleWorkerEvent({ type: 'task_progress', taskId: 'current-0', payload: { stage: 'separating', done: 1, total: 3 } })
+    await checkpoint()
+    assert.equal(reads, 0)
+    assert.equal(writes[0].name, 'task-history-patch')
+    assert.deepEqual(writes[0].data.tasks.map(row => row.id), ['current-0'])
+    task.handleWorkerEvent({ type: 'task_log', taskId: 'current-1', payload: { message: 'Ready' } })
+    await checkpoint()
+    assert.deepEqual(writes[1].data.tasks.map(row => row.id), ['current-1'])
+    assert.equal(reads, 0)
+
+    // Deleting an unrelated result must also publish the current batch's latest state.
+    task.handleWorkerEvent({ type: 'task_log', taskId: 'current-0', payload: { message: 'Saving' } })
+    await task.removeResults([old.id])
+    const replacement = writes[2]
+    assert.equal(replacement.name, 'task-history')
+    assert.notEqual(replacement.data.revision, writes[1].data.revision)
+    assert.deepEqual(replacement.data.tasks.map(row => row.id), ['current-0', 'current-1'])
+    assert.equal(replacement.data.tasks[0].logs.at(-1).message, 'Saving')
+    task.handleWorkerEvent({ type: 'task_done', taskId: 'current-0', payload: {} })
+    await checkpoint()
+    assert.equal(writes[3].name, 'task-history-patch')
+    assert.equal(writes[3].data.revision, replacement.data.revision)
+    assert.deepEqual(writes[3].data.tasks.map(row => row.id), ['current-0'])
+  } finally {
+    t.mock.timers.reset()
+  }
+})
+
+test('workbench patches keep the shared input list on its original representative across restart', async t => {
+  storage()
+  const task = await newStore()
+  const files = ['one', 'two', 'three'].map(name => 'D:/Audio/' + name + '.wav')
+  const writes = []
+  window.__TAURI_INTERNALS__ = {
+    metadata: { currentWindow: { label: 'main' } },
+    async invoke(command, args) {
+      if (command === 'save_app_store' && args.name.startsWith('task-history')) writes.push(args)
+      return true
+    },
+  }
+  const submitted = await task.startWorkbenchInference(workflow, {
+    inputs: { input: { files } }, outputs: {}, primaryInput: 'input', outputLayout: 'flat',
+  })
+  await waitForSave()
+  const history = writes[0].data
+  assert.ok(history.revision)
+  assert.deepEqual(history.tasks[0].runConfig.workbench.bindings.inputs.input.files, files)
+  assert.ok(history.tasks.slice(1).every(row => !row.runConfig.workbench.bindings.inputs.input))
+  const representative = history.tasks[0].id
+  const other = history.tasks[1].id
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  try {
+    for (const id of [other, representative]) {
+      task.handleWorkerEvent({ type: 'task_done', taskId: id, payload: { files: [id + '.wav'] } })
+      t.mock.timers.tick(3100)
+      await new Promise(resolve => setImmediate(resolve))
+      const write = writes.at(-1)
+      assert.equal(write.name, 'task-history-patch')
+      assert.deepEqual(write.data.tasks.map(row => row.id), [id])
+      const row = write.data.tasks[0]
+      assert.equal(write.data.revision, history.revision)
+      assert.ok(!Object.hasOwn(row, 'runConfig'))
+      const index = history.tasks.findIndex(item => item.id === id)
+      history.tasks[index] = { ...row, runConfig: history.tasks[index].runConfig }
+    }
+  } finally {
+    t.mock.timers.reset()
+  }
+  storage({ 'task-history': history })
+  const restored = (await newStore()).getJobById(submitted.jobId)
+  assert.equal(restored.tasks.filter(item => item.status === 'done').length, 2)
+  for (const item of restored.tasks) assert.deepEqual(item.runConfig.workbench.bindings.inputs.input.files, files)
+})
+
+test('failed progress saves retry with all tasks and newer changes on close', async t => {
+  const { task } = await resumeRestoredQueue(queuedBatch('retry', 1, 'model'))
+  await waitForSave()
+  const writes = []
+  const failed = Promise.withResolvers()
+  window.__TAURI_INTERNALS__.invoke = async (command, args) => {
+    if (command !== 'save_app_store' || !args.name.startsWith('task-history')) return
+    writes.push(args)
+    if (args.name === 'task-history-patch') return failed.promise
+  }
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  try {
+    task.handleWorkerEvent({ type: 'task_progress', taskId: 'retry-0', payload: { stage: 'separating', done: 1, total: 3 } })
+    t.mock.timers.tick(3100)
+    await new Promise(resolve => setImmediate(resolve))
+    assert.equal(writes[0].name, 'task-history-patch')
+    task.handleWorkerEvent({ type: 'task_progress', taskId: 'retry-0', payload: { stage: 'separating', done: 2, total: 3 } })
+    task.handleWorkerEvent({ type: 'task_log', taskId: 'retry-1', payload: { message: 'Waiting' } })
+    assert.equal(writes[0].data.tasks[0].progressCurrent, 1)
+    failed.reject(new Error('Disk full'))
+    await new Promise(resolve => setImmediate(resolve))
+    await runWindowCloseGuards()
+    assert.equal(writes[1].name, 'task-history')
+    assert.equal(writes[1].data.tasks.length, 2)
+    assert.equal(writes[1].data.tasks[0].progressCurrent, 2)
+    assert.equal(writes[1].data.tasks[1].logs.at(-1).message, 'Waiting')
+  } finally {
+    failed.resolve()
+    t.mock.timers.reset()
+  }
+})
+
 test('slow history writes coalesce pending snapshots and close waits for the latest state', async t => {
   const { task } = await resumeRestoredQueue(queuedBatch('slow', 1, 'model'))
   const writes = []
   let release
   const blocked = new Promise(resolve => { release = resolve })
   window.__TAURI_INTERNALS__.invoke = async (command, args) => {
-    if (command === 'save_app_store' && args.name === 'task-history') {
+    if (command === 'save_app_store' && args.name.startsWith('task-history')) {
       writes.push(args.data)
       if (writes.length === 1) await blocked
     }

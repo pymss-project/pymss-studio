@@ -3,7 +3,10 @@ import { isTutorialFrame, tutorialAdapter } from '../features/onboarding/demoCon
 
 export type AppStoreName = 'app-settings' | 'task-history' | 'model-state' | 'editor-ui' | 'audio-tools' | 'workflow-state' | 'separate-state' | 'update-state'
 
+type AppStoreWriteName = AppStoreName | 'task-history-patch'
+
 export const isTauriRuntime = () => typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window
+export const supportsTaskHistoryPatches = () => isTauriRuntime() && !isTutorialFrame()
 
 const saveQueues = new Map<AppStoreName, Promise<void>>()
 
@@ -52,8 +55,9 @@ export async function loadAppStore<T>(name: AppStoreName): Promise<T | null> {
   }
 }
 
-async function writeAppStore(name: AppStoreName, data: unknown, serialized: string) {
+async function writeAppStore(name: AppStoreWriteName, data: unknown, serialized: string) {
   if (isTutorialFrame()) { await tutorialAdapter().invoke('save_app_store', { name, data }); return }
+  if (name === 'task-history-patch') return invoke<void>('save_app_store', { name, data })
   if (!isTauriRuntime()) {
     localStorage.setItem(localStoreKey(name), serialized)
     return
@@ -68,7 +72,7 @@ async function writeAppStore(name: AppStoreName, data: unknown, serialized: stri
   }
 }
 
-export function saveAppStore(name: AppStoreName, data: unknown) {
+export function saveAppStore(name: AppStoreWriteName, data: unknown) {
   let serialized: string | undefined
   let snapshot: unknown
   try {
@@ -80,13 +84,14 @@ export function saveAppStore(name: AppStoreName, data: unknown) {
   } catch (error) {
     return Promise.reject(error)
   }
-  const previous = saveQueues.get(name) ?? Promise.resolve()
+  const queue = name === 'task-history-patch' ? 'task-history' : name
+  const previous = saveQueues.get(queue) ?? Promise.resolve()
   const save = previous
     .catch(() => undefined)
     .then(() => writeAppStore(name, snapshot, serialized))
-  saveQueues.set(name, save)
+  saveQueues.set(queue, save)
   void save.finally(() => {
-    if (saveQueues.get(name) === save) saveQueues.delete(name)
+    if (saveQueues.get(queue) === save) saveQueues.delete(queue)
   }).catch(() => undefined)
   return save
 }

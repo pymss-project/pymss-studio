@@ -176,10 +176,13 @@ pub fn app_paths_payload(app: &AppHandle) -> AppResult<AppPathsPayload> {
     })
 }
 
+const TASK_HISTORY_FILE: &str = "tasks.json";
+const TASK_PROGRESS_FILE: &str = "tasks.progress.json";
+
 fn store_file_name(name: &str) -> AppResult<&'static str> {
     match name {
         "app-settings" => Ok("app.json"),
-        "task-history" => Ok("tasks.json"),
+        "task-history" => Ok(TASK_HISTORY_FILE),
         "model-state" => Ok("model-cache.json"),
         "editor-ui" => Ok("editor-ui.json"),
         "audio-tools" => Ok("audio-tools.json"),
@@ -203,6 +206,9 @@ pub fn read_app_store(app: &AppHandle, name: &str) -> AppResult<Value> {
     if name == "workflow-state" {
         return read_workflow_store_file(&path);
     }
+    if name == "task-history" {
+        return read_task_history(&path);
+    }
     Ok(read_optional_json_file(&path)?.unwrap_or(Value::Null))
 }
 
@@ -216,9 +222,129 @@ fn read_optional_json_file(path: &Path) -> AppResult<Option<Value>> {
 }
 
 pub fn write_app_store(app: &AppHandle, name: &str, data: &Value) -> AppResult<()> {
+    if matches!(name, "task-history" | "task-history-patch") {
+        // The atomic writer creates its parent. Avoid probing all portable
+        // directories for every checkpoint.
+        let path = app_store_path(app, "task-history")?;
+        let mut cache = TASK_PROGRESS.lock().unwrap_or_else(|error| error.into_inner());
+        return save_task_history(&path, data, name == "task-history-patch", &mut cache);
+    }
     ensure_app_directories(app)?;
     let path = app_store_path(app, name)?;
     write_json_file(&path, data)
+}
+
+// Keep one current row per changed task, never a second copy of the history.
+struct TaskProgress {
+    path: PathBuf,
+    ids: std::collections::HashSet<String>,
+    data: Value,
+}
+
+static TASK_PROGRESS: Mutex<Option<TaskProgress>> = Mutex::new(None);
+
+fn read_task_history(path: &Path) -> AppResult<Value> {
+    let mut ignored_progress = None;
+    let history = {
+        // Serialize with task saves without blocking unrelated stores while parsing history.
+        let _guard = TASK_PROGRESS.lock().unwrap_or_else(|error| error.into_inner());
+        let mut history = read_optional_json_file(path)?.unwrap_or(Value::Null);
+        if let Some(progress_path) = task_progress_path(path, &history) {
+            match read_optional_json_file(&progress_path) {
+                Ok(Some(progress)) => {
+                    merge_task_progress(&mut history, progress);
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    // Keep the authoritative snapshot usable if the auxiliary progress
+                    // overlay is truncated, corrupted, or transiently unreadable.
+                    ignored_progress = Some((progress_path, error.to_string()));
+                }
+            }
+        }
+        history
+    };
+    if let Some((progress_path, error)) = ignored_progress {
+        crate::session_log::early(
+            "WARN",
+            "storage.task_progress_ignored",
+            &format!("Ignoring unreadable task progress file {}: {error}", progress_path.display()),
+        );
+    }
+    Ok(history)
+}
+
+pub(crate) fn task_progress_path(path: &Path, history: &Value) -> Option<PathBuf> {
+    (path.file_name()? == TASK_HISTORY_FILE && history["revision"].is_string())
+        .then(|| path.with_file_name(TASK_PROGRESS_FILE))
+}
+
+pub(crate) fn merge_task_progress(history: &mut Value, mut progress: Value) -> bool {
+    if !history["revision"].is_string() || history["revision"] != progress["revision"] {
+        return false;
+    }
+    let (Some(tasks), Some(updates)) = (history["tasks"].as_array_mut(), progress["updates"].as_object_mut()) else {
+        return false;
+    };
+    let mut merged = false;
+    for task in tasks {
+        let Some(task_id) = task["id"].as_str() else {
+            continue;
+        };
+        let Some(mut update) = updates.remove(task_id) else {
+            continue;
+        };
+        let Some(update_object) = update.as_object_mut() else {
+            continue;
+        };
+        if update_object.get("id").and_then(Value::as_str) != Some(task_id) {
+            continue;
+        }
+        // Replace the row so cleared errors and progress fields stay cleared.
+        // The immutable run configuration lives only in the full snapshot.
+        if let Some(config) = task.get_mut("runConfig") {
+            update_object.insert("runConfig".into(), config.take());
+        }
+        *task = update;
+        merged = true;
+    }
+    merged
+}
+
+fn save_task_history(
+    path: &Path,
+    data: &Value,
+    patch: bool,
+    cache: &mut Option<TaskProgress>,
+) -> AppResult<()> {
+    let tasks = data["tasks"].as_array()
+        .ok_or_else(|| AppError::Worker("Task history requires a task list".into()))?;
+    let progress_path = path.with_file_name(TASK_PROGRESS_FILE);
+    if !patch {
+        write_json_file(path, data)?;
+        *cache = data["revision"].as_str().map(|revision| TaskProgress {
+            path: path.to_owned(),
+            ids: tasks.iter().filter_map(|task| task["id"].as_str().map(str::to_owned)).collect(),
+            data: serde_json::json!({"revision": revision, "updates": {}}),
+        });
+        // The new snapshot is authoritative even if cleanup fails on a busy file.
+        let _ = std::fs::remove_file(progress_path);
+        return Ok(());
+    }
+
+    // A rejected checkpoint must not leak partial changes into a later write.
+    // The next frontend save after an error always supplies a fresh snapshot.
+    let mut progress = cache.take()
+        .filter(|entry| entry.path == path && entry.data["revision"] == data["revision"])
+        .ok_or_else(|| AppError::Worker("Task history requires a matching snapshot".into()))?;
+    for task in tasks {
+        let id = task["id"].as_str().filter(|id| progress.ids.contains(*id))
+            .ok_or_else(|| AppError::Worker("Unknown task ID in history update".into()))?;
+        progress.data["updates"][id] = task.clone();
+    }
+    write_json_file(&progress_path, &progress.data)?;
+    *cache = Some(progress);
+    Ok(())
 }
 
 fn plugin_tool_key(plugin_name: &str, view_id: &str) -> AppResult<String> {
@@ -325,7 +451,11 @@ fn write_json_file_with_replace(
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let content = serde_json::to_vec_pretty(data)?;
+    let content = if path.file_name().is_some_and(|name| name == TASK_HISTORY_FILE || name == TASK_PROGRESS_FILE) {
+        serde_json::to_vec(data)?
+    } else {
+        serde_json::to_vec_pretty(data)?
+    };
     let sequence = JSON_WRITE_SEQUENCE.fetch_add(1, Ordering::Relaxed);
     let file_name = path
         .file_name()
@@ -1577,6 +1707,133 @@ mod tests {
     #[test]
     fn update_state_has_a_store_file() {
         assert_eq!(store_file_name("update-state").unwrap(), "update.json");
+    }
+
+    #[test]
+    fn task_history_checkpoints_leave_the_snapshot_untouched_and_restore_latest_rows() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("tasks.json");
+        let progress = root.path().join("tasks.progress.json");
+        let mut cache = None;
+        let prior = json!({"id":"old","status":"done","logs":["原始日志".repeat(10000)]});
+        let config = json!({"workbench":{"bindings":{"inputs":{"input":{"files":["录音.wav"]}}}}});
+        let start = json!({"revision":"a","tasks":[
+            {"id":"second","status":"preparing"},
+            {"id":"first","status":"separating","progressCurrent":1,"runConfig":config},
+            prior
+        ]});
+        super::save_task_history(&path, &start, false, &mut cache).unwrap();
+        let snapshot = std::fs::read(&path).unwrap();
+        let first = json!({"id":"first","status":"done","files":["result.wav"]});
+        let second = json!({"id":"second","status":"separating","logs":["a\nb"]});
+        for row in [&json!({"id":"first","status":"separating","progressCurrent":2}), &second, &first] {
+            let patch = json!({"revision":"a","tasks":[row]});
+            super::save_task_history(&path, &patch, true, &mut cache).unwrap();
+            assert_eq!(std::fs::read(&path).unwrap(), snapshot);
+            assert!(std::fs::metadata(&progress).unwrap().len() < 512);
+        }
+        drop(cache);
+        let mut completed = first;
+        completed["runConfig"] = config;
+        let restored = super::read_task_history(&path).unwrap();
+        assert_eq!(restored, json!({"revision":"a","tasks":[second,completed,prior]}));
+        assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn task_history_deletions_and_new_snapshots_invalidate_old_progress() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("tasks.json");
+        let progress = root.path().join("tasks.progress.json");
+        let mut cache = None;
+        let active = json!({"id":"active","status":"preparing"});
+        let initial = json!({"revision":"before","tasks":[active,{"id":"removed","status":"done"}]});
+        super::save_task_history(&path, &initial, false, &mut cache).unwrap();
+        let patch = json!({"revision":"before","tasks":[{"id":"active","status":"separating"}]});
+        super::save_task_history(&path, &patch, true, &mut cache).unwrap();
+        let stale = std::fs::read(&progress).unwrap();
+        let retained = json!({"revision":"after","tasks":[active]});
+        super::save_task_history(&path, &retained, false, &mut cache).unwrap();
+        assert!(!progress.exists());
+        std::fs::write(&progress, stale).unwrap();
+        assert!(super::save_task_history(&path, &patch, true, &mut cache).is_err());
+        assert_eq!(super::read_task_history(&path).unwrap(), retained);
+        super::save_task_history(&path, &retained, false, &mut cache).unwrap();
+        let unknown = json!({"revision":"after","tasks":[
+            {"id":"active","status":"done"}, {"id":"removed","status":"done"}
+        ]});
+        assert!(super::save_task_history(&path, &unknown, true, &mut cache).is_err());
+        assert!(cache.is_none());
+        assert_eq!(super::read_task_history(&path).unwrap(), retained);
+        let final_state = json!({"tasks":[{"id":"active","status":"cancelled"}]});
+        super::save_task_history(&path, &final_state, false, &mut cache).unwrap();
+        assert!(!progress.exists());
+        assert!(cache.is_none());
+        assert_eq!(super::read_task_history(&path).unwrap(), final_state);
+    }
+
+    #[test]
+    fn task_history_rewrites_legacy_json_compactly_without_dropping_task_data() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join(store_file_name("task-history").unwrap());
+        let history = json!({"tasks": [
+            {"id":"first","logs":["line 1\nline 2"],"outputs":[{"path":"录音.wav"}]},
+            {"id":"second","runConfig":{"workbench":{"bindings":{"inputs":{}}}}}
+        ]});
+        let legacy = serde_json::to_vec_pretty(&history).unwrap();
+        std::fs::write(&path, &legacy).unwrap();
+        let loaded = super::read_task_history(&path).unwrap();
+        assert_eq!(loaded, history);
+        super::save_task_history(&path, &loaded, false, &mut None).unwrap();
+        let saved = std::fs::read(&path).unwrap();
+        assert_eq!(serde_json::from_slice::<serde_json::Value>(&saved).unwrap(), history);
+        assert!(saved.len() < legacy.len());
+        let settings = root.path().join("app.json");
+        write_json_file(&settings, &history).unwrap();
+        assert_eq!(std::fs::read(settings).unwrap(), legacy);
+    }
+
+    #[test]
+    fn task_history_ignores_corrupt_or_malformed_progress_without_losing_snapshot() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("tasks.json");
+        let progress = root.path().join("tasks.progress.json");
+        let config = json!({"runMode":"model","outputLayout":"flat"});
+        let snapshot = json!({"revision":"rev-1","tasks":[
+            {"id":"first","status":"separating","runConfig":config},
+            {"id":"second","status":"preparing","runConfig":config},
+            {"id":"third","status":"queued","runConfig":config},
+            {"id":"fourth","status":"queued","runConfig":config}
+        ]});
+        super::save_task_history(&path, &snapshot, false, &mut None).unwrap();
+
+        // Corrupt JSON in the auxiliary progress overlay must not block reading the valid snapshot.
+        std::fs::write(&progress, "{truncated").unwrap();
+        assert_eq!(super::read_task_history(&path).unwrap(), snapshot);
+
+        // Non-object or mismatched update rows must never panic or clobber valid snapshot rows.
+        std::fs::write(&progress, serde_json::to_vec(&json!({
+            "revision": "rev-1",
+            "updates": {
+                "first": 123,
+                "second": null,
+                "third": {"id": "wrong-id", "status": "done"},
+                "fourth": {"id": "fourth", "status": "done"}
+            }
+        })).unwrap()).unwrap();
+        let restored = super::read_task_history(&path).unwrap();
+        assert_eq!(restored["tasks"][0], snapshot["tasks"][0]);
+        assert_eq!(restored["tasks"][1], snapshot["tasks"][1]);
+        assert_eq!(restored["tasks"][2], snapshot["tasks"][2]);
+        assert_eq!(restored["tasks"][3], json!({"id":"fourth","status":"done","runConfig":config}));
+
+        // Direct merge calls must require a string revision rather than matching Null == Null.
+        let mut without_revision = json!({"tasks":[{"id":"first","status":"preparing"}]});
+        assert!(!super::merge_task_progress(
+            &mut without_revision,
+            json!({"updates":{"first":{"id":"first","status":"done"}}}),
+        ));
+        assert_eq!(without_revision["tasks"][0]["status"], "preparing");
     }
 
     #[test]

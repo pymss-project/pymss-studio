@@ -48,6 +48,28 @@ describe('app store persistence', () => {
     })
   })
 
+  it('serializes task checkpoints with full snapshots and captures the queued rows', async () => {
+    const calls: [string, number][] = []
+    const blocked = Promise.withResolvers<void>()
+    const invoke = async (_command: string, { name, data }: { name: string; data: { value: number } }) => {
+      calls.push([name, data.value])
+      if (calls.length === 1) await blocked.promise
+    }
+    Object.defineProperty(window, '__TAURI_INTERNALS__', { value: { invoke } })
+    const row = { value: 2 }
+    const saves = [
+      saveAppStore('task-history', { value: 1 }),
+      saveAppStore('task-history-patch', row),
+      saveAppStore('task-history', { value: 3 }),
+    ]
+    row.value = 4
+    await new Promise(resolve => setImmediate(resolve))
+    assert.deepEqual(calls, [['task-history', 1]])
+    blocked.resolve()
+    await Promise.all(saves)
+    assert.deepEqual(calls, [['task-history', 1], ['task-history-patch', 2], ['task-history', 3]])
+  })
+
   it('falls back to local storage for update state on an older backend', async () => {
     const invoke = async () => {
       throw 'worker error: unknown app store: update-state'

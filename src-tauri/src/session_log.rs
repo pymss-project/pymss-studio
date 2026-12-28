@@ -898,26 +898,61 @@ fn report_store(app: &AppHandle, name: &str, summarize: impl FnOnce(&serde_json:
 }
 
 fn report_store_path(path: &std::path::Path, summarize: impl FnOnce(&serde_json::Value) -> serde_json::Value) -> serde_json::Value {
+    let mut remaining = MAX_REPORT_STORE_BYTES;
+    let (mut value, mut modified) = match read_report_store_file(path, &mut remaining) {
+        Ok(snapshot) => snapshot,
+        Err(report) => return report,
+    };
+    if value.is_null() {
+        return serde_json::json!({"status": "not_recorded", "savedAt": modified});
+    }
+    let mut progress_issue = None;
+    if let Some(progress_path) = storage::task_progress_path(path, &value) {
+        match read_report_store_file(&progress_path, &mut remaining) {
+            Ok((progress, saved_at)) => {
+                if storage::merge_task_progress(&mut value, progress) && saved_at.is_some() {
+                    modified = saved_at;
+                }
+            }
+            Err(report) if report["status"] == "omitted" => return report,
+            Err(report) => {
+                // Keep the readable base snapshot in diagnostics even if the auxiliary
+                // progress overlay is corrupted or locked, while surfacing its status.
+                progress_issue = Some(report);
+            }
+        }
+    }
+    let mut report = serde_json::json!({"status": "available", "savedAt": modified,
+        "source": "Persisted snapshot; may lag an active operation", "summary": summarize(&value)});
+    if let Some(issue) = progress_issue {
+        report["progressStatus"] = issue;
+    }
+    report
+}
+
+fn read_report_store_file(
+    path: &std::path::Path,
+    remaining: &mut u64,
+) -> Result<(serde_json::Value, Option<String>), serde_json::Value> {
     use std::io::Read;
     let file = match std::fs::File::open(path) {
         Ok(file) => file,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return serde_json::json!({"status": "not_recorded"}),
-        Err(error) => return serde_json::json!({"status": "unavailable", "reason": error.to_string()}),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok((serde_json::Value::Null, None)),
+        Err(error) => return Err(serde_json::json!({"status": "unavailable", "reason": error.to_string()})),
     };
     let modified = file.metadata().ok().and_then(|meta| meta.modified().ok())
         .map(|time| chrono::DateTime::<chrono::Utc>::from(time).to_rfc3339());
     let mut bytes = Vec::new();
-    if let Err(error) = file.take(MAX_REPORT_STORE_BYTES + 1).read_to_end(&mut bytes) {
-        return serde_json::json!({"status": "unavailable", "reason": error.to_string()});
+    if let Err(error) = file.take(*remaining + 1).read_to_end(&mut bytes) {
+        return Err(serde_json::json!({"status": "unavailable", "reason": error.to_string()}));
     }
-    if bytes.len() as u64 > MAX_REPORT_STORE_BYTES {
-        return serde_json::json!({"status": "omitted", "reason": "store exceeds diagnostic read limit", "limitBytes": MAX_REPORT_STORE_BYTES});
+    if bytes.len() as u64 > *remaining {
+        return Err(serde_json::json!({"status": "omitted", "reason": "store exceeds diagnostic read limit", "limitBytes": MAX_REPORT_STORE_BYTES}));
     }
-    match serde_json::from_slice::<serde_json::Value>(&bytes) {
-        Ok(value) if !value.is_null() => serde_json::json!({"status": "available", "savedAt": modified,
-            "source": "Persisted snapshot; may lag an active operation", "summary": summarize(&value)}),
-        Ok(_) => serde_json::json!({"status": "not_recorded", "savedAt": modified}),
-        Err(error) => serde_json::json!({"status": "invalid", "reason": error.to_string(), "savedAt": modified}),
+    *remaining -= bytes.len() as u64;
+    match serde_json::from_slice(&bytes) {
+        Ok(value) => Ok((value, modified)),
+        Err(error) => Err(serde_json::json!({"status": "invalid", "reason": error.to_string(), "savedAt": modified})),
     }
 }
 
@@ -1446,6 +1481,48 @@ mod tests {
         let mut closed = "```json\n{}\n```\nplain".to_string();
         close_open_report_fences(&mut closed);
         assert_eq!(closed, "```json\n{}\n```\nplain");
+    }
+
+    #[test]
+    fn task_reports_include_matching_progress_within_the_shared_read_limit() {
+        let temporary = tempfile::tempdir().unwrap();
+        let path = temporary.path().join("tasks.json");
+        let progress = temporary.path().join("tasks.progress.json");
+        let summarize = diagnostic_report::summarize_task_history;
+        std::fs::write(&path, r#"{"revision":"new","tasks":[{"id":"one","status":"preparing"}]}"#).unwrap();
+        let status = || report_store_path(&path, summarize)["summary"]["tasks"]["items"][0]["status"].clone();
+        assert_eq!(status(), "preparing");
+        std::fs::write(&progress, r#"{"revision":"old","updates":{"one":{"id":"one","status":"failed"}}}"#).unwrap();
+        assert_eq!(status(), "preparing");
+        std::fs::write(&progress, r#"{"revision":"new","updates":{"one":{"id":"one","status":"done"}}}"#).unwrap();
+        assert_eq!(status(), "done");
+        let file = std::fs::OpenOptions::new().write(true).open(&progress).unwrap();
+        file.set_len(MAX_REPORT_STORE_BYTES).unwrap();
+        assert_eq!(report_store_path(&path, summarize)["status"], "omitted");
+    }
+
+    #[test]
+    fn task_reports_keep_base_snapshot_when_progress_overlay_is_corrupt_or_malformed() {
+        let temporary = tempfile::tempdir().unwrap();
+        let path = temporary.path().join("tasks.json");
+        let progress = temporary.path().join("tasks.progress.json");
+        let summarize = diagnostic_report::summarize_task_history;
+        std::fs::write(
+            &path,
+            r#"{"revision":"new","tasks":[{"id":"one","status":"preparing","runConfig":{"runMode":"model"}}]}"#,
+        ).unwrap();
+
+        std::fs::write(&progress, "{invalid").unwrap();
+        let corrupt_report = report_store_path(&path, summarize);
+        assert_eq!(corrupt_report["status"], "available");
+        assert_eq!(corrupt_report["summary"]["tasks"]["items"][0]["status"], "preparing");
+        assert_eq!(corrupt_report["progressStatus"]["status"], "invalid");
+
+        std::fs::write(&progress, r#"{"revision":"new","updates":{"one":42}}"#).unwrap();
+        let malformed_report = report_store_path(&path, summarize);
+        assert_eq!(malformed_report["status"], "available");
+        assert_eq!(malformed_report["summary"]["tasks"]["items"][0]["status"], "preparing");
+        assert!(malformed_report.get("progressStatus").is_none());
     }
 
     #[test]
