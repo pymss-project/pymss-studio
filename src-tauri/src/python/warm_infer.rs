@@ -27,7 +27,7 @@ use super::{
     native_worker_failure,
     read_lossy_lines, registered_task_ids, runtime_idle_release_event, runtime_release_event,
     take_cancelled_tasks, terminate_worker, worker_error_message, worker_scratch, BackgroundTask,
-    RuntimeAccess, BACKGROUND_TASKS, RUNTIME_ACCESS,
+    BackgroundTerminalState, RuntimeAccess, BACKGROUND_TASKS, RUNTIME_ACCESS,
 };
 
 #[derive(PartialEq, Eq)]
@@ -276,12 +276,14 @@ pub(super) fn spawn_background(
     let registered_ids = registered_task_ids(&task_id, &payload);
     let launch = Arc::new(tauri::async_runtime::Mutex::new(()));
     let launching = launch.try_lock().expect("new inference launch lock");
+    let terminal_state = Arc::new(BackgroundTerminalState::default());
     reserve_job(
         &state,
         &command_name,
         &registered_ids,
         Arc::clone(&launch),
         cancel_request,
+        Arc::clone(&terminal_state),
     )?;
     let session = open_session(&app, &operation_id).and_then(|session| {
         session.set_stderr_tasks(&registered_ids);
@@ -316,8 +318,10 @@ pub(super) fn spawn_background(
             scratch.as_ref().map(|dir| dir.path()),
             &registered_ids,
             &mut terminal,
+            &terminal_state,
             &mut last_event,
         );
+        terminal_state.mark_finished();
         let cancelled = unregister_job(&app.state::<AppState>(), &registered_ids);
         terminal.extend(cancelled.iter().cloned());
         let missing = registered_ids
@@ -407,6 +411,7 @@ fn reserve_job(
     ids: &[String],
     launch: Arc<tauri::async_runtime::Mutex<()>>,
     cancel_request: PathBuf,
+    terminal_state: Arc<BackgroundTerminalState>,
 ) -> AppResult<()> {
     let tasks = state
         .tasks
@@ -428,6 +433,7 @@ fn reserve_job(
         completion: None,
         inference_launch: Some(launch),
         cancel_request: Some(cancel_request),
+        terminal_state,
     });
     for id in ids {
         background.insert(id.clone(), Arc::clone(&record));
@@ -479,6 +485,7 @@ fn collect_job(
     scratch_dir: Option<&Path>,
     registered_ids: &[String],
     terminal: &mut HashSet<String>,
+    terminal_state: &BackgroundTerminalState,
     last_event: &mut Option<WorkerEnvelope>,
 ) -> AppResult<(i64, bool, Option<bool>)> {
     // Output written after the previous request finished belongs to no task of this request.
@@ -498,7 +505,19 @@ fn collect_job(
         let line = match session.lines.recv_timeout(Duration::from_millis(250)) {
             Ok(line) => line,
             Err(RecvTimeoutError::Timeout) if !session.exited()? => continue,
-            Err(_) => {
+            Err(RecvTimeoutError::Timeout) => {
+                // The process exited; keep draining any protocol lines buffered or still
+                // being flushed by the stdout reader thread before treating exit as premature.
+                match session.lines.recv_timeout(Duration::from_millis(100)) {
+                    Ok(line) => line,
+                    Err(_) => {
+                        return Err(AppError::Worker(
+                            "Separation worker exited before finishing the request".into(),
+                        ))
+                    }
+                }
+            }
+            Err(RecvTimeoutError::Disconnected) => {
                 return Err(AppError::Worker(
                     "Separation worker exited before finishing the request".into(),
                 ))
@@ -544,6 +563,7 @@ fn collect_job(
                 .filter(|id| registered_ids.contains(id))
             {
                 terminal.insert(id.clone());
+                terminal_state.mark_terminal(id);
                 mark_task_terminal(app, id);
             }
         }
@@ -622,6 +642,7 @@ mod tests {
             &ids,
             Arc::clone(&launch),
             std::path::PathBuf::from("cancel-root"),
+            Arc::new(super::BackgroundTerminalState::default()),
         )
         .unwrap();
         assert!(state.tasks.lock().unwrap().is_empty());
@@ -634,6 +655,7 @@ mod tests {
             &ids[1..],
             Arc::new(tauri::async_runtime::Mutex::new(())),
             std::path::PathBuf::from("cancel-member"),
+            Arc::new(super::BackgroundTerminalState::default()),
         )
         .is_err());
         drop(starting);

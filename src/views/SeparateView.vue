@@ -2120,17 +2120,12 @@ function queueJobInputSummary(job: SeparationJob) {
 
 async function cancelQueueJob(job: SeparationJob) {
   if (!isSeparationJob(job) || cancellingQueueJobId.value) return false
-  const targets = job.tasks.filter(item => !['done', 'failed', 'cancelled'].includes(item.status))
+  const liveJob = task.getJobById(job.id) || job
+  const targets = liveJob.tasks.filter(item => !['done', 'failed', 'cancelled'].includes(item.status))
   if (!targets.length) return false
   cancellingQueueJobId.value = job.id
   try {
-    let cancelled = 0
-    for (const item of targets) {
-      // Keep cancellation serialized because the Rust worker manager accepts
-      // one cancellation transition at a time.
-      // eslint-disable-next-line no-await-in-loop
-      if (await task.cancelTask(item.id)) cancelled += 1
-    }
+    const { cancelled } = await task.cancelTasks(targets.map(item => item.id))
     // A batch shares one Worker process. Cancelling its primary task can stop
     // the whole Worker, so later child cancellations may legitimately return
     // false even though the batch cancellation succeeded.
@@ -2217,8 +2212,7 @@ async function rerunCurrentParameters() {
 }
 
 function handleCancelCurrentTask() {
-  const targets = currentBatchTasks.value.filter(item => !['done', 'failed', 'cancelled'].includes(item.status))
-  if (!targets.length) return
+  if (!currentBatchTasks.value.some(item => !['done', 'failed', 'cancelled'].includes(item.status))) return
   dialog.warning({
     title: t('tasks.cancelConfirmTitle'),
     content: t('tasks.cancelConfirmContent'),
@@ -2228,10 +2222,12 @@ function handleCancelCurrentTask() {
     negativeButtonProps: { secondary: true },
     onPositiveClick: async () => {
       if (cancellingTaskId.value) return
+      const targets = currentBatchTasks.value.filter(item => !['done', 'failed', 'cancelled'].includes(item.status))
+      if (!targets.length) return
       cancellingTaskId.value = targets.length > 1 ? 'batch' : targets[0].id
       try {
-        const results = await Promise.all(targets.map(item => task.cancelTask(item.id)))
-        if (results.some(Boolean)) message.success(t('tasks.cancelSuccess'))
+        const { cancelled } = await task.cancelTasks(targets.map(item => item.id))
+        if (cancelled > 0) message.success(t('tasks.cancelSuccess'))
       } catch (error) {
         message.error(error instanceof Error ? error.message : String(error))
       } finally {

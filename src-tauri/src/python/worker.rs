@@ -13,9 +13,9 @@ use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, ExitStatus, Stdio};
+use std::process::{Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager, State};
 
@@ -77,6 +77,52 @@ const PYTHON_TERMINAL_LOG_PREFIX: &str = "__PYMSS_STUDIO_TERMINAL_LOG__";
 static PROGRESS_LOG_TIMES: OnceLock<Mutex<HashMap<String, (Instant, u64)>>> = OnceLock::new();
 static PAYLOAD_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
+#[derive(Default)]
+pub(crate) struct BackgroundTerminalState {
+    state: Mutex<(HashSet<String>, bool)>,
+    finished: Condvar,
+}
+
+impl BackgroundTerminalState {
+    pub(crate) fn mark_terminal(&self, id: &str) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.0.insert(id.to_owned());
+        }
+    }
+
+    pub(crate) fn mark_finished(&self) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.1 = true;
+            self.finished.notify_all();
+        }
+    }
+
+    pub(crate) fn is_finished(&self) -> bool {
+        self.state.lock().map(|guard| guard.1).unwrap_or(true)
+    }
+
+    pub(crate) fn wait_finished(&self, timeout: Duration) {
+        let Ok(mut guard) = self.state.lock() else { return };
+        let deadline = Instant::now() + timeout;
+        while !guard.1 {
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                break;
+            };
+            let Ok((next, timed_out)) = self.finished.wait_timeout(guard, remaining) else {
+                return;
+            };
+            guard = next;
+            if timed_out.timed_out() {
+                break;
+            }
+        }
+    }
+
+    pub(crate) fn contains(&self, id: &str) -> bool {
+        self.state.lock().map(|guard| guard.0.contains(id)).unwrap_or(false)
+    }
+}
+
 struct BackgroundTask {
     command: String,
     runtime_tree: Option<Arc<process_tree::RuntimeProcessTree>>,
@@ -84,6 +130,7 @@ struct BackgroundTask {
     inference_launch: Option<Arc<tauri::async_runtime::Mutex<()>>>,
     /// File the worker polls between chunks; creating it asks the task to stop on its own.
     cancel_request: Option<PathBuf>,
+    terminal_state: Arc<BackgroundTerminalState>,
 }
 static BACKGROUND_TASKS: OnceLock<Mutex<HashMap<String, Arc<BackgroundTask>>>> = OnceLock::new();
 
@@ -125,6 +172,12 @@ pub(crate) fn runtime_maintenance_completion(task_id: &str) -> Option<Arc<Runtim
         .and_then(|tasks| tasks.get(task_id).cloned()).and_then(|task| task.completion.clone())
 }
 
+pub(crate) fn background_terminal_state(task_id: &str) -> Option<Arc<BackgroundTerminalState>> {
+    BACKGROUND_TASKS.get().and_then(|tasks| tasks.lock().ok())
+        .and_then(|tasks| tasks.get(task_id).cloned())
+        .map(|task| Arc::clone(&task.terminal_state))
+}
+
 pub(crate) fn wait_runtime_maintenance_completion(completion: Arc<RuntimeMaintenanceCompletion>) -> AppResult<()> {
     let result = completion.wait(Duration::from_secs(150), || {
         if let Ok(mut access) = RUNTIME_ACCESS.lock() {
@@ -145,10 +198,7 @@ pub(crate) fn wait_runtime_maintenance_completion(completion: Arc<RuntimeMainten
 pub(crate) fn cancel_runtime_maintenance_worker(
     task_id: &str, child: crate::state::SharedChild, completion: Arc<RuntimeMaintenanceCompletion>,
 ) -> AppResult<()> {
-    let stopped = (|| {
-        let mut child = child.lock().map_err(|_| AppError::Worker("worker process lock poisoned".into()))?;
-        terminate_background_worker(task_id, &mut child)
-    })();
+    let stopped = terminate_background_worker(task_id, &child);
     if let Err(error) = stopped {
         // cancel_task already records cancellation intent. Preserve a failed termination
         // so a later natural exit cannot turn the failed RPC into a successful ACK.
@@ -190,23 +240,44 @@ fn attach_cancel_request(payload: &mut Value, path: &Path) -> AppResult<()> {
 ///
 /// Ending a process while GPU work is in flight makes the display driver reset the engine, which
 /// also drops the WebView's GPU device and blanks the window until it is recreated.
-fn stop_cooperatively(child: &mut Child, request: &Path) {
+fn stop_cooperatively(
+    child: &crate::state::SharedChild,
+    request: &Path,
+    terminal_state: Option<&BackgroundTerminalState>,
+) {
     if std::fs::write(request, b"").is_ok() {
         let deadline = Instant::now() + COOPERATIVE_CANCEL_TIMEOUT;
-        while Instant::now() < deadline && matches!(child.try_wait(), Ok(None)) {
+        while Instant::now() < deadline
+            && !terminal_state.is_some_and(BackgroundTerminalState::is_finished)
+        {
+            let still_running = child
+                .lock()
+                .ok()
+                .is_some_and(|mut guard| matches!(guard.try_wait(), Ok(None)));
+            if !still_running {
+                break;
+            }
             std::thread::sleep(Duration::from_millis(50));
         }
     }
     let _ = std::fs::remove_file(request);
 }
 
-pub(crate) fn terminate_background_worker(task_id: &str, child: &mut Child) -> AppResult<()> {
+pub(crate) fn terminate_background_worker(
+    task_id: &str,
+    child: &crate::state::SharedChild,
+) -> AppResult<()> {
     let task = BACKGROUND_TASKS.get().and_then(|tasks| tasks.lock().ok())
         .and_then(|tasks| tasks.get(task_id).cloned());
     if let Some(request) = task.as_ref().and_then(|task| task.cancel_request.as_deref()) {
-        stop_cooperatively(child, request);
+        stop_cooperatively(child, request, task.as_ref().map(|task| task.terminal_state.as_ref()));
     }
-    terminate_worker(child)?;
+    {
+        let mut guard = child
+            .lock()
+            .map_err(|_| AppError::Worker("worker process lock poisoned".into()))?;
+        terminate_worker(&mut guard)?;
+    }
     if let Some(tree) = task.and_then(|task| task.runtime_tree.clone()) {
         tree.stop_and_confirm().map_err(|error| AppError::Worker(format!(
             "RUNTIME_PROCESS_EXIT_UNCONFIRMED: Runtime descendants could not be stopped: {error}"
@@ -1959,9 +2030,10 @@ fn spawn_worker_background_inner(
     let shared_child = Arc::new(Mutex::new(child));
     let maintenance_completion = supervised_runtime_command(command)
         .then(|| Arc::new(RuntimeMaintenanceCompletion::default()));
+    let terminal_state = Arc::new(BackgroundTerminalState::default());
     let task = Arc::new(BackgroundTask {
         command: command_name.clone(), runtime_tree: runtime_tree.clone(), completion: maintenance_completion.clone(),
-        inference_launch: None, cancel_request: None,
+        inference_launch: None, cancel_request: None, terminal_state: Arc::clone(&terminal_state),
     });
     for id in &registered_task_ids {
         background_registry.insert(id.clone(), task.clone());
@@ -1988,14 +2060,20 @@ fn spawn_worker_background_inner(
                         if let Some(envelope_task_id) = envelope.task_id.as_deref() {
                             if registered_task_ids.iter().any(|id| id == envelope_task_id) {
                                 terminal_task_ids.insert(envelope_task_id.to_string());
-                                if mark_terminal_before_exit(&command_name) { mark_task_terminal(&app, envelope_task_id); }
+                                if mark_terminal_before_exit(&command_name) {
+                                    terminal_state.mark_terminal(envelope_task_id);
+                                    mark_task_terminal(&app, envelope_task_id);
+                                }
                             }
                         } else if envelope.event_type == "error" {
                             if let Some(request_id) = envelope.request_id.as_deref().filter(|id| {
                                 registered_task_ids.iter().any(|task_id| task_id == id)
                             }) {
                                 terminal_task_ids.insert(request_id.to_string());
-                                if mark_terminal_before_exit(&command_name) { mark_task_terminal(&app, request_id); }
+                                if mark_terminal_before_exit(&command_name) {
+                                    terminal_state.mark_terminal(request_id);
+                                    mark_task_terminal(&app, request_id);
+                                }
                             } else {
                                 let message = worker_error_message(&envelope);
                                 if deferred_terminal_command(&command_name) {
@@ -2011,12 +2089,18 @@ fn spawn_worker_background_inner(
                                 }
                                 terminal_task_ids.extend(registered_task_ids.iter().cloned());
                                 for registered_task_id in &registered_task_ids {
-                                    if mark_terminal_before_exit(&command_name) { mark_task_terminal(&app, registered_task_id); }
+                                    if mark_terminal_before_exit(&command_name) {
+                                        terminal_state.mark_terminal(registered_task_id);
+                                        mark_task_terminal(&app, registered_task_id);
+                                    }
                                 }
                             }
                         } else {
                             terminal_task_ids.insert(task_id.clone());
-                            if mark_terminal_before_exit(&command_name) { mark_task_terminal(&app, &task_id); }
+                            if mark_terminal_before_exit(&command_name) {
+                                terminal_state.mark_terminal(&task_id);
+                                mark_task_terminal(&app, &task_id);
+                            }
                         }
                     }
                     if deferred_terminal_command(&command_name)
@@ -2057,6 +2141,7 @@ fn spawn_worker_background_inner(
                 }
             }
         });
+        terminal_state.mark_finished();
         let exit_status = if supervised_runtime_command(&command_name) {
             // EOF can precede process exit. Keep the child mutex available to cancellation.
             wait_runtime_worker(&shared_child)
@@ -2624,24 +2709,48 @@ mod tests {
         let request = dir.path().join("cancel");
         // Stands in for an inference worker: it exits on its own once the request appears.
         #[cfg(windows)]
-        let mut child = std::process::Command::new("powershell")
+        let child = std::process::Command::new("powershell")
             .args(["-NoProfile", "-Command", &format!(
-                "while (-not (Test-Path -LiteralPath '{}')) {{ Start-Sleep -Milliseconds 20 }}; exit 7",
+                "while (-not (Test-Path -LiteralPath '{}')) {{ Start-Sleep -Milliseconds 20 }}; Start-Sleep -Milliseconds 250; exit 7",
                 request.display()
             )])
             .spawn()
             .unwrap();
         #[cfg(unix)]
-        let mut child = std::process::Command::new("sh")
-            .args(["-c", &format!("while [ ! -e '{}' ]; do sleep 0.02; done; exit 7", request.display())])
+        let child = std::process::Command::new("sh")
+            .args(["-c", &format!("while [ ! -e '{}' ]; do sleep 0.02; done; sleep 0.25; exit 7", request.display())])
             .spawn()
             .unwrap();
 
+        let shared_child = std::sync::Arc::new(std::sync::Mutex::new(child));
+        let stop_done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let started = std::time::Instant::now();
-        super::stop_cooperatively(&mut child, &request);
+        // Verify the child mutex stays non-blockingly lockable while stop_cooperatively is still waiting.
+        let lock_probe = std::sync::Arc::clone(&shared_child);
+        let probe_done = std::sync::Arc::clone(&stop_done);
+        let probe_request = request.clone();
+        let probe_handle = std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+            while !probe_request.exists() && !probe_done.load(std::sync::atomic::Ordering::Acquire) {
+                assert!(std::time::Instant::now() < deadline, "cancel file was not created");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            let mut acquired_while_waiting = false;
+            while !probe_done.load(std::sync::atomic::Ordering::Acquire) {
+                if let Ok(_guard) = lock_probe.try_lock() {
+                    acquired_while_waiting = true;
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            acquired_while_waiting
+        });
+        super::stop_cooperatively(&shared_child, &request, None);
+        stop_done.store(true, std::sync::atomic::Ordering::Release);
 
+        assert!(probe_handle.join().unwrap(), "child mutex was held throughout cooperative cancel wait");
         assert!(started.elapsed() < super::COOPERATIVE_CANCEL_TIMEOUT);
-        assert_eq!(child.try_wait().unwrap().and_then(|status| status.code()), Some(7));
+        assert_eq!(shared_child.lock().unwrap().try_wait().unwrap().and_then(|status| status.code()), Some(7));
         assert!(!request.exists());
     }
 
@@ -2664,6 +2773,7 @@ mod tests {
             registry.lock().unwrap().insert(id.into(), std::sync::Arc::new(super::BackgroundTask {
                 command: command.into(), runtime_tree: None, completion: Some(completion.clone()),
                 inference_launch: None, cancel_request: None,
+                terminal_state: std::sync::Arc::new(super::BackgroundTerminalState::default()),
             }));
             assert!(super::defers_task_cancellation(id));
             let captured = super::runtime_maintenance_completion(id).unwrap();

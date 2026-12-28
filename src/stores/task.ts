@@ -2619,13 +2619,16 @@ export const useTaskStore = defineStore('task', () => {
     return true
   }
 
-  async function cancelAllTasks() {
-    const currentRunning = [...runningTasks.value]
-    // Retire all local work before a worker cancellation can free a queue slot.
+  async function cancelTasks(ids: string[]) {
+    const targets = ids
+      .map(id => getTaskById(id))
+      .filter((task): task is SeparationTask => Boolean(task && !isTerminalTaskStatus(task.status)))
+    if (!targets.length) return { total: 0, cancelled: 0 }
+    // Retire all queued / pre-execution work synchronously before any worker cancellation can free a queue slot.
     const workers: SeparationTask[] = []
     let cancelled = 0
-    for (const task of currentRunning) {
-      if (cancelBeforeExecution(task)) cancelled++
+    for (const task of targets) {
+      if (cancelBeforeExecution(task)) cancelled += 1
       else workers.push(task)
     }
     for (const item of workers) {
@@ -2635,18 +2638,24 @@ export const useTaskStore = defineStore('task', () => {
       const ok = await cancelTask(item.id)
       if (ok) cancelled += 1
     }
-    return { total: currentRunning.length, cancelled }
+    scheduleQueue()
+    return { total: targets.length, cancelled }
+  }
+
+  async function cancelAllTasks() {
+    return cancelTasks(runningTasks.value.map(task => task.id))
   }
 
   async function cancelTask(id: string) {
     const task = getTaskById(id)
-    if (!task) return false
+    if (!task || isTerminalTaskStatus(task.status)) return false
     if (cancelBeforeExecution(task)) {
       scheduleQueue()
       return true
     }
     const cancelled = await invoke<boolean>('cancel_task', { taskId: id })
     if (cancelled) {
+      if (isTerminalTaskStatus(task.status)) return task.status === 'cancelled'
       if (task.currentNodeId && task.nodeStates?.[task.currentNodeId]) task.nodeStates[task.currentNodeId].status = 'cancelled'
       appendWorkflowNodeLogs(task, task.currentNodeId, '[info] Cancelled')
       task.status = 'cancelled'
@@ -2662,13 +2671,10 @@ export const useTaskStore = defineStore('task', () => {
   }
 
   async function cancelWorkbenchJob(jobId: string) {
-    const targets = tasks.value.filter(task => (task.jobId || task.id) === jobId && !isTerminalTaskStatus(task.status))
-    // Remove the entire queued remainder before any cancellation can resume scheduling.
-    for (const target of targets.filter(task => task.status === 'queued')) setTaskStatus(target, 'cancelled', 'Cancelled')
-    for (const target of targets) {
-      if (!isTerminalTaskStatus(target.status)) await cancelTask(target.id)
-    }
-    scheduleQueue()
+    const ids = tasks.value
+      .filter(task => (task.jobId || task.id) === jobId && !isTerminalTaskStatus(task.status))
+      .map(task => task.id)
+    await cancelTasks(ids)
   }
 
   async function startSeparation(options: { outputDir?: string; outputLayout?: OutputLayout; outputNaming?: OutputNamingConfig } = {}) {
@@ -3117,6 +3123,7 @@ export const useTaskStore = defineStore('task', () => {
     clearResults,
     clearHistory,
     cancelTask,
+    cancelTasks,
     cancelAllTasks,
     startSeparation,
     startWorkflowInference,

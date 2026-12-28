@@ -2973,6 +2973,58 @@ test('a workflow batch can start file timing from its first execution event', as
   assert.equal(item.durationMs, 4500)
 })
 
+test('cancelTask does not overwrite a task that completes while backend cancellation is in flight', async () => {
+  const { task } = await resumeRestoredQueue(queuedWorkflowSnapshots(1, [1]))
+  const item = task.tasks[0]
+  const cancelDeferred = Promise.withResolvers()
+  window.__TAURI_INTERNALS__.invoke = (command) => {
+    if (command === 'cancel_task') return cancelDeferred.promise
+    return Promise.resolve(null)
+  }
+  const cancelling = task.cancelTask(item.id)
+  task.handleWorkerEvent({
+    type: 'task_done',
+    taskId: item.id,
+    payload: { files: ['D:/DefaultOutput/vocals.wav'] },
+  })
+  cancelDeferred.resolve(true)
+  assert.equal(await cancelling, false)
+  assert.equal(item.status, 'done')
+  assert.deepEqual(item.files, ['D:/DefaultOutput/vocals.wav'])
+})
+
+test('cancelTasks retires queued siblings before cancelling the active worker', async () => {
+  const snapshots = [
+    { ...queuedWorkflowSnapshots(1, [1])[0], id: 'sep-a', jobId: 'sep-job', status: 'queued' },
+    { ...queuedWorkflowSnapshots(1, [1])[0], id: 'sep-b', jobId: 'sep-job', status: 'queued' },
+  ]
+  storage({ 'task-history': { tasks: snapshots } })
+  const task = await newStore()
+  task.getTaskById('sep-a').status = 'separating'
+  const starts = []
+  let queuedStatusWhenWorkerCancelled = null
+  window.__TAURI_INTERNALS__ = {
+    metadata: { currentWindow: { label: 'main' }, currentWebview: { label: 'main' } },
+    invoke(command, args) {
+      if (command === 'start_workflow_inference' || command === 'start_separation') {
+        starts.push(args.payload.taskId)
+        return Promise.resolve({ started: true })
+      }
+      if (command === 'cancel_task') {
+        queuedStatusWhenWorkerCancelled = task.getTaskById('sep-b')?.status
+        return Promise.resolve(true)
+      }
+      return Promise.resolve(null)
+    },
+  }
+  const result = await task.cancelTasks(['sep-a', 'sep-b'])
+  assert.equal(queuedStatusWhenWorkerCancelled, 'cancelled')
+  assert.equal(result.cancelled, 2)
+  assert.deepEqual(starts, [])
+  assert.equal(task.getTaskById('sep-a').status, 'cancelled')
+  assert.equal(task.getTaskById('sep-b').status, 'cancelled')
+})
+
 test('execution_started resets workflow node states and execution order on OOM retry without dropping logs', async () => {
   const { task } = await resumeRestoredQueue(queuedBatch('graph', 1))
   const item = task.getTaskById('graph-0')

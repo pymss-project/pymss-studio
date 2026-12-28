@@ -2700,6 +2700,21 @@ fn take_task_cancellation(state: &AppState, task_id: &str) -> Option<(crate::sta
     Some((child, ids))
 }
 
+fn filter_uncancelled_terminal_tasks(
+    cancelled_task_ids: Vec<String>,
+    state: &AppState,
+    terminal_state: Option<&crate::python::worker::BackgroundTerminalState>,
+) -> Vec<String> {
+    let state_terminal = state.terminal_tasks.lock().ok();
+    cancelled_task_ids
+        .into_iter()
+        .filter(|id| {
+            !state_terminal.as_ref().is_some_and(|set| set.contains(id))
+                && !terminal_state.is_some_and(|tracker| tracker.contains(id))
+        })
+        .collect()
+}
+
 #[tauri::command]
 pub async fn cancel_task(
     app: AppHandle,
@@ -2709,21 +2724,34 @@ pub async fn cancel_task(
     if let Some(launch) = crate::python::worker::background_inference_launch(&task_id) {
         drop(launch.lock().await);
     }
+    let requested_task_id = task_id.clone();
     let deferred_cancellation = crate::python::worker::defers_task_cancellation(&task_id);
     let runtime_completion = crate::python::worker::runtime_maintenance_completion(&task_id);
+    let terminal_state = crate::python::worker::background_terminal_state(&task_id);
     if let Some((child, cancelled_task_ids)) = take_task_cancellation(&state, &task_id) {
+        let terminal_for_wait = (!deferred_cancellation)
+            .then(|| terminal_state.clone())
+            .flatten();
         // Cooperative shutdown can wait for a whole inference chunk.
         tauri::async_runtime::spawn_blocking(move || {
             if let Some(completion) = runtime_completion {
                 crate::python::worker::cancel_runtime_maintenance_worker(&task_id, child, completion)
             } else {
-                let mut child = child.lock().map_err(|_| AppError::Worker("worker process lock poisoned".into()))?;
-                crate::python::worker::terminate_background_worker(&task_id, &mut child)
+                let result = crate::python::worker::terminate_background_worker(&task_id, &child);
+                if let Some(tracker) = terminal_for_wait {
+                    tracker.wait_finished(std::time::Duration::from_millis(500));
+                }
+                result
             }
         })
         .await
         .map_err(|error| AppError::Worker(format!("Worker cancellation failed: {error}")))??;
-        for cancelled_task_id in cancelled_task_ids {
+        let cancelled_task_ids = filter_uncancelled_terminal_tasks(
+            cancelled_task_ids,
+            &state,
+            terminal_state.as_deref(),
+        );
+        for cancelled_task_id in &cancelled_task_ids {
             // Maintenance cancellation follows worker exit and recovery.
             if deferred_cancellation {
                 continue;
@@ -2738,7 +2766,7 @@ pub async fn cancel_task(
                 }),
             );
         }
-        Ok(true)
+        Ok(deferred_cancellation || cancelled_task_ids.iter().any(|id| id == &requested_task_id))
     } else {
         await_runtime_cancel_completion(runtime_completion).await?;
         Ok(false)
@@ -4637,5 +4665,19 @@ mod tests {
             fs::remove_file(&encoded).unwrap();
         }
         fs::remove_file(wave).unwrap();
+    }
+
+    #[test]
+    fn filter_uncancelled_terminal_tasks_drops_tasks_finished_during_cooperative_stop() {
+        let state = AppState::new();
+        state.terminal_tasks.lock().unwrap().insert("state-done".into());
+        let tracker = crate::python::worker::BackgroundTerminalState::default();
+        tracker.mark_terminal("worker-done");
+        let remaining = filter_uncancelled_terminal_tasks(
+            vec!["state-done".into(), "worker-done".into(), "still-running".into()],
+            &state,
+            Some(&tracker),
+        );
+        assert_eq!(remaining, vec!["still-running".to_string()]);
     }
 }
