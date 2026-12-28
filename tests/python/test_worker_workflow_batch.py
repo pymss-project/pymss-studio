@@ -195,7 +195,7 @@ class NativeWorkflowBatchTests(unittest.TestCase):
         done = self.done()
         for index, amplitude in enumerate((0.3, 0.1)):
             result = done[f"simple-batch-{index}"]
-            path = output / f"Vocals_{index + 2}.wav"
+            path = output.resolve() / f"Vocals_{index + 2}.wav"
             self.assertEqual(result["files"], [str(path)])
             self.assertEqual(result["outputs"][0]["stem"], "Vocals")
             self.assertEqual(result["outputs"][0]["path"], str(path))

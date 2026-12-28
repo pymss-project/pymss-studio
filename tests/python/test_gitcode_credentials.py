@@ -9,11 +9,14 @@ import unittest
 
 
 SCRIPTS = Path(__file__).resolve().parents[2] / "scripts"
+# Passing a bare "bash" to CreateProcess can select the System32 WSL launcher
+# before the Git Bash executable on the runner's PATH.
+BASH_EXECUTABLE = shutil.which("bash")
 TOKEN = "fixture-only-abc&123"
 REPO_SCRIPTS = ("gitcode-create-and-push.sh", "gitcode-import-repos.sh")
 
 
-@unittest.skipUnless(shutil.which("bash") and shutil.which("git"), "Bash and Git are required")
+@unittest.skipUnless(BASH_EXECUTABLE and shutil.which("git"), "Bash and Git are required")
 class GitCodeCredentialTests(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -25,7 +28,7 @@ class GitCodeCredentialTests(unittest.TestCase):
 
     def bash(self, script, *, success=True, **env):
         result = subprocess.run(
-            ["bash", "-c", script], cwd=self.root, text=True, capture_output=True, timeout=15,
+            [BASH_EXECUTABLE, "-c", script], cwd=self.root, text=True, capture_output=True, timeout=15,
             env={**os.environ, "GITCODE_USER": "fixture", "GITCODE_TOKEN": TOKEN, "TEST_PYTHON": sys.executable,
                  "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1",
                  "GIT_ASKPASS": "false", "GIT_TERMINAL_PROMPT": "0", **env},

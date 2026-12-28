@@ -579,7 +579,8 @@ class RegisteredRuntimeTests(unittest.TestCase):
         self.assertEqual(registration.read_text(encoding="utf-8"), '{"incomplete":')
         status, event = self.install_verified_candidate()
         self.assertEqual((status, event["type"]), (0, "external_runtime_installed"))
-        self.assertEqual(external.read_registration(self.envs)["overlayPath"], worker_bootstrap._read_runtime_state()["overlayPath"])
+        registered = Path(external.read_registration(self.envs)["overlayPath"])
+        self.assertTrue(registered.samefile(worker_bootstrap._read_runtime_state()["overlayPath"]))
         self.assertFalse(self.overlay.exists())
 
     def test_non_utf8_registration_is_restored_byte_for_byte_on_failure_and_can_be_replaced(self):
@@ -619,7 +620,7 @@ class RegisteredRuntimeTests(unittest.TestCase):
         self.assertEqual((status, event["type"]), (0, "external_runtime_installed"))
         current = worker_bootstrap._read_runtime_state()
         self.assertEqual(current["pythonPath"], str(sys.executable))
-        self.assertEqual(current["overlayPath"], external.read_registration(self.envs)["overlayPath"])
+        self.assertTrue(Path(current["overlayPath"]).samefile(external.read_registration(self.envs)["overlayPath"]))
         self.assertIn("previous overlay unavailable", Path(event["payload"]["logPath"]).read_text(encoding="utf-8"))
 
     def test_busy_previous_overlay_does_not_revert_the_new_registration(self):
@@ -630,7 +631,7 @@ class RegisteredRuntimeTests(unittest.TestCase):
         self.assertEqual((status, event["type"]), (0, "external_runtime_installed"))
         current = worker_bootstrap._read_runtime_state()
         self.assertEqual(current["pythonPath"], str(sys.executable))
-        self.assertEqual(current["overlayPath"], external.read_registration(self.envs)["overlayPath"])
+        self.assertTrue(Path(current["overlayPath"]).samefile(external.read_registration(self.envs)["overlayPath"]))
         self.assertIn("previous overlay busy", Path(event["payload"]["logPath"]).read_text(encoding="utf-8"))
 
     def test_activation_probes_the_overlay_with_the_recorded_environment(self):
