@@ -7,7 +7,7 @@ import TaskLogConsole from '@/components/TaskLogConsole.vue'
 import WorkflowNodeLog from '@/components/workflow/WorkflowNodeLog.vue'
 import WorkflowExecutionProgress from '@/components/workflow/WorkflowExecutionProgress.vue'
 import WorkflowResultPreview from '@/components/workflow/WorkflowResultPreview.vue'
-import { workflowBatchExecution, workflowTaskLabel, selectedWorkflowJob } from '@/workflows/batchExecution'
+import { workflowBatchExecution, workflowBatchLogs, workflowTaskLabel, selectedWorkflowJob } from '@/workflows/batchExecution'
 import { useTaskStore, type SeparationTask } from '@/stores/task'
 import { useWorkbenchStore } from '@/stores/workbench'
 import { isMainTaskOwner } from '@/utils/taskOwner'
@@ -36,13 +36,12 @@ watch(() => currentJob.value?.id, id => { if (!id) showDetails.value = false })
 const batchTasks = computed(() => currentJob.value?.tasks || [])
 const active = computed(() => batchTasks.value.some(item => !isTerminalTaskStatus(item.status)))
 const canRemoveRun = computed(() => Boolean(currentJob.value) && !active.value
-  && !batchTasks.value.some(item => item.status === 'done' && !item.resultHidden && (item.outputs.length || item.files.length)))
+  && !batchTasks.value.some(item => item.status === 'done' && !item.resultHidden
+    && (item.outputs.length || item.files.length || item.nodeValues?.length)))
 const removingRun = ref(false)
 const batchStatus = computed(() => resolveJobStatus(batchTasks.value))
-const batchLogs = computed(() => batchTasks.value.flatMap((item, index) => [
-  ...(batchTasks.value.length > 1 ? [`[info] ── ${index + 1}. ${workflowTaskLabel(item)} ──`] : []),
-  ...item.logs,
-]))
+const MAX_BATCH_LOGS = 600
+const batchLogs = computed(() => workflowBatchLogs(batchTasks.value, MAX_BATCH_LOGS))
 const execution = computed(() => workflowBatchExecution(batchTasks.value))
 const outputGroups = computed(() => batchTasks.value.filter(item => item.outputs.length).map(item => ({
   id: item.id, label: batchTasks.value.length > 1 ? workflowTaskLabel(item) : '', outputs: item.outputs,

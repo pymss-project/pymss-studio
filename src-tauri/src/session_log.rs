@@ -8,7 +8,7 @@ use crate::terminal;
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use tauri::{AppHandle, Emitter, Manager};
+use tauri::{AppHandle, Manager};
 
 const SESSION_LOG_FILE_NAME: &str = "current-session.log";
 const PERSISTENT_LOG_FILE_NAME: &str = "pymss-studio.log";
@@ -25,11 +25,45 @@ const MAX_REPORT_STORE_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_REPORT_SECTION_CHARS: usize = 64 * 1024;
 const MAX_REPORT_TOTAL_CHARS: usize = 1024 * 1024;
 
+struct OpenLogFile {
+    path: PathBuf,
+    file: std::fs::File,
+    size: u64,
+}
+
+#[derive(Default)]
+struct LogWriters {
+    logs_dir: Option<PathBuf>,
+    session: Option<OpenLogFile>,
+    persistent: Option<OpenLogFile>,
+}
+
+impl LogWriters {
+    fn reset(&mut self) {
+        self.logs_dir = None;
+        self.session = None;
+        self.persistent = None;
+    }
+
+    fn resolved_logs_dir(&mut self, app: &AppHandle) -> AppResult<PathBuf> {
+        if let Some(dir) = &self.logs_dir {
+            return Ok(dir.clone());
+        }
+        let dir = storage::logs_dir(app)?;
+        self.logs_dir = Some(dir.clone());
+        Ok(dir)
+    }
+}
+
 static LOG_CAP_REACHED: AtomicBool = AtomicBool::new(false);
 static FILE_LOG_WARNING: AtomicBool = AtomicBool::new(false);
 static DEVELOPER_MODE: AtomicBool = AtomicBool::new(false);
 static STARTUP_DEBUG_LOG: AtomicBool = AtomicBool::new(false);
-static LOG_WRITE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static LOG_WRITE_LOCK: std::sync::Mutex<LogWriters> = std::sync::Mutex::new(LogWriters {
+    logs_dir: None,
+    session: None,
+    persistent: None,
+});
 static LOG_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 static SESSION_ID: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 static LOG_APP: std::sync::OnceLock<AppHandle> = std::sync::OnceLock::new();
@@ -305,12 +339,16 @@ pub fn init_session_log(app: &AppHandle) -> AppResult<()> {
             .and_then(serde_json::Value::as_bool)
             == Some(true),
     );
-    let path = session_log_path(app)?;
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
+    {
+        let mut writers = LOG_WRITE_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        writers.reset();
+        let dir = writers.resolved_logs_dir(app)?;
+        std::fs::create_dir_all(&dir)?;
+        std::fs::write(dir.join(SESSION_LOG_FILE_NAME), "")?;
+        rotate_persistent_log_if_needed(&dir.join(PERSISTENT_LOG_FILE_NAME))?;
     }
-    std::fs::write(&path, "")?;
-    rotate_persistent_log_if_needed(&persistent_log_path(app)?)?;
     append(
         app,
         "INFO",
@@ -401,7 +439,7 @@ pub fn append_record(app: &AppHandle, mut record: LogRecord) -> LogRecord {
         return record;
     }
     let line = {
-        let Ok(_guard) = LOG_WRITE_LOCK.lock() else {
+        let Ok(mut writers) = LOG_WRITE_LOCK.lock() else {
             return record;
         };
         record.sequence = Some(LOG_SEQUENCE.fetch_add(1, Ordering::Relaxed) + 1);
@@ -414,16 +452,15 @@ pub fn append_record(app: &AppHandle, mut record: LogRecord) -> LogRecord {
             return record;
         };
         line.push('\n');
-        if let Ok(path) = session_log_path(app) {
-            append_session_line(&path, &line);
-        }
-        if let Ok(path) = persistent_log_path(app) {
-            append_persistent_line(&path, &line);
+        if let Ok(dir) = writers.resolved_logs_dir(app) {
+            let session_path = dir.join(SESSION_LOG_FILE_NAME);
+            append_session_line_cached(&mut writers.session, &session_path, &line);
+            let persistent_path = dir.join(PERSISTENT_LOG_FILE_NAME);
+            append_persistent_line_cached(&mut writers.persistent, &persistent_path, &line);
         }
         // Mirror while holding the same lock as the files so concurrent worker threads preserve
         // an identical line order in every destination.
         terminal::write(&line);
-        let _ = app.emit("pymss://log-record", &record);
         line
     };
     if matches!(record.level.as_deref(), Some("error" | "fatal")) {
@@ -603,9 +640,10 @@ pub fn clear(app: &AppHandle) -> AppResult<DebugLogInfo> {
     let _report_guard = REPORT_WRITE_LOCK.lock()
         .map_err(|_| AppError::Worker("diagnostic report lock poisoned".into()))?;
     {
-        let _guard = LOG_WRITE_LOCK
+        let mut writers = LOG_WRITE_LOCK
             .lock()
             .map_err(|_| AppError::Worker("session log lock poisoned".into()))?;
+        writers.reset();
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
@@ -633,38 +671,107 @@ pub fn create_diagnostic_report(app: &AppHandle, snapshot: Option<&serde_json::V
     create_diagnostic_report_with_trigger(app, "manual", "manual diagnostic report request", snapshot)
 }
 
-fn append_session_line(path: &PathBuf, line: &str) {
+fn open_cached_log_file<'a>(
+    slot: &'a mut Option<OpenLogFile>,
+    path: &PathBuf,
+) -> AppResult<&'a mut OpenLogFile> {
+    let reopen = slot.as_ref().is_none_or(|open| open.path != *path);
+    if reopen {
+        *slot = None;
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)?;
+        let size = file.metadata().map(|meta| meta.len()).unwrap_or(0);
+        *slot = Some(OpenLogFile {
+            path: path.clone(),
+            file,
+            size,
+        });
+    }
+    Ok(slot.as_mut().expect("cached log file initialized"))
+}
+
+fn write_cached_line(slot: &mut Option<OpenLogFile>, path: &PathBuf, line: &str) -> AppResult<()> {
+    let result = (|| -> AppResult<()> {
+        let open = open_cached_log_file(slot, path)?;
+        if let Err(error) = open.file.write_all(line.as_bytes()) {
+            *slot = None;
+            return Err(error.into());
+        }
+        open.size = open.size.saturating_add(line.len() as u64);
+        Ok(())
+    })();
+    if let Err(error) = &result {
+        emit_file_log_warning(error);
+    }
+    result
+}
+
+fn append_session_line_cached(slot: &mut Option<OpenLogFile>, path: &PathBuf, line: &str) {
     if LOG_CAP_REACHED.load(Ordering::Relaxed) {
         return;
     }
-    if let Ok(meta) = std::fs::metadata(path) {
-        if meta.len() >= MAX_LOG_BYTES {
-            if !LOG_CAP_REACHED.swap(true, Ordering::Relaxed) {
-                let mut record = LogRecord::new(
-                    "studio",
-                    Some("warn"),
-                    "studio.logs",
-                    "log.truncated",
-                    "Current session log reached its size limit",
-                );
-                record
-                    .context
-                    .insert("maxBytes".into(), MAX_LOG_BYTES.into());
-                if let Ok(line) = serde_json::to_string(&record) {
-                    let _ = append_line(path, &format!("{line}\n"));
-                }
+    let current_size = slot
+        .as_ref()
+        .filter(|open| open.path == *path)
+        .map(|open| open.size)
+        .unwrap_or_else(|| std::fs::metadata(path).map(|meta| meta.len()).unwrap_or(0));
+    if current_size >= MAX_LOG_BYTES {
+        if !LOG_CAP_REACHED.swap(true, Ordering::Relaxed) {
+            let mut record = LogRecord::new(
+                "studio",
+                Some("warn"),
+                "studio.logs",
+                "log.truncated",
+                "Current session log reached its size limit",
+            );
+            record
+                .context
+                .insert("maxBytes".into(), MAX_LOG_BYTES.into());
+            if let Ok(truncated_line) = serde_json::to_string(&record) {
+                let _ = write_cached_line(slot, path, &format!("{truncated_line}\n"));
             }
-            return;
+        }
+        return;
+    }
+    let _ = write_cached_line(slot, path, line);
+}
+
+fn append_persistent_line_cached(slot: &mut Option<OpenLogFile>, path: &PathBuf, line: &str) {
+    let current_size = slot
+        .as_ref()
+        .filter(|open| open.path == *path)
+        .map(|open| open.size)
+        .unwrap_or_else(|| std::fs::metadata(path).map(|meta| meta.len()).unwrap_or(0));
+    if current_size >= MAX_PERSISTENT_LOG_BYTES {
+        *slot = None;
+        let _ = rotate_persistent_log_if_needed(path);
+    }
+    let _ = write_cached_line(slot, path, line);
+}
+
+fn emit_file_log_warning(error: &AppError) {
+    if !FILE_LOG_WARNING.swap(true, Ordering::Relaxed) {
+        let mut record = LogRecord::new(
+            "studio",
+            Some("warn"),
+            "studio.logging",
+            "log.write_failed",
+            "Unable to persist application logs",
+        );
+        record.detail = Some(error.to_string());
+        sanitize_record(&mut record);
+        if let Ok(line) = serde_json::to_string(&record) {
+            terminal::write_early(&format!("{line}\n"));
         }
     }
-    let _ = append_line(path, line);
 }
 
-fn append_persistent_line(path: &PathBuf, line: &str) {
-    let _ = rotate_persistent_log_if_needed(path);
-    let _ = append_line(path, line);
-}
-
+#[cfg_attr(not(test), allow(dead_code))]
 fn append_line(path: &PathBuf, line: &str) -> AppResult<()> {
     let result = (|| -> AppResult<()> {
         if let Some(parent) = path.parent() {
@@ -678,20 +785,7 @@ fn append_line(path: &PathBuf, line: &str) -> AppResult<()> {
         Ok(())
     })();
     if let Err(error) = &result {
-        if !FILE_LOG_WARNING.swap(true, Ordering::Relaxed) {
-            let mut record = LogRecord::new(
-                "studio",
-                Some("warn"),
-                "studio.logging",
-                "log.write_failed",
-                "Unable to persist application logs",
-            );
-            record.detail = Some(error.to_string());
-            sanitize_record(&mut record);
-            if let Ok(line) = serde_json::to_string(&record) {
-                terminal::write_early(&format!("{line}\n"));
-            }
-        }
+        emit_file_log_warning(error);
     }
     result
 }
@@ -1902,5 +1996,26 @@ mod tests {
         assert!(!report.contains("device-secret"));
         assert!(report.contains("...[truncated]"));
         assert!(!report.contains("\nxxxxxxxx"));
+    }
+
+    #[test]
+    fn cached_persistent_log_writer_rotates_and_reopens_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pymss-studio.log");
+        let mut slot: Option<OpenLogFile> = None;
+        append_persistent_line_cached(&mut slot, &path, "first\n");
+        assert!(slot.is_some());
+        assert_eq!(slot.as_ref().unwrap().size, 6);
+        // Simulate log exceeding rotation threshold on disk and tracked size.
+        let filler = "x".repeat(MAX_PERSISTENT_LOG_BYTES as usize);
+        std::fs::write(&path, &filler).unwrap();
+        slot.as_mut().unwrap().size = MAX_PERSISTENT_LOG_BYTES;
+        append_persistent_line_cached(&mut slot, &path, "after-rotate\n");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "after-rotate\n");
+        assert_eq!(
+            std::fs::metadata(persistent_backup_path(&path, 1)).unwrap().len(),
+            MAX_PERSISTENT_LOG_BYTES
+        );
+        assert_eq!(slot.as_ref().unwrap().size, "after-rotate\n".len() as u64);
     }
 }

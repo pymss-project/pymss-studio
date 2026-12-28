@@ -1111,7 +1111,9 @@ pub async fn get_app_paths(app: AppHandle) -> AppResult<storage::AppPathsPayload
 #[tauri::command]
 pub async fn load_app_store(app: AppHandle, name: String) -> AppResult<Value> {
     session_log::append(&app, "DEBUG", "app.store.load", vec![("name", name.clone())]);
-    storage::read_app_store(&app, &name)
+    tauri::async_runtime::spawn_blocking(move || storage::read_app_store(&app, &name))
+        .await
+        .map_err(|error| AppError::Worker(format!("Failed to load app store: {error}")))?
 }
 
 #[tauri::command]
@@ -1131,11 +1133,13 @@ pub async fn save_app_store(app: AppHandle, name: String, data: Value) -> AppRes
         "app.store.save",
         vec![("name", name.clone()), ("valueType", value_type(&data).to_string())],
     );
-    storage::write_app_store(&app, &name, &data)?;
-    if name == "app-settings" {
-        session_log::set_developer_mode(
-            data.get("developerMode").and_then(Value::as_bool) == Some(true),
-        );
+    let developer_mode = (name == "app-settings")
+        .then(|| data.get("developerMode").and_then(Value::as_bool) == Some(true));
+    tauri::async_runtime::spawn_blocking(move || storage::write_app_store(&app, &name, &data))
+        .await
+        .map_err(|error| AppError::Worker(format!("Failed to save app store: {error}")))??;
+    if let Some(enabled) = developer_mode {
+        session_log::set_developer_mode(enabled);
     }
     Ok(())
 }

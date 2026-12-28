@@ -16,7 +16,8 @@ export function groupSeparationTasks(tasks: readonly SeparationTask[]) {
 
 export function hasNoSeparationResult(items: readonly SeparationTask[]) {
   return items.every(item => isTerminalTaskStatus(item.status)
-    && !(item.status === 'done' && !item.resultHidden && (item.outputs.length || item.files.length)))
+    && !(item.status === 'done' && !item.resultHidden
+      && (item.outputs.length || item.files.length || item.nodeValues?.length)))
 }
 
 export function newestRunningSeparationId(groups: Map<string, SeparationTask[]>) {

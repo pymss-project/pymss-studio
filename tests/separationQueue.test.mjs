@@ -6,6 +6,7 @@ import ts from 'typescript'
 import { computed, nextTick, reactive, ref, watch } from 'vue'
 import { parse } from 'vue/compiler-sfc'
 import * as queue from '../src/features/tasks/separationQueue.ts'
+import { workflowBatchLogs } from '../src/workflows/batchExecution.ts'
 
 function item(jobId, status, createdAt, progress = 0) {
   return { id: String(createdAt), jobId, status, createdAt, updatedAt: createdAt, progress, outputs: [], files: [] }
@@ -26,6 +27,9 @@ test('queue counts batches and tracks progress of the most recently updated acti
   assert.equal(queue.runningSeparationProgress(groups), null)
   assert.equal(queue.hasNoSeparationResult([older, next]), true)
   older.files.push('result.wav')
+  assert.equal(queue.hasNoSeparationResult([older, next]), false)
+  older.files.length = 0
+  older.nodeValues = [{ nodeId: 'asr', nodeType: 'asr', label: 'ASR', values: [{ text: 'hello' }] }]
   assert.equal(queue.hasNoSeparationResult([older, next]), false)
   assert.equal(queue.hasNoSeparationResult([item('queued', 'queued', 2)]), false)
 })
@@ -93,4 +97,35 @@ test('closed queue and running preview skip history lists, stem sorting and audi
   composingNewJob.value = true
   await nextTick()
   assert.deepEqual(audio.at(-1), [])
+})
+
+test('workflowBatchLogs places active task logs at the auto-scroll bottom and omits untouched pending spam', () => {
+  const tasks = Array.from({ length: 300 }, (_, index) => ({
+    id: `wf-${index}`,
+    jobId: 'job-large',
+    model: 'Workflow',
+    input: `D:/Audio/track_${index + 1}.wav`,
+    status: index === 0 ? 'separating' : index === 4 ? 'failed' : 'preparing',
+    startedAt: index === 0 ? 1000 : undefined,
+    createdAt: index + 1,
+    updatedAt: index + 1,
+    progress: index === 0 ? 45 : 0,
+    outputs: [],
+    files: [],
+    logs: index === 0
+      ? ['Queued', 'Preparing', 'Running separation step 1', 'Active progress line']
+      : index === 4
+        ? ['Queued', 'Preparing', 'Error: corrupt audio stream']
+        : ['Queued', 'Preparing'],
+  }))
+  const logs = workflowBatchLogs(tasks, 600)
+  assert.ok(logs.length <= 600)
+  assert.equal(logs.at(-1), 'Active progress line')
+  assert.ok(logs.includes('Error: corrupt audio stream'))
+  assert.ok(!logs.some(entry => typeof entry === 'string' && entry.includes('200. track_200.wav')))
+
+  // Before any task starts, pending startup logs are still visible from the beginning.
+  const allPending = tasks.map(item => ({ ...item, status: 'preparing', startedAt: undefined, logs: ['Queued', 'Preparing'] }))
+  const pendingLogs = workflowBatchLogs(allPending, 600)
+  assert.ok(pendingLogs.some(entry => typeof entry === 'string' && entry.includes('1. track_1.wav')))
 })

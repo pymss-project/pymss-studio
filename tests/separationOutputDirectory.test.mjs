@@ -3025,6 +3025,40 @@ test('cancelTasks retires queued siblings before cancelling the active worker', 
   assert.equal(task.getTaskById('sep-b').status, 'cancelled')
 })
 
+test('separation batches share one raw runConfig in memory, compact history, and restore after removing the first task', async () => {
+  const values = storage()
+  const task = await newStore()
+  task.clearInputFiles()
+  task.addInputFiles(['D:/Audio/a.wav', 'D:/Audio/b.wav', 'D:/Audio/c.wav'])
+  const submitted = await task.startSeparation({ outputDir: 'D:/Out', outputLayout: 'flat' })
+  assert.equal(submitted.tasks.length, 3)
+  assert.equal(submitted.tasks[0].runConfig, submitted.tasks[1].runConfig)
+  assert.equal(submitted.tasks[1].runConfig, submitted.tasks[2].runConfig)
+  for (const item of submitted.tasks) item.status = 'failed'
+  await runWindowCloseGuards()
+  const history = JSON.parse(values.get('pymss-studio:task-history'))
+  assert.equal(history.tasks.length, 3)
+  const fullConfigs = history.tasks.filter(item => item.runConfig && !item.runConfig.$sharedBatch)
+  const sharedMarkers = history.tasks.filter(item => item.runConfig?.$sharedBatch === true)
+  assert.equal(fullConfigs.length, 1)
+  assert.equal(sharedMarkers.length, 2)
+
+  // Deleting the representative task promotes the next surviving sibling to carry the full runConfig.
+  task.removeTask(history.tasks[0].id)
+  await runWindowCloseGuards()
+  const compacted = JSON.parse(values.get('pymss-studio:task-history'))
+  assert.equal(compacted.tasks.length, 2)
+  assert.equal(compacted.tasks.filter(item => item.runConfig && !item.runConfig.$sharedBatch).length, 1)
+  assert.equal(compacted.tasks.filter(item => item.runConfig?.$sharedBatch === true).length, 1)
+
+  const restarted = await newStore()
+  const restoredJob = restarted.allJobs.find(job => job.id === submitted.jobId)
+  assert.equal(restoredJob.tasks.length, 2)
+  assert.equal(restoredJob.tasks[0].runConfig.outputLayout, 'flat')
+  assert.equal(restoredJob.tasks[1].runConfig.outputLayout, 'flat')
+  assert.equal(restoredJob.tasks[0].runConfig, restoredJob.tasks[1].runConfig)
+})
+
 test('execution_started resets workflow node states and execution order on OOM retry without dropping logs', async () => {
   const { task } = await resumeRestoredQueue(queuedBatch('graph', 1))
   const item = task.getTaskById('graph-0')

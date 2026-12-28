@@ -1,6 +1,6 @@
 import { createLogger } from '@/utils/logger'
 import { defineStore } from 'pinia'
-import { computed, nextTick, onScopeDispose, ref, toRaw, watch } from 'vue'
+import { computed, markRaw, nextTick, onScopeDispose, ref, toRaw, watch } from 'vue'
 import { invoke } from '@tauri-apps/api/core'
 import i18n from '@/i18n'
 import { isTauriRuntime, loadAppStore, saveAppStore, supportsTaskHistoryPatches } from '@/utils/appStore'
@@ -454,9 +454,21 @@ function normalizeNodeValues(value: unknown): SeparationTask['nodeValues'] {
   return values.length ? values : undefined
 }
 
-function normalizeTask(task: Partial<SeparationTask>, windows = /^[A-Za-z]:|^\\\\/.test(task.output || task.jobOutput || '')): SeparationTask {
+function normalizeTask(
+  task: Partial<SeparationTask>,
+  windows = /^[A-Za-z]:|^\\\\/.test(task.output || task.jobOutput || ''),
+  normalizedConfigs?: WeakMap<SeparationRunConfig, SeparationRunConfig>,
+): SeparationTask {
   const { status, interrupted, interruptedNow } = restoreTaskInterruption(normalizeStatus(task.status), task)
-  const normalizedRunConfig = normalizeRunConfig(task.runConfig)
+  let normalizedRunConfig: SeparationRunConfig | undefined
+  if (task.runConfig && normalizedConfigs?.has(task.runConfig)) {
+    normalizedRunConfig = normalizedConfigs.get(task.runConfig)
+  } else {
+    normalizedRunConfig = normalizeRunConfig(task.runConfig)
+    if (task.runConfig && normalizedRunConfig && normalizedConfigs) {
+      normalizedConfigs.set(task.runConfig, normalizedRunConfig)
+    }
+  }
   const normalizedOutput = normalizeOutputPath(task.output)
   const normalizedFiles = task.files || []
   const workerOutputs = normalizeStemOutputs(task.outputs, task.input, windows)
@@ -524,7 +536,7 @@ function normalizeTask(task: Partial<SeparationTask>, windows = /^[A-Za-z]:|^\\\
 }
 
 function normalizeRunConfig(runConfig?: SeparationRunConfig): SeparationRunConfig | undefined {
-  if (!runConfig) return undefined
+  if (!runConfig || (runConfig as SeparationRunConfig & { $sharedBatch?: boolean }).$sharedBatch === true) return undefined
   const next: SeparationRunConfig = {
     ...runConfig,
     downloadMethod: runConfig.downloadMethod || 'aria2c',
@@ -552,7 +564,7 @@ function normalizeRunConfig(runConfig?: SeparationRunConfig): SeparationRunConfi
   const version = next.inferenceParamsVersion || 0
   if (version >= CURRENT_INFERENCE_PARAMS_VERSION) {
     // Preserve snapshot and future protocol identities; execution rejects unsupported versions.
-    return next
+    return markRaw(next)
   }
 
   const params = { ...(next.inferenceParams || {}) }
@@ -576,7 +588,7 @@ function normalizeRunConfig(runConfig?: SeparationRunConfig): SeparationRunConfi
 
   next.inferenceParams = params
   next.inferenceParamsVersion = CURRENT_INFERENCE_PARAMS_VERSION
-  return next
+  return markRaw(next)
 }
 
 function isVrModelType(modelType?: string | null) {
@@ -855,10 +867,23 @@ export const useTaskStore = defineStore('task', () => {
     const primary = sorted[0]
     const output = primary.jobOutput || primary.output
     const status = resolveJobStatus(sorted)
-    const startedValues = sorted.map(item => item.batchStartedAt || item.startedAt || item.createdAt).filter((value): value is number => typeof value === 'number')
-    const finishedValues = sorted.map(item => item.finishedAt || item.updatedAt).filter((value): value is number => typeof value === 'number')
-    const startedAt = startedValues.length ? Math.min(...startedValues) : undefined
-    const finishedAt = TERMINAL_STATUSES.includes(status) && finishedValues.length ? Math.max(...finishedValues) : undefined
+    const isTerminal = TERMINAL_STATUSES.includes(status)
+    let startedAt: number | undefined
+    let finishedAt: number | undefined
+    let createdAt = Infinity
+    let updatedAt = -Infinity
+    let outputCount = 0
+    for (const item of sorted) {
+      outputCount += item.outputs.length
+      if (item.createdAt < createdAt) createdAt = item.createdAt
+      if (item.updatedAt > updatedAt) updatedAt = item.updatedAt
+      const started = item.batchStartedAt || item.startedAt || item.createdAt
+      if (typeof started === 'number' && (startedAt === undefined || started < startedAt)) startedAt = started
+      if (isTerminal) {
+        const finished = item.finishedAt || item.updatedAt
+        if (typeof finished === 'number' && (finishedAt === undefined || finished > finishedAt)) finishedAt = finished
+      }
+    }
     return {
       id,
       output,
@@ -866,9 +891,9 @@ export const useTaskStore = defineStore('task', () => {
       primary,
       model: primary.model,
       inputCount: sorted.length,
-      outputCount: sorted.reduce((sum, item) => sum + item.outputs.length, 0),
-      createdAt: Math.min(...sorted.map(item => item.createdAt)),
-      updatedAt: Math.max(...sorted.map(item => item.updatedAt)),
+      outputCount,
+      createdAt,
+      updatedAt,
       startedAt,
       finishedAt,
       durationMs: startedAt && finishedAt ? Math.max(0, finishedAt - startedAt) : undefined,
@@ -1006,8 +1031,9 @@ export const useTaskStore = defineStore('task', () => {
       loadAppStore<PersistedSeparateState>('separate-state'),
     ])
     if (stored?.tasks) restoreWorkbenchBatch(stored.tasks)
+    const normalizedConfigs = new WeakMap<SeparationRunConfig, SeparationRunConfig>()
     // Older versions retained result-page deletions as hidden task records.
-    tasks.value = (stored?.tasks || []).filter(task => !task.resultHidden).map((task) => normalizeTask(task, windowsPaths.value))
+    tasks.value = (stored?.tasks || []).filter(task => !task.resultHidden).map((task) => normalizeTask(task, windowsPaths.value, normalizedConfigs))
     activeTaskId.value = tasks.value[0]?.id || null
     separateRunMode.value = 'model'
     ensembleEnabled.value = separateStored?.ensembleEnabled === true
@@ -1331,9 +1357,33 @@ export const useTaskStore = defineStore('task', () => {
   function appendTaskLogs(task: SeparationTask, lines: LogEntry | LogEntry[]) {
     const settings = useSettingsStore()
     const values = Array.isArray(lines) ? lines : [lines]
-    const normalized = values
-      .flatMap<LogEntry>((line) => typeof line === 'string' ? line.split(/\r?\n/).map(value => value.trimEnd()).filter(Boolean) : [line])
-      .filter(line => typeof line === 'string' || line.legacy || !task.logs.some(previous => typeof previous !== 'string' && previous.id === line.id))
+    let existingIds: Set<string> | null = null
+    const singleStructured = values.length === 1 && typeof values[0] !== 'string'
+    const normalized: LogEntry[] = []
+    for (const line of values) {
+      if (typeof line === 'string') {
+        for (const piece of line.split(/\r?\n/)) {
+          const trimmed = piece.trimEnd()
+          if (trimmed) normalized.push(trimmed)
+        }
+        continue
+      }
+      if (!line.legacy) {
+        if (singleStructured) {
+          if (task.logs.some(previous => typeof previous !== 'string' && previous.id === line.id)) continue
+        } else {
+          if (!existingIds) {
+            existingIds = new Set<string>()
+            for (const previous of task.logs) {
+              if (typeof previous !== 'string') existingIds.add(previous.id)
+            }
+          }
+          if (existingIds.has(line.id)) continue
+          existingIds.add(line.id)
+        }
+      }
+      normalized.push(line)
+    }
     if (!normalized.length) return false
     task.logs.push(...normalized)
     const limit = getLogLimit(settings.developerMode)
@@ -1546,11 +1596,14 @@ export const useTaskStore = defineStore('task', () => {
       : joinOutputPath(jobOutput, inputStemSegment(input, resultId, windowsPaths.value), windowsPaths.value)
   }
 
-  function createQueuedTask(input: string, model: string, inferenceParams: Record<string, unknown>, modelType?: string | null, jobId?: string, jobOutput?: string, outputLayout: OutputLayout = 'folders', outputNaming?: OutputNamingConfig, batchIndex?: number, preparedConfig?: SeparationRunConfig, audioTracks?: number[]) {
+  function createQueuedTask(input: string, model: string, inferenceParams: Record<string, unknown>, modelType?: string | null, jobId?: string, jobOutput?: string, outputLayout: OutputLayout = 'folders', outputNaming?: OutputNamingConfig, batchIndex?: number, preparedConfig?: SeparationRunConfig, audioTracks?: number[], sharePreparedConfig = false) {
     const settings = useSettingsStore()
     const id = createRunId('sep')
     const resultId = createRunId('result')
     const resolvedJobOutput = jobOutput || resolveOutputDirectory(settings.outputDir, undefined, windowsPaths.value)
+    const runConfig = preparedConfig
+      ? (sharePreparedConfig ? markRaw(preparedConfig) : markRaw(JSON.parse(JSON.stringify(preparedConfig))))
+      : markRaw(buildRunConfig(inferenceParams, modelType, outputLayout, outputNaming))
     const task: SeparationTask = {
       id,
       jobId,
@@ -1570,16 +1623,19 @@ export const useTaskStore = defineStore('task', () => {
       files: [],
       outputs: [],
       logs: [localLogRecord('Queued', 'task.queued', 'info', { taskId: id })],
-      runConfig: preparedConfig ? JSON.parse(JSON.stringify(preparedConfig)) : buildRunConfig(inferenceParams, modelType, outputLayout, outputNaming),
+      runConfig,
     }
     return task
   }
 
-  function createQueuedWorkflowTask(input: string, workflow: WorkflowEntry, jobId?: string, jobOutput?: string, outputLayout: OutputLayout = 'folders', outputNaming?: OutputNamingConfig, batchIndex?: number, preparedConfig?: SeparationRunConfig) {
+  function createQueuedWorkflowTask(input: string, workflow: WorkflowEntry, jobId?: string, jobOutput?: string, outputLayout: OutputLayout = 'folders', outputNaming?: OutputNamingConfig, batchIndex?: number, preparedConfig?: SeparationRunConfig, sharePreparedConfig = false) {
     const settings = useSettingsStore()
     const id = createRunId('wf')
     const resultId = createRunId('result')
     const resolvedJobOutput = jobOutput || resolveOutputDirectory(settings.outputDir, undefined, windowsPaths.value)
+    const runConfig = preparedConfig
+      ? (sharePreparedConfig ? markRaw(preparedConfig) : markRaw(copyWorkflowRunConfig(preparedConfig)))
+      : markRaw(buildWorkflowRunConfig(workflow, outputLayout, outputNaming))
     const task: SeparationTask = {
       id,
       jobId,
@@ -1598,7 +1654,7 @@ export const useTaskStore = defineStore('task', () => {
       files: [],
       outputs: [],
       logs: [localLogRecord(`Queued workflow: ${workflow.name}`, 'task.queued', 'info', { taskId: id })],
-      runConfig: preparedConfig ? copyWorkflowRunConfig(preparedConfig) : buildWorkflowRunConfig(workflow, outputLayout, outputNaming),
+      runConfig,
     }
     return task
   }
@@ -2735,6 +2791,7 @@ export const useTaskStore = defineStore('task', () => {
       throw new Error(i18n.global.t('separate.audioTrackRuntimeChanged'))
     }
     applyInferenceSnapshot(preparedConfig, snapshot)
+    const sharedConfig = markRaw(JSON.parse(JSON.stringify(preparedConfig))) as SeparationRunConfig
     const createdTasks = targets.map((input, batchIndex) => createQueuedTask(
       input,
       model,
@@ -2745,8 +2802,9 @@ export const useTaskStore = defineStore('task', () => {
       outputLayout,
       outputNaming,
       batchIndex,
-      preparedConfig,
+      sharedConfig,
       audioTracksByInput.get(input),
+      true,
     ))
     modelStore.recordModelUse(model)
     enqueueTasks(createdTasks)
@@ -2797,6 +2855,7 @@ export const useTaskStore = defineStore('task', () => {
     const config = buildWorkflowRunConfig(workflow, outputLayout, outputNaming)
     if (options.resolvedInferences) config.resolvedInferences = cloneWorkflow(options.resolvedInferences)
     else config.workflowParameters = await prepareWorkflowParameterPlan(workflowParameterTargets(workflow.definition), config)
+    const sharedConfig = markRaw(copyWorkflowRunConfig(config))
     const createdTasks = targets.map((input, batchIndex) => createQueuedWorkflowTask(
       input,
       workflow,
@@ -2805,7 +2864,8 @@ export const useTaskStore = defineStore('task', () => {
       outputLayout,
       outputNaming,
       batchIndex,
-      config,
+      sharedConfig,
+      true,
     ))
     enqueueTasks(createdTasks)
     return { succeeded: targets.length, failed: 0, total: targets.length, jobId, tasks: createdTasks }
@@ -2898,7 +2958,7 @@ export const useTaskStore = defineStore('task', () => {
     const modelEntry = modelStore.models.find((item) => item.name === existing.model) || null
     const modelType = modelEntry?.modelType || persistedModelType || null
     const task = createQueuedTask(existing.input, existing.model, retryParams, modelType, group?.jobId, jobOutput, outputLayout, existing.runConfig?.outputNaming, group?.batchIndex, undefined, existing.audioTracks)
-    if (existing.runConfig) task.runConfig = JSON.parse(JSON.stringify(existing.runConfig))
+    if (existing.runConfig) task.runConfig = markRaw(JSON.parse(JSON.stringify(existing.runConfig)))
     task.retryOf = existing.id
     return task
   }

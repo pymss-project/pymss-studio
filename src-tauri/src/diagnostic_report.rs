@@ -173,8 +173,28 @@ impl Summary {
     }
 
     fn parameters(&mut self, source: &Value) -> Value {
+        let mut expanded = false;
+        self.parameters_with_shared(source, None, true, &mut expanded)
+    }
+
+    fn parameters_with_shared(
+        &mut self,
+        source: &Value,
+        representative: Option<&Value>,
+        expand_shared_workflow: bool,
+        expanded_workflow: &mut bool,
+    ) -> Value {
+        let is_shared_batch = is_shared_batch_config(source);
+        let effective = if is_shared_batch {
+            match representative {
+                Some(rep) => rep,
+                None => source,
+            }
+        } else {
+            source
+        };
         let mut result = self.pick(
-            source,
+            effective,
             &[
                 "runMode",
                 "model",
@@ -197,22 +217,22 @@ impl Summary {
             ],
         );
         for key in ["modelDir", "output", "outputDir"] {
-            if let Some(value) = source.get(key) {
+            if let Some(value) = effective.get(key) {
                 result[key] = self.basename(value);
             }
         }
         for key in ["deviceIds", "selectedStems"] {
-            if let Some(value) = source.get(key) {
+            if let Some(value) = effective.get(key) {
                 result[key] = self.scalars(value);
             }
         }
-        if let Some(value) = source.get("inferenceParams") {
+        if let Some(value) = effective.get("inferenceParams") {
             result["inferenceParams"] = self.pick(value, INFERENCE_FIELDS);
         }
-        if let Some(value) = source.get("audioParams") {
+        if let Some(value) = effective.get("audioParams") {
             result["audioParams"] = self.pick(value, AUDIO_FIELDS);
         }
-        if let Some(value) = source.get("outputNaming") {
+        if let Some(value) = effective.get("outputNaming") {
             let mut naming = self.pick(value, &["enabled"]);
             naming["template"] = template_summary(value.get("template").unwrap_or(&Value::Null));
             if let Some(order) = value.get("stemOrder") {
@@ -220,25 +240,76 @@ impl Summary {
             }
             result["outputNaming"] = naming;
         }
-        if let Some(value) = source
-            .get("workflow")
-            .filter(|value| value.is_object())
-            .or_else(|| source.get("workflowDefinition"))
-        {
-            result["workflow"] = self.workflow(value);
+        let own_workflow = if is_shared_batch {
+            None
+        } else {
+            workflow_config_value(source)
+        };
+        let is_shared_workbench = !is_shared_batch
+            && source
+                .get("workbench")
+                .and_then(|wb| wb.get("$sharedWorkbench"))
+                .and_then(Value::as_bool)
+                == Some(true);
+        if let Some(value) = own_workflow {
+            let duplicate_of_representative = !expand_shared_workflow
+                && representative
+                    .and_then(workflow_config_value)
+                    .is_some_and(|rep| std::ptr::eq(rep, value) || rep == value);
+            if duplicate_of_representative {
+                result["sharedWorkflowFromJob"] = json!(true);
+            } else {
+                result["workflow"] = self.workflow(value);
+                *expanded_workflow = true;
+            }
+        } else if is_shared_batch || is_shared_workbench {
+            if let Some(value) = representative.and_then(workflow_config_value) {
+                if expand_shared_workflow {
+                    result["workflow"] = self.workflow(value);
+                    *expanded_workflow = true;
+                } else {
+                    result["sharedWorkflowFromJob"] = json!(true);
+                }
+            }
         }
-        if let Some(workbench) = source.get("workbench").filter(|value| value.is_object()) {
+        if let Some(workbench) = effective.get("workbench").filter(|value| value.is_object()) {
             let mut snapshot = self.pick(workbench, &["version", "nativeGraph", "sourceUpdatedAt"]);
             if let Some(definition) = workbench.get("sourceDefinition") {
-                snapshot["workflow"] = self.workflow(definition);
+                let duplicate_of_representative = !expand_shared_workflow
+                    && (is_shared_batch
+                        || representative
+                            .and_then(|rep| rep.get("workbench"))
+                            .and_then(|wb| wb.get("sourceDefinition"))
+                            .is_some_and(|rep| std::ptr::eq(rep, definition) || rep == definition));
+                if duplicate_of_representative {
+                    snapshot["sharedWorkflowFromJob"] = json!(true);
+                } else {
+                    snapshot["workflow"] = self.workflow(definition);
+                    *expanded_workflow = true;
+                }
+            } else if is_shared_workbench {
+                if let Some(definition) = representative
+                    .and_then(|rep| rep.get("workbench"))
+                    .and_then(|wb| wb.get("sourceDefinition"))
+                {
+                    if expand_shared_workflow {
+                        snapshot["workflow"] = self.workflow(definition);
+                        *expanded_workflow = true;
+                    } else {
+                        snapshot["sharedWorkflowFromJob"] = json!(true);
+                    }
+                }
             }
-            if let Some(bindings) = workbench.get("bindings") {
-                snapshot["bindings"] = self.bindings(bindings);
+            // Keep per-task bindings as stored; never re-expand representative batch input lists.
+            if !is_shared_batch {
+                if let Some(bindings) = workbench.get("bindings") {
+                    snapshot["bindings"] = self.bindings(bindings);
+                }
             }
             result["workbench"] = snapshot;
         }
         for key in ["inputs", "workbenchOutputs"] {
-            if let Some(value) = source.get(key) {
+            if let Some(value) = effective.get(key) {
                 result[key] = self.paths(value);
             }
         }
@@ -956,6 +1027,17 @@ fn task_priority(task: &Value) -> (u8, std::cmp::Reverse<i64>) {
     (priority, std::cmp::Reverse(time))
 }
 
+fn is_shared_batch_config(value: &Value) -> bool {
+    value.get("$sharedBatch").and_then(Value::as_bool) == Some(true)
+}
+
+fn workflow_config_value(source: &Value) -> Option<&Value> {
+    source
+        .get("workflow")
+        .filter(|value| value.is_object())
+        .or_else(|| source.get("workflowDefinition"))
+}
+
 pub(crate) fn summarize_task_history(store: &Value) -> Value {
     let mut summary = Summary::default();
     let tasks = store
@@ -964,6 +1046,37 @@ pub(crate) fn summarize_task_history(store: &Value) -> Value {
         .and_then(Value::as_array)
         .map(Vec::as_slice)
         .unwrap_or_default();
+    let mut batch_representatives: std::collections::HashMap<&str, &Value> =
+        std::collections::HashMap::new();
+    for task in tasks {
+        let Some(job_id) = task
+            .get("jobId")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+        else {
+            continue;
+        };
+        if batch_representatives.contains_key(job_id) {
+            continue;
+        }
+        let Some(config) = task.get("runConfig").filter(|value| value.is_object()) else {
+            continue;
+        };
+        if is_shared_batch_config(config) {
+            continue;
+        }
+        if config
+            .get("workbench")
+            .and_then(|wb| wb.get("nativeGraph"))
+            .and_then(Value::as_bool)
+            == Some(true)
+        {
+            continue;
+        }
+        batch_representatives.insert(job_id, config);
+    }
+    let mut expanded_shared_workflows: std::collections::HashSet<&str> =
+        std::collections::HashSet::new();
     let mut selected: Vec<&Value> = tasks.iter().collect();
     selected.sort_by_key(|task| task_priority(task));
     let items = selected
@@ -1010,7 +1123,25 @@ pub(crate) fn summarize_task_history(store: &Value) -> Value {
             item["outputCount"] = json!(collection_len(task.get("outputs")));
             item["logCount"] = json!(collection_len(task.get("logs")));
             if let Some(config) = task.get("runConfig") {
-                item["runConfig"] = summary.parameters(config);
+                let job_id = task
+                    .get("jobId")
+                    .and_then(Value::as_str)
+                    .filter(|id| !id.is_empty());
+                let representative = job_id.and_then(|id| batch_representatives.get(id).copied());
+                let expand_shared_workflow = job_id
+                    .is_none_or(|id| !expanded_shared_workflows.contains(id));
+                let mut expanded = false;
+                item["runConfig"] = summary.parameters_with_shared(
+                    config,
+                    representative,
+                    expand_shared_workflow,
+                    &mut expanded,
+                );
+                if expanded {
+                    if let Some(id) = job_id {
+                        expanded_shared_workflows.insert(id);
+                    }
+                }
             }
             if let Some(order) = task.get("nodeExecutionOrder") {
                 item["nodeExecutionOrder"] = summary.scalars(order);
@@ -2581,5 +2712,120 @@ mod tests {
         assert_eq!(page["cliPathDiagnostics"]["launcher"], "pymss.exe");
         assert_eq!(page["cliPathDiagnostics"]["persistedMatchesLauncher"], true);
         assert!(!page.to_string().contains("C:/Users/private"));
+    }
+
+    #[test]
+    fn task_history_summary_restores_compacted_shared_batch_and_deduplicates_workflows() {
+        let workflow_def = json!({
+            "version": 1,
+            "steps": [{"id": "s1", "model": "bs_roformer", "stems": ["Vocals"]}]
+        });
+        // Task 0 is done (outside the top 12 failed tasks) and holds the full shared config.
+        let mut tasks = vec![json!({
+            "id": "t-0",
+            "jobId": "job-model",
+            "status": "done",
+            "updatedAt": 100,
+            "model": "bs_roformer",
+            "runConfig": {
+                "runMode": "model",
+                "device": "cuda",
+                "outputFormat": "flac",
+                "inferenceParams": { "batch_size": 2, "overlap_size": 4 }
+            }
+        })];
+        for i in 1..=13 {
+            tasks.push(json!({
+                "id": format!("t-{i}"),
+                "jobId": "job-model",
+                "status": "failed",
+                "updatedAt": 200 + i,
+                "model": "bs_roformer",
+                "error": "corrupt audio",
+                "runConfig": { "$sharedBatch": true }
+            }));
+        }
+        let model_report = summarize_task_history(&json!({ "tasks": tasks }));
+        let model_items = model_report["tasks"]["items"].as_array().unwrap();
+        assert_eq!(model_items.len(), MAX_TASKS);
+        assert!(model_items.iter().all(|item| item["id"] != "t-0"));
+        assert_eq!(model_items[0]["runConfig"]["device"], "cuda");
+        assert_eq!(model_items[0]["runConfig"]["outputFormat"], "flac");
+        assert_eq!(model_items[0]["runConfig"]["inferenceParams"]["batch_size"], 2);
+
+        // Workbench batch with compacted siblings: first selected failed task gets the full
+        // workflow summary; subsequent siblings keep scalar config and reference the shared graph
+        // without re-expanding bindings.inputs.
+        let wb_tasks = vec![
+            json!({
+                "id": "wb-0",
+                "jobId": "job-wb",
+                "status": "done",
+                "updatedAt": 100,
+                "runConfig": {
+                    "runMode": "workflow",
+                    "device": "cuda",
+                    "workflowId": "wf-1",
+                    "workflowDefinition": workflow_def,
+                    "workbench": {
+                        "version": 1,
+                        "sourceDefinition": workflow_def,
+                        "bindings": {
+                            "outputLayout": "flat",
+                            "inputs": { "load-1": { "files": ["C:/private/a.wav", "C:/private/b.wav"] } }
+                        }
+                    }
+                }
+            }),
+            json!({
+                "id": "wb-1",
+                "jobId": "job-wb",
+                "status": "failed",
+                "updatedAt": 300,
+                "runConfig": {
+                    "runMode": "workflow",
+                    "device": "cuda",
+                    "workflowId": "wf-1",
+                    "workbench": {
+                        "version": 1,
+                        "$sharedWorkbench": true,
+                        "bindings": { "outputLayout": "flat", "inputs": {} }
+                    }
+                }
+            }),
+            json!({
+                "id": "wb-2",
+                "jobId": "job-wb",
+                "status": "failed",
+                "updatedAt": 250,
+                "runConfig": {
+                    "runMode": "workflow",
+                    "device": "cuda",
+                    "workflowId": "wf-1",
+                    "workbench": {
+                        "version": 1,
+                        "$sharedWorkbench": true,
+                        "bindings": { "outputLayout": "flat", "inputs": {} }
+                    }
+                }
+            }),
+        ];
+        let wb_report = summarize_task_history(&json!({ "tasks": wb_tasks }));
+        let wb_items = wb_report["tasks"]["items"].as_array().unwrap();
+        assert_eq!(wb_items[0]["id"], "wb-1");
+        assert_eq!(wb_items[0]["runConfig"]["workflow"]["format"], "simple");
+        assert_eq!(wb_items[0]["runConfig"]["workbench"]["workflow"]["format"], "simple");
+        assert_eq!(wb_items[0]["runConfig"]["workbench"]["bindings"]["inputs"]["total"], 0);
+        assert_eq!(wb_items[1]["id"], "wb-2");
+        assert_eq!(wb_items[1]["runConfig"]["device"], "cuda");
+        assert_eq!(wb_items[1]["runConfig"]["sharedWorkflowFromJob"], true);
+        assert!(wb_items[1]["runConfig"].get("workflow").is_none());
+        assert_eq!(wb_items[1]["runConfig"]["workbench"]["sharedWorkflowFromJob"], true);
+        // Representative task wb-0 appears after failed siblings and must not re-expand the same workflow.
+        assert_eq!(wb_items[2]["id"], "wb-0");
+        assert_eq!(wb_items[2]["runConfig"]["sharedWorkflowFromJob"], true);
+        assert!(wb_items[2]["runConfig"].get("workflow").is_none());
+        assert_eq!(wb_items[2]["runConfig"]["workbench"]["sharedWorkflowFromJob"], true);
+        assert!(wb_items[2]["runConfig"]["workbench"].get("workflow").is_none());
     }
 }

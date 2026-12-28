@@ -73,3 +73,52 @@ export function workflowBatchExecution(tasks: readonly SeparationTask[]) {
   }
   return { nodes, states, logs }
 }
+
+export function workflowBatchLogs(tasks: readonly SeparationTask[], maxLines = 600): SeparationTask['logs'] {
+  if (tasks.length <= 1) return tasks[0]?.logs ?? []
+  const active: number[] = []
+  const failed: number[] = []
+  const completed: number[] = []
+  const pending: number[] = []
+  for (let index = 0; index < tasks.length; index += 1) {
+    const item = tasks[index]!
+    if (!isTerminalTaskStatus(item.status)) {
+      const running = item.status !== 'queued' && (item.status !== 'preparing' || Boolean(item.startedAt))
+      if (running) active.push(index)
+      else pending.push(index)
+    } else if (item.status === 'failed' || item.status === 'cancelled') {
+      failed.push(index)
+    } else {
+      completed.push(index)
+    }
+  }
+  const hasStartedWork = active.length > 0 || failed.length > 0 || completed.length > 0
+  // Once execution has started, omit untouched queued/preparing tasks so their boilerplate
+  // lines do not push active progress away from the auto-scrolling bottom of TaskLogConsole.
+  const orderedIndices = hasStartedWork
+    ? [...active, ...failed.reverse(), ...completed.reverse()]
+    : pending
+  const activeSet = new Set(active)
+  const selected: Array<{ index: number; active: boolean; entries: SeparationTask['logs'] }> = []
+  let remaining = maxLines
+  for (const index of orderedIndices) {
+    if (remaining <= 0) break
+    const item = tasks[index]!
+    const header = `[info] ── ${index + 1}. ${workflowTaskLabel(item)} ──`
+    const logs = item.logs.length >= remaining ? item.logs.slice(-remaining) : item.logs
+    remaining -= logs.length
+    if (remaining > 0) {
+      selected.push({ index, active: activeSet.has(index), entries: [header, ...logs] })
+      remaining -= 1
+    } else {
+      selected.push({ index, active: activeSet.has(index), entries: logs })
+    }
+  }
+  // Keep completed/failed entries in task order first, followed by active tasks at the bottom
+  // so TaskLogConsole auto-scroll always follows the currently running task.
+  selected.sort((left, right) => {
+    if (left.active !== right.active) return left.active ? 1 : -1
+    return left.index - right.index
+  })
+  return selected.flatMap(chunk => chunk.entries)
+}
