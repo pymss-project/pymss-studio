@@ -6,7 +6,10 @@ import os
 import sys
 
 from worker_cancel import TaskCancelled, cancellation_requested, finish_device_work, watch as watch_cancellation
-from worker_protocol import bind_request_id, debug_log, emit, emit_error, load_payload, protocol_logging
+from worker_protocol import (
+    bind_request_id, debug_log, emit, emit_error, is_request_reusable, load_payload,
+    protocol_logging, reset_request_reusable,
+)
 from worker_proxy import ProxyConfigError, configure_process_proxy, load_proxy_config
 from worker_rocm import RocmWorkerAbort, rocm_worker_poisoned
 
@@ -204,6 +207,18 @@ def run_protocol_command(command: str, payload: dict) -> int:
         return run_command(command, payload)
 
 
+def _has_resident_accelerator_model() -> bool:
+    infer_mod = sys.modules.get("worker_infer")
+    if infer_mod is not None and hasattr(infer_mod, "has_resident_accelerator_separator"):
+        if infer_mod.has_resident_accelerator_separator():
+            return True
+    workflows = sys.modules.get("worker_workflows")
+    if workflows is not None and hasattr(workflows, "has_resident_accelerator_separators"):
+        if workflows.has_resident_accelerator_separators():
+            return True
+    return False
+
+
 def serve() -> int:
     """Run inference commands from stdin and keep the loaded model resident."""
     os.environ["PYMSS_STUDIO_KEEP_MODEL"] = "1"
@@ -225,12 +240,27 @@ def serve() -> int:
         # The resident worker outlives catalog edits, downloads and deletions made by other commands.
         from worker_models import reset_model_catalog_cache
         reset_model_catalog_cache()
+        scratch_dir = message.get("scratchDir")
         with bind_request_id(request_id):
-            if command != "infer":
+            if command not in {"infer", "infer_workflow"}:
                 emit_error("UNKNOWN_COMMAND", f"Unknown command: {command}", task_id=payload.get("taskId"))
-                emit("command_finished", {"code": 1})
+                emit("command_finished", {"code": 1, "reusable": False})
                 return 1
+            if command == "infer":
+                workflows = sys.modules.get("worker_workflows")
+                if workflows is not None and hasattr(workflows, "release_cached_workflow_separators"):
+                    workflows.release_cached_workflow_separators()
+            else:
+                infer_mod = sys.modules.get("worker_infer")
+                if infer_mod is not None and hasattr(infer_mod, "release_cached_separator"):
+                    infer_mod.release_cached_separator()
             watch_cancellation(payload)
+            reset_request_reusable()
+            previous_scratch = os.environ.get("PYMSS_SCRATCH_DIR")
+            if isinstance(scratch_dir, str) and scratch_dir:
+                os.environ["PYMSS_SCRATCH_DIR"] = scratch_dir
+            else:
+                os.environ.pop("PYMSS_SCRATCH_DIR", None)
             try:
                 code = run_protocol_command(command, payload)
             except TaskCancelled as cancelled:
@@ -244,12 +274,22 @@ def serve() -> int:
             except Exception as exc:
                 import traceback
                 code = emit_error("UNKNOWN_ERROR", str(exc), traceback.format_exc(), task_id=payload.get("taskId"))
+            finally:
+                if previous_scratch is None:
+                    os.environ.pop("PYMSS_SCRATCH_DIR", None)
+                else:
+                    os.environ["PYMSS_SCRATCH_DIR"] = previous_scratch
             if cancellation_requested():
                 # Cancelled after the last progress report, while outputs were being written.
                 return _cancelled_exit()
             poisoned = rocm_worker_poisoned()
-            emit("command_finished", {"code": (code or 1) if poisoned else code})
-            if poisoned:
+            reusable = (not poisoned) and (code == 0 or is_request_reusable())
+            emit("command_finished", {
+                "code": (code or 1) if poisoned else code,
+                "reusable": reusable,
+                "acceleratorResident": _has_resident_accelerator_model(),
+            })
+            if poisoned or not reusable:
                 return code or 1
     return 0
 

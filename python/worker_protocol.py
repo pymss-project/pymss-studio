@@ -38,6 +38,7 @@ except Exception:
 
 _PROTOCOL_STDOUT: TextIO | None = None
 _BOUND_REQUEST_ID: str | None = None
+_REQUEST_REUSABLE: bool = False
 _PROTOCOL_WRITE_LOCK = RLock()
 _LOG_CONTEXT: ContextVar[dict[str, Any]] = ContextVar("worker_log_context", default={})
 _LOG_TASK_ID: ContextVar[str | None] = ContextVar("worker_log_task_id", default=None)
@@ -288,6 +289,20 @@ def bind_request_id(request_id: str | None) -> Iterator[None]:
         yield
     finally:
         _BOUND_REQUEST_ID = previous
+
+
+def reset_request_reusable() -> None:
+    global _REQUEST_REUSABLE
+    _REQUEST_REUSABLE = False
+
+
+def mark_request_reusable(reusable: bool = True) -> None:
+    global _REQUEST_REUSABLE
+    _REQUEST_REUSABLE = bool(reusable)
+
+
+def is_request_reusable() -> bool:
+    return _REQUEST_REUSABLE
 
 
 @contextmanager

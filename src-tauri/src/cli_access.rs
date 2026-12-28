@@ -78,6 +78,8 @@ fn after_idle_release(root: &Path, name: &str, exclusive: bool, timeout_secs: u6
         if !is_busy(&result) || std::time::Instant::now() >= deadline {
             break result;
         }
+        // Refresh the release marker so a concurrent waiter exiting cannot clear our signal.
+        let _ = File::create(&request);
     };
     let _ = fs::remove_file(&request);
     result
@@ -289,6 +291,32 @@ mod tests {
         let _idle = super::resource(tmp.path(), super::RUNTIME, false).unwrap();
         let _reader = super::runtime(tmp.path(), false).unwrap();
         assert!(!tmp.path().join(super::RUNTIME_RELEASE).exists());
+    }
+
+    #[test]
+    fn concurrent_release_waiter_recreates_marker_if_another_waiter_removes_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().to_path_buf();
+        let idle = super::resource(&root, super::RUNTIME, false).unwrap();
+        let remover = std::thread::spawn({
+            let root = root.clone();
+            move || {
+                while !root.join(super::RUNTIME_RELEASE).exists() {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                let _ = std::fs::remove_file(root.join(super::RUNTIME_RELEASE));
+                // Wait for the still-waiting CLI to refresh the marker, then release the lock.
+                while !super::runtime_release_requested(&root) {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                drop(idle);
+            }
+        });
+
+        let lease = super::runtime(&root, true).unwrap();
+        remover.join().unwrap();
+        assert!(!root.join(super::RUNTIME_RELEASE).exists());
+        drop(lease);
     }
 
     #[test]

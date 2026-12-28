@@ -677,6 +677,334 @@ class BatchInferenceLifecycleTests(unittest.TestCase):
             self.assertNotIn("error", first_events)
             self.assertIn("error", second_events)
 
+    def test_rapid_intermediate_progress_is_throttled_while_boundaries_always_emit(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            audio = root / "song.wav"
+            audio.write_bytes(b"audio")
+            emitted = []
+            clock = [100.0]
+
+            class Separator:
+                model_type = "mel_band_roformer"
+
+                def process_folder(self, path, *_args):
+                    cb = prepare.call_args.kwargs["progress_callback"]
+                    cb(0, 100, "Separating")
+                    for step in range(1, 50):
+                        clock[0] += 0.005  # 5ms apart (well under 80ms throttle)
+                        cb(step, 100, "Separating")
+                    cb(100, 100, "Separating")
+                    return [Path(path).name]
+
+                def studio_outputs(self):
+                    return [{"path": str(root / "vocals.wav"), "stem": "vocals"}]
+
+                def close(self):
+                    pass
+
+            with mock.patch.object(worker_infer, "_prepare_separator", return_value=Separator()) as prepare, \
+                 mock.patch.object(worker_infer, "_resolve_separator_device"), \
+                 mock.patch.object(worker_infer.time, "monotonic", side_effect=lambda: clock[0]), \
+                 mock.patch.object(worker_infer, "emit", side_effect=lambda kind, payload, task_id=None: emitted.append((kind, payload))):
+                self.assertEqual(worker_infer.cmd_infer({
+                    "taskId": "throttle-1", "model": "demo", "input": str(audio), "output": str(root),
+                }), 0)
+            progress = [payload["done"] for kind, payload in emitted if kind == "task_progress"]
+            self.assertEqual(progress[0], 0.0)
+            self.assertEqual(progress[-1], 100.0)
+            self.assertLess(len(progress), 10)
+
+    def test_batch_emits_task_started_lazily_per_file_without_startup_burst(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            files = []
+            for idx in range(5):
+                p = root / f"song-{idx}.wav"
+                p.write_bytes(b"audio")
+                files.append(p)
+            started_before_prepare = []
+            all_started = []
+
+            def fake_prepare(**_kwargs):
+                started_before_prepare.extend(all_started)
+                sep = mock.Mock()
+                sep.process_folder.side_effect = lambda path, *_: [Path(path).name]
+                sep.studio_outputs.return_value = []
+                return sep
+
+            def record_emit(kind, _payload, task_id=None):
+                if kind == "task_started":
+                    all_started.append(task_id)
+
+            payload = {
+                "taskId": "b-0",
+                "model": "demo",
+                "output": str(root / "out"),
+                "tasks": [{"taskId": f"b-{idx}", "input": str(p)} for idx, p in enumerate(files)],
+            }
+            with mock.patch.object(worker_infer, "_prepare_separator", side_effect=fake_prepare), \
+                 mock.patch.object(worker_infer, "separation_logging"), \
+                 mock.patch.object(worker_infer, "emit", side_effect=record_emit):
+                self.assertEqual(worker_infer.cmd_infer_batch(payload), 0)
+            self.assertEqual(started_before_prepare, ["b-0"])
+            self.assertEqual(all_started, [f"b-{idx}" for idx in range(5)])
+
+
+class SwallowedSeparateFailureTests(unittest.TestCase):
+    def _build_separator(self, *, separate_side_effect, load_fails_first: bool = False):
+        calls = []
+        closed = []
+
+        class FakeBaseSeparator:
+            def __init__(self, **_kwargs):
+                self.device = "cuda:0"
+                self.device_ids = [0]
+                self.logger = mock.Mock()
+                self.model_type = "mel_band_roformer"
+                self.config = types.SimpleNamespace(training=types.SimpleNamespace(instruments=["Vocals"]))
+                self.store_dirs = {"Vocals": str(_kwargs.get("output_dir", ""))}
+                self.save_as_folder = False
+                self.output_format = "wav"
+                self.audio_params = {}
+                self.debug = False
+                self.progress_callback = None
+
+            def _stems_to_save(self):
+                return ["Vocals"]
+
+            def _stem_batches_to_save(self):
+                return [["Vocals"]]
+
+            def separate(self, audio, **_kwargs):
+                calls.append(audio)
+                if callable(separate_side_effect):
+                    return separate_side_effect(len(calls), audio)
+                raise separate_side_effect
+
+            def process_folder(self, input_folder):
+                path = Path(input_folder)
+                if load_fails_first and path.name == "first.wav":
+                    return []
+                try:
+                    self.separate(path.name, stems=["Vocals"])
+                except Exception:
+                    return []
+                self._studio_last_outputs.append({"stem": "Vocals", "path": str(path.with_suffix(".out.wav"))})
+                return [path.name]
+
+            def process_audio_tracks(self, input_path, *, audio_tracks="all"):
+                results = []
+                for idx in audio_tracks:
+                    record = {"index": idx, "success": False}
+                    try:
+                        self.separate(f"{Path(input_path).name}#track{idx}", stems=["Vocals"])
+                        record["success"] = True
+                    except Exception as exc:
+                        record["error"] = str(exc)
+                    results.append(record)
+                return results
+
+            def close(self):
+                closed.append(True)
+
+        fake_pymss = types.ModuleType("pymss")
+        fake_pymss.MSSeparator = FakeBaseSeparator
+        with mock.patch.dict(sys.modules, {"pymss": fake_pymss}):
+            StudioSep = worker_infer._studio_separator_type()
+        sep = StudioSep(output_naming=None, output_model="demo")
+        sep._studio_cache_key = "cuda-cache-key"
+        return sep, calls, closed
+
+    def tearDown(self) -> None:
+        worker_infer.release_cached_separator()
+
+    def test_swallowed_cuda_fatal_error_in_single_file_forbids_reuse_and_preserves_error(self) -> None:
+        import os
+        import worker_protocol
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            audio = root / "first.wav"
+            audio.write_bytes(b"audio")
+            sep, calls, closed = self._build_separator(
+                separate_side_effect=RuntimeError("CUDA error: device-side assert triggered"),
+            )
+            worker_protocol.reset_request_reusable()
+            with mock.patch.dict(os.environ, {"PYMSS_STUDIO_KEEP_MODEL": "1"}), \
+                 mock.patch.object(worker_infer, "_prepare_separator", return_value=sep), \
+                 mock.patch.object(worker_infer, "_resolve_separator_device"), \
+                 mock.patch.object(worker_infer, "separation_logging"), \
+                 mock.patch.object(worker_infer, "emit"), \
+                 mock.patch.object(worker_infer, "emit_error", return_value=1) as errors:
+                status = worker_infer.cmd_infer({
+                    "taskId": "single-cuda", "model": "demo", "input": str(audio), "output": str(root / "out"),
+                })
+            self.assertEqual(status, 1)
+            self.assertEqual(len(calls), 1)
+            self.assertFalse(worker_protocol.is_request_reusable())
+            self.assertIsNone(worker_infer._SEPARATOR_CACHE["separator"])
+            self.assertEqual(len(closed), 1)
+            errors.assert_called_once()
+            self.assertEqual(errors.call_args.args[:2], ("INFERENCE_FAILED", "CUDA error: device-side assert triggered"))
+            self.assertIn("Traceback", errors.call_args.args[2])
+            self.assertEqual(errors.call_args.kwargs, {"task_id": "single-cuda"})
+
+    def test_swallowed_cuda_fatal_error_in_batch_aborts_remaining_files_and_forbids_reuse(self) -> None:
+        import os
+        import worker_protocol
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            paths = [root / name for name in ("first.wav", "second.wav", "third.wav")]
+            for p in paths:
+                p.write_bytes(b"audio")
+            sep, calls, closed = self._build_separator(
+                separate_side_effect=RuntimeError("CUDA error: device-side assert triggered"),
+            )
+            payload = {
+                "taskId": "batch-0",
+                "model": "demo",
+                "output": str(root / "out"),
+                "tasks": [{"taskId": f"batch-{i}", "input": str(p)} for i, p in enumerate(paths)],
+            }
+            worker_protocol.reset_request_reusable()
+            with mock.patch.dict(os.environ, {"PYMSS_STUDIO_KEEP_MODEL": "1"}), \
+                 mock.patch.object(worker_infer, "_prepare_separator", return_value=sep), \
+                 mock.patch.object(worker_infer, "separation_logging"), \
+                 mock.patch.object(worker_infer, "emit") as events, \
+                 mock.patch.object(worker_infer, "emit_error", return_value=1) as errors:
+                status = worker_infer.cmd_infer_batch(payload)
+            self.assertEqual(status, 1)
+            self.assertEqual(len(calls), 1)
+            self.assertFalse(worker_protocol.is_request_reusable())
+            self.assertIsNone(worker_infer._SEPARATOR_CACHE["separator"])
+            self.assertEqual(len(closed), 1)
+            self.assertFalse(any(call.args[0] == "task_done" for call in events.call_args_list))
+            self.assertEqual([call.kwargs["task_id"] for call in errors.call_args_list], ["batch-0", "batch-1", "batch-2"])
+            for call in errors.call_args_list:
+                self.assertEqual(call.args[:2], ("INFERENCE_FAILED", "CUDA error: device-side assert triggered"))
+            self.assertIn("Traceback", errors.call_args_list[0].args[2])
+            for skipped in errors.call_args_list[1:]:
+                self.assertIn("Batch aborted", skipped.args[2])
+                self.assertIn("batch-0", skipped.args[2])
+                self.assertNotIn("Traceback", skipped.args[2])
+
+    def test_swallowed_oom_in_batch_continues_next_file_but_retires_worker(self) -> None:
+        import os
+        import worker_protocol
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            paths = [root / "first.wav", root / "second.wav"]
+            for p in paths:
+                p.write_bytes(b"audio")
+
+            def fail_first_oom(call_idx, _audio):
+                if call_idx == 1:
+                    raise RuntimeError("CUDA out of memory")
+                return {"Vocals": "ok"}
+
+            sep, calls, closed = self._build_separator(separate_side_effect=fail_first_oom)
+            payload = {
+                "taskId": "oom-0",
+                "model": "demo",
+                "output": str(root / "out"),
+                "tasks": [{"taskId": f"oom-{i}", "input": str(p)} for i, p in enumerate(paths)],
+            }
+            worker_protocol.reset_request_reusable()
+            with mock.patch.dict(os.environ, {"PYMSS_STUDIO_KEEP_MODEL": "1"}), \
+                 mock.patch.object(worker_infer, "_prepare_separator", return_value=sep), \
+                 mock.patch.object(worker_infer, "separation_logging"), \
+                 mock.patch.object(worker_infer, "emit") as events, \
+                 mock.patch.object(worker_infer, "emit_error", return_value=1) as errors:
+                status = worker_infer.cmd_infer_batch(payload)
+            self.assertEqual(status, 1)
+            self.assertEqual(len(calls), 2)
+            self.assertFalse(worker_protocol.is_request_reusable())
+            self.assertIsNone(worker_infer._SEPARATOR_CACHE["separator"])
+            self.assertEqual(len(closed), 1)
+            self.assertEqual([call.kwargs["task_id"] for call in errors.call_args_list], ["oom-0"])
+            self.assertEqual(errors.call_args_list[0].args[:2], ("INFERENCE_FAILED", "CUDA out of memory"))
+            done_ids = [call.kwargs["task_id"] for call in events.call_args_list if call.args[0] == "task_done"]
+            self.assertEqual(done_ids, ["oom-1"])
+
+    def test_benign_input_and_local_errors_continue_batch_and_stay_reusable(self) -> None:
+        import os
+        import worker_protocol
+
+        for mode in ("load_fail", "local_separate_fail"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as directory:
+                worker_infer.release_cached_separator()
+                root = Path(directory)
+                paths = [root / "first.wav", root / "second.wav"]
+                for p in paths:
+                    p.write_bytes(b"audio")
+
+                def separate_fn(_call_idx, audio):
+                    if mode == "local_separate_fail" and audio == "first.wav":
+                        raise ValueError("Unsupported sample count")
+                    return {"Vocals": "ok"}
+
+                sep, _calls, closed = self._build_separator(
+                    separate_side_effect=separate_fn,
+                    load_fails_first=(mode == "load_fail"),
+                )
+                payload = {
+                    "taskId": "benign-0",
+                    "model": "demo",
+                    "output": str(root / "out"),
+                    "tasks": [{"taskId": f"benign-{i}", "input": str(p)} for i, p in enumerate(paths)],
+                }
+                worker_protocol.reset_request_reusable()
+                with mock.patch.dict(os.environ, {"PYMSS_STUDIO_KEEP_MODEL": "1"}), \
+                     mock.patch.object(worker_infer, "_prepare_separator", return_value=sep), \
+                     mock.patch.object(worker_infer, "separation_logging"), \
+                     mock.patch.object(worker_infer, "emit") as events, \
+                     mock.patch.object(worker_infer, "emit_error", return_value=1) as errors:
+                    status = worker_infer.cmd_infer_batch(payload)
+                self.assertEqual(status, 1)
+                self.assertTrue(worker_protocol.is_request_reusable())
+                self.assertIs(worker_infer._SEPARATOR_CACHE["separator"], sep)
+                self.assertEqual(closed, [])
+                self.assertEqual([call.kwargs["task_id"] for call in errors.call_args_list], ["benign-0"])
+                if mode == "local_separate_fail":
+                    self.assertEqual(errors.call_args_list[0].args[1], "Unsupported sample count")
+                done_ids = [call.kwargs["task_id"] for call in events.call_args_list if call.args[0] == "task_done"]
+                self.assertEqual(done_ids, ["benign-1"])
+
+    def test_swallowed_cuda_fatal_error_in_multi_track_short_circuits_later_tracks(self) -> None:
+        import os
+        import worker_protocol
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            video = root / "concert.mkv"
+            video.write_bytes(b"video")
+            sep, calls, closed = self._build_separator(
+                separate_side_effect=RuntimeError("CUDA error: device-side assert triggered"),
+            )
+            worker_protocol.reset_request_reusable()
+            with mock.patch.dict(os.environ, {"PYMSS_STUDIO_KEEP_MODEL": "1"}), \
+                 mock.patch.object(worker_infer, "_prepare_separator", return_value=sep), \
+                 mock.patch.object(worker_infer, "_resolve_separator_device"), \
+                 mock.patch.object(worker_infer, "separation_logging"), \
+                 mock.patch.object(worker_infer, "emit"), \
+                 mock.patch.object(worker_infer, "emit_error", return_value=1) as errors:
+                status = worker_infer.cmd_infer({
+                    "taskId": "tracks-cuda",
+                    "model": "demo",
+                    "input": str(video),
+                    "output": str(root / "out"),
+                    "audioTracks": [1, 2],
+                })
+            self.assertEqual(status, 1)
+            self.assertEqual(len(calls), 1)
+            self.assertFalse(worker_protocol.is_request_reusable())
+            self.assertIsNone(worker_infer._SEPARATOR_CACHE["separator"])
+            self.assertEqual(len(closed), 1)
+            self.assertEqual(errors.call_args.args[:2], ("INFERENCE_FAILED", "CUDA error: device-side assert triggered"))
+
 
 class AudioParameterNormalizationTests(unittest.TestCase):
     def test_aac_is_forced_without_mutating_other_saved_audio_parameters(self) -> None:

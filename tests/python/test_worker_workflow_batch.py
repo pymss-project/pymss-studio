@@ -73,6 +73,48 @@ class WorkflowBatchLifecycleTests(unittest.TestCase):
         for call in errors.call_args_list:
             self.assertIn("Update the runtime core", call.args[1])
 
+    def test_rocm_worker_abort_keeps_full_traceback_only_on_failed_task(self):
+        import worker_protocol
+
+        rocm_error = worker_workflows.RocmInferenceError("ROCM_CONTEXT_LOST", RuntimeError("HIP illegal memory access"))
+        rocm_error.original_traceback = "Original HIP traceback\n  File hip_kernel.py, line 42"
+        payload = {
+            "taskId": "rocm-batch",
+            "workflow": {"nodes": []},
+            "tasks": [{"taskId": "t1"}, {"taskId": "t2"}, {"taskId": "t3"}, {"taskId": "t4"}],
+        }
+
+        worker_protocol.reset_request_reusable()
+        with patch.object(
+            worker_workflows,
+            "_run_pymss",
+            side_effect=[{"files": []}, worker_workflows.RocmWorkerAbort(rocm_error)],
+        ) as run, \
+             patch.object(worker_workflows, "rocm_worker_poisoned", return_value=True), \
+             patch.object(worker_workflows, "emit"), \
+             patch.object(worker_workflows, "emit_error", return_value=1) as errors:
+            self.assertEqual(worker_workflows.cmd_infer_workflow(payload), 1)
+
+        self.assertEqual(run.call_count, 2)
+        self.assertFalse(worker_protocol.is_request_reusable())
+        self.assertEqual([call.kwargs["task_id"] for call in errors.call_args_list], ["t2", "t3", "t4"])
+        for call in errors.call_args_list:
+            self.assertEqual(call.args[0], "ROCM_CONTEXT_LOST")
+            self.assertEqual(call.args[1], "HIP illegal memory access")
+            self.assertEqual(
+                call.kwargs["extra"],
+                {"workerRestartRequired": True, "outputPolicy": "preserve_completed"},
+            )
+        failed_detail = errors.call_args_list[0].args[2]
+        self.assertIn("Original HIP traceback", failed_detail)
+        self.assertIn("Traceback", failed_detail)
+        for skipped_call in errors.call_args_list[1:]:
+            skipped_detail = skipped_call.args[2]
+            self.assertIn("Batch aborted", skipped_detail)
+            self.assertIn("t2", skipped_detail)
+            self.assertNotIn("Original HIP traceback", skipped_detail)
+            self.assertNotIn("Traceback", skipped_detail)
+
 
 class NativeWorkflowBatchTests(unittest.TestCase):
     @classmethod
@@ -280,6 +322,451 @@ class NativeWorkflowBatchTests(unittest.TestCase):
         self.assertEqual(len(self.processed), 1)
         self.assertEqual(self.done(), {})
         self.assertEqual(self.live, 0)
+
+    def test_gpu_vram_headroom_retains_multiple_models_across_workflow_batch(self):
+        free_vram = [8 * 1024 ** 3]
+        with patch.object(
+            worker_workflows,
+            "_gpu_vram_probe",
+            return_value=(4, lambda: free_vram[0], lambda: None),
+        ):
+            payload = self.payload(("model-a", "model-b"))
+            payload["device"] = "cuda"
+            self.assertEqual(worker_workflows.cmd_infer_workflow(payload), 0)
+        self.assertEqual(self.created, ["model-a", "model-b"])
+        self.assertEqual(self.closed, ["model-a", "model-b"])
+        self.assertEqual((self.live, self.peak_live), (0, 2))
+
+    def test_low_gpu_vram_evicts_oldest_model_before_loading_next(self):
+        # First check (loading model-b while model-a is cached) sees only 1 GiB free -> evicts model-a first.
+        free_readings = iter([1 * 1024 ** 3, 6 * 1024 ** 3, 1 * 1024 ** 3, 6 * 1024 ** 3, 1 * 1024 ** 3, 6 * 1024 ** 3])
+        empties = []
+        with patch.object(
+            worker_workflows,
+            "_gpu_vram_probe",
+            return_value=(4, lambda: next(free_readings, 1 * 1024 ** 3), lambda: empties.append(1)),
+        ):
+            payload = self.payload(("model-a", "model-b"))
+            payload["device"] = "cuda"
+            self.assertEqual(worker_workflows.cmd_infer_workflow(payload), 0)
+        self.assertEqual(self.created, ["model-a", "model-b", "model-a", "model-b"])
+        self.assertEqual((self.live, self.peak_live), (0, 1))
+        self.assertTrue(empties)
+
+    def test_oom_during_multi_model_workflow_shrinks_cache_and_retries(self):
+        free_vram = [8 * 1024 ** 3]
+        empties = []
+        original_run = self.graph.run_dag
+        oom_once = [True]
+
+        def run_with_oom(*args, **kwargs):
+            cache = kwargs.get("separator_cache")
+            if oom_once[0]:
+                # Simulate two cached models already loaded when a chunk forward pass hits OOM.
+                cache.get(model_name="model-a", device="cpu", logger=kwargs["logger"])
+                cache.get(model_name="model-b", device="cpu", logger=kwargs["logger"])
+                oom_once[0] = False
+                raise RuntimeError("CUDA out of memory")
+            return original_run(*args, **kwargs)
+
+        with patch.object(
+            worker_workflows,
+            "_gpu_vram_probe",
+            return_value=(4, lambda: free_vram[0], lambda: empties.append(1)),
+        ), patch.object(self.graph, "run_dag", side_effect=run_with_oom):
+            payload = self.payload(("model-a",))
+            payload["device"] = "cuda"
+            payload["tasks"] = payload["tasks"][:1]
+            self.assertEqual(worker_workflows.cmd_infer_workflow(payload), 0)
+        self.assertEqual(len(self.done()), 1)
+        self.assertTrue(empties)
+        self.assertEqual(self.live, 0)
+
+    def test_persistent_workflow_cache_reuses_models_across_warm_requests(self):
+        import os
+
+        try:
+            with patch.dict(os.environ, {"PYMSS_STUDIO_KEEP_MODEL": "1"}):
+                first = self.payload(("model-a",))
+                first["tasks"] = first["tasks"][:1]
+                second = self.payload(("model-a",))
+                second["tasks"] = second["tasks"][1:]
+                self.assertEqual(worker_workflows.cmd_infer_workflow(first), 0)
+                self.assertEqual(self.created, ["model-a"])
+                self.assertEqual(self.live, 1)
+                self.assertEqual(worker_workflows.cmd_infer_workflow(second), 0)
+                self.assertEqual(self.created, ["model-a"])
+                self.assertEqual(self.live, 1)
+        finally:
+            worker_workflows.release_cached_workflow_separators()
+        self.assertEqual(self.closed, ["model-a"])
+        self.assertEqual(self.live, 0)
+
+    def test_gpu_vram_probe_targets_requested_device_id_and_handles_fallbacks(self):
+        cuda_calls = []
+
+        class FakeCuda:
+            @staticmethod
+            def is_available():
+                return True
+
+            @staticmethod
+            def device_count():
+                return 2
+
+            @staticmethod
+            def mem_get_info(*args):
+                cuda_calls.append(args)
+                return (8 * 1024 ** 3, 16 * 1024 ** 3)
+
+            @staticmethod
+            def empty_cache():
+                pass
+
+        fake_torch = types.SimpleNamespace(cuda=FakeCuda(), version=types.SimpleNamespace(hip=None))
+        with patch.dict(sys.modules, {"torch": fake_torch}):
+            max_entries, free_fn, _ = worker_workflows._gpu_vram_probe({"device": "cuda", "deviceIds": [1]})
+            self.assertEqual(max_entries, 4)
+            self.assertEqual(free_fn(), 8 * 1024 ** 3)
+            self.assertEqual(cuda_calls[-1], (1,))
+
+            _, free_oob, _ = worker_workflows._gpu_vram_probe({"device": "cuda", "deviceIds": [5]})
+            self.assertEqual(free_oob(), 8 * 1024 ** 3)
+            self.assertEqual(cuda_calls[-1], ())
+
+            _, free_indexed, _ = worker_workflows._gpu_vram_probe({"device": "cuda:1"})
+            self.assertEqual(free_indexed(), 8 * 1024 ** 3)
+            self.assertEqual(cuda_calls[-1], (1,))
+
+        xpu_calls = []
+
+        class FakeXpu:
+            @staticmethod
+            def is_available():
+                return True
+
+            @staticmethod
+            def device_count():
+                return 2
+
+            @staticmethod
+            def mem_get_info():
+                xpu_calls.append(())
+                return (6 * 1024 ** 3, 8 * 1024 ** 3)
+
+            @staticmethod
+            def empty_cache():
+                pass
+
+        fake_xpu_torch = types.SimpleNamespace(
+            cuda=types.SimpleNamespace(is_available=lambda: False),
+            xpu=FakeXpu(),
+            version=types.SimpleNamespace(hip=None),
+        )
+        with patch.dict(sys.modules, {"torch": fake_xpu_torch}):
+            _, free_xpu, _ = worker_workflows._gpu_vram_probe({"device": "xpu", "deviceIds": [1]})
+            self.assertEqual(free_xpu(), 6 * 1024 ** 3)
+            self.assertEqual(xpu_calls, [()])
+
+    def test_batch_accelerator_error_disables_reuse_while_benign_error_stays_reusable(self):
+        import os
+        import worker_protocol
+
+        class FakeAcceleratorError(RuntimeError):
+            pass
+
+        wrapped = ValueError("node failed")
+        wrapped.__cause__ = FakeAcceleratorError("CUDA error: device-side assert triggered")
+
+        try:
+            with patch.dict(os.environ, {"PYMSS_STUDIO_KEEP_MODEL": "1"}):
+                # Unrecoverable CUDA device error must abort remaining tasks immediately without running file 2,
+                # and aborted tasks must receive an explicit abort reason rather than "NoneType: None".
+                worker_protocol.reset_request_reusable()
+                self.errors.reset_mock()
+                self.processed.clear()
+                self.abort_first = wrapped
+                self.assertEqual(worker_workflows.cmd_infer_workflow(self.payload()), 1)
+                self.assertFalse(worker_protocol.is_request_reusable())
+                self.assertEqual(self.live, 0)
+                self.assertEqual(self.done(), {})
+                self.assertEqual(len(self.processed), 1)
+                self.assertEqual(
+                    [call.kwargs["task_id"] for call in self.errors.call_args_list],
+                    ["simple-batch-0", "simple-batch-1"],
+                )
+                first_detail = self.errors.call_args_list[0].args[2]
+                aborted_detail = self.errors.call_args_list[1].args[2]
+                self.assertIn("Traceback", first_detail)
+                self.assertNotIn("NoneType: None", aborted_detail)
+                self.assertIn("Batch aborted", aborted_detail)
+                self.assertIn("simple-batch-0", aborted_detail)
+
+                # Non-OOM ROCm fatal error must also abort remaining tasks immediately
+                # without duplicating original_traceback onto skipped tasks.
+                worker_protocol.reset_request_reusable()
+                self.errors.reset_mock()
+                self.events.reset_mock()
+                self.processed.clear()
+                rocm_fatal = worker_workflows.RocmInferenceError("ROCM_CONTEXT_LOST", RuntimeError("HIP context lost"))
+                rocm_fatal.original_traceback = "Original ROCm traceback\n  File rocm_op.py, line 18"
+                self.abort_first = rocm_fatal
+                self.assertEqual(worker_workflows.cmd_infer_workflow(self.payload()), 1)
+                self.assertFalse(worker_protocol.is_request_reusable())
+                self.assertEqual(self.done(), {})
+                self.assertEqual(len(self.processed), 1)
+                self.assertEqual(
+                    [call.kwargs["task_id"] for call in self.errors.call_args_list],
+                    ["simple-batch-0", "simple-batch-1"],
+                )
+                self.assertIn("Original ROCm traceback", self.errors.call_args_list[0].args[2])
+                rocm_aborted_detail = self.errors.call_args_list[1].args[2]
+                self.assertIn("Batch aborted", rocm_aborted_detail)
+                self.assertNotIn("Original ROCm traceback", rocm_aborted_detail)
+                self.assertNotIn("Traceback", rocm_aborted_detail)
+
+                # All recoverable OOM variants on file 1 still let a smaller file 2 run, while retiring the worker.
+                for oom_exc in (
+                    RuntimeError("CUDA out of memory"),
+                    RuntimeError("CUDA error: out of memory"),
+                    RuntimeError("CUBLAS_STATUS_ALLOC_FAILED"),
+                    RuntimeError("MPS backend out of memory"),
+                    worker_workflows.RocmInferenceError("ROCM_OUT_OF_MEMORY", RuntimeError("HIP out of memory")),
+                ):
+                    with self.subTest(oom=str(oom_exc)):
+                        worker_protocol.reset_request_reusable()
+                        self.errors.reset_mock()
+                        self.events.reset_mock()
+                        self.processed.clear()
+                        self.abort_first = oom_exc
+                        self.assertEqual(worker_workflows.cmd_infer_workflow(self.payload()), 1)
+                        self.assertFalse(worker_protocol.is_request_reusable())
+                        self.assertEqual(self.live, 0)
+                        self.assertEqual(set(self.done()), {"simple-batch-1"})
+                        self.assertEqual(
+                            [call.kwargs["task_id"] for call in self.errors.call_args_list],
+                            ["simple-batch-0"],
+                        )
+
+                # Benign per-file failure continues the batch and keeps the warm worker reusable.
+                worker_protocol.reset_request_reusable()
+                self.errors.reset_mock()
+                self.events.reset_mock()
+                self.processed.clear()
+                self.abort_first = RuntimeError("Failed to decode heavy_metal.wav")
+                self.assertEqual(worker_workflows.cmd_infer_workflow(self.payload()), 1)
+                self.assertTrue(worker_protocol.is_request_reusable())
+                self.assertEqual(self.live, 1)
+                self.assertEqual(set(self.done()), {"simple-batch-1"})
+        finally:
+            worker_workflows.release_cached_workflow_separators()
+
+    def test_batch_outer_exception_skips_already_terminal_tasks(self):
+        original_emit = self.events.side_effect
+        started_calls = [0]
+
+        def fail_second_start(event_type, payload, task_id=None, **kwargs):
+            if event_type == "task_started":
+                started_calls[0] += 1
+                if started_calls[0] == 2:
+                    raise RuntimeError("stdout broken")
+            if callable(original_emit):
+                return original_emit(event_type, payload, task_id=task_id, **kwargs)
+
+        self.events.side_effect = fail_second_start
+        self.assertEqual(worker_workflows.cmd_infer_workflow(self.payload()), 1)
+        self.assertEqual(set(self.done()), {"simple-batch-0"})
+        error_task_ids = [call.kwargs["task_id"] for call in self.errors.call_args_list]
+        self.assertEqual(error_task_ids, ["simple-batch-1"])
+
+    def test_single_workflow_exception_releases_persisted_cache(self):
+        import os
+        import worker_protocol
+
+        try:
+            with patch.dict(os.environ, {"PYMSS_STUDIO_KEEP_MODEL": "1"}):
+                warm = self.payload(("model-a",))
+                warm["tasks"] = warm["tasks"][:1]
+                self.assertEqual(worker_workflows.cmd_infer_workflow(warm), 0)
+                self.assertEqual(self.live, 1)
+
+                worker_protocol.reset_request_reusable()
+                self.abort_first = RuntimeError("Unexpected DAG failure")
+                single = {
+                    "taskId": "single-fail",
+                    "workflowName": "Simple",
+                    "workflow": warm["workflow"],
+                    "input": warm["tasks"][0]["input"],
+                    "output": str(self.root / "out"),
+                    "outputFormat": "wav",
+                    "outputLayout": "flat",
+                    "device": "cpu",
+                }
+                self.assertEqual(worker_workflows.cmd_infer_workflow(single), 1)
+                self.assertFalse(worker_protocol.is_request_reusable())
+                self.assertEqual(self.live, 0)
+        finally:
+            worker_workflows.release_cached_workflow_separators()
+
+    def test_oom_retry_releases_failed_traceback_frames_before_retrying(self):
+        import weakref
+
+        holder_ref = []
+        exc_during_retry = []
+        original_run = self.graph.run_dag
+        oom_once = [True]
+
+        class LiveTensorStub:
+            pass
+
+        def run_with_oom(*args, **kwargs):
+            cache = kwargs.get("separator_cache")
+            if oom_once[0]:
+                oom_once[0] = False
+                live_tensor = LiveTensorStub()
+                holder_ref.append(weakref.ref(live_tensor))
+                cache.get(model_name="model-a", device="cpu", logger=kwargs["logger"])
+                cache.get(model_name="model-b", device="cpu", logger=kwargs["logger"])
+                raise RuntimeError(f"CUDA out of memory ({id(live_tensor)})")
+            exc_during_retry.append(sys.exc_info())
+            return original_run(*args, **kwargs)
+
+        with patch.object(
+            worker_workflows,
+            "_gpu_vram_probe",
+            return_value=(4, lambda *_args: 8 * 1024 ** 3, lambda: None),
+        ), patch.object(self.graph, "run_dag", side_effect=run_with_oom):
+            payload = self.payload(("model-a",))
+            payload["device"] = "cuda"
+            payload["tasks"] = payload["tasks"][:1]
+            self.assertEqual(worker_workflows.cmd_infer_workflow(payload), 0)
+        self.assertEqual(exc_during_retry, [(None, None, None)])
+        self.assertIsNone(holder_ref[0]())
+
+    def test_workflow_oom_retry_via_studio_adapter_releases_failed_separate_frame(self):
+        import weakref
+
+        holder_ref = []
+        alive_on_retry = []
+        created_adapters = []
+        oom_once = [True]
+
+        class LiveTensorStub:
+            pass
+
+        class FakeBaseSeparator:
+            def __init__(self, **kwargs):
+                self.model_name = kwargs["model_name"]
+                self.model_type = "mel_band_roformer"
+                self.device = kwargs.get("device", "cuda")
+                self.device_ids = kwargs.get("device_ids")
+                self.config = SimpleNamespace(
+                    audio={"sample_rate": 44100},
+                    training=SimpleNamespace(instruments=["Vocals"]),
+                )
+                self.logger = kwargs["logger"]
+                self.progress_callback = None
+
+            def _stems_to_save(self):
+                return ["Vocals"]
+
+            def _stem_batches_to_save(self):
+                return [["Vocals"]]
+
+            def separate(self, audio, **_kwargs):
+                if self.model_name == "model-b":
+                    if oom_once[0]:
+                        oom_once[0] = False
+                        live_tensor = LiveTensorStub()
+                        holder_ref.append(weakref.ref(live_tensor))
+                        raise RuntimeError(f"CUDA out of memory ({id(live_tensor)})")
+                    alive_on_retry.append(holder_ref[0]() is not None)
+                return {"Vocals": audio * 0.5}
+
+            def close(self):
+                pass
+
+        fake_pymss = types.ModuleType("pymss")
+        fake_pymss.MSSeparator = FakeBaseSeparator
+        with patch.dict(sys.modules, {"pymss": fake_pymss}):
+            StudioSep = worker_infer._studio_separator_type()
+
+        def adapter_factory(**kwargs):
+            sep = StudioSep(**kwargs)
+            created_adapters.append(sep)
+            return sep
+
+        with patch.object(
+            worker_workflows,
+            "_gpu_vram_probe",
+            return_value=(4, lambda *_args: 8 * 1024 ** 3, lambda: None),
+        ), patch.object(worker_workflows, "_workflow_separator_factory", side_effect=adapter_factory):
+            payload = self.payload(("model-a", "model-b"))
+            payload["device"] = "cuda"
+            payload["tasks"] = payload["tasks"][:1]
+            self.assertEqual(worker_workflows.cmd_infer_workflow(payload), 0)
+
+        self.assertEqual(alive_on_retry, [False])
+        self.assertIsNone(holder_ref[0]())
+        self.assertTrue(all(getattr(sep, "_studio_separate_failure", None) is None for sep in created_adapters))
+
+    def test_node_gpu_override_queries_override_device_vram_and_restores_cudnn_benchmark(self):
+        probed_devices = []
+        fake_cudnn = types.SimpleNamespace(benchmark=False)
+        fake_backends = types.SimpleNamespace(cudnn=fake_cudnn)
+
+        class FakeCuda:
+            @staticmethod
+            def is_available():
+                return True
+
+            @staticmethod
+            def device_count():
+                return 2
+
+            @staticmethod
+            def mem_get_info(device=0):
+                probed_devices.append(device)
+                return (8 * 1024 ** 3, 16 * 1024 ** 3)
+
+            @staticmethod
+            def empty_cache():
+                pass
+
+        fake_torch = types.SimpleNamespace(
+            cuda=FakeCuda(),
+            backends=fake_backends,
+            version=types.SimpleNamespace(hip=None),
+        )
+
+        class FakeBenchmarkSeparator:
+            def __init__(self, model_name, device="cuda", **_kwargs):
+                self.model_name = model_name
+                self.device = device
+                self._cudnn_benchmark_initial = fake_cudnn.benchmark
+                fake_cudnn.benchmark = True
+
+            def close(self):
+                if self._cudnn_benchmark_initial is not None:
+                    fake_cudnn.benchmark = self._cudnn_benchmark_initial
+
+        with patch.dict(sys.modules, {"torch": fake_torch}), \
+             patch.object(worker_workflows, "_workflow_separator_factory", side_effect=FakeBenchmarkSeparator):
+            cache = worker_workflows._create_workflow_separator_cache(
+                self.graph, {"device": "cuda", "deviceIds": [0]},
+            )
+            cache.get(model_name="m1", device="cuda", device_ids=[0])
+            self.assertTrue(fake_cudnn.benchmark)
+            # Node explicitly targets GPU 1 despite global deviceIds=[0].
+            cache.get(model_name="m2", device="cuda", device_ids=[1])
+            self.assertEqual(probed_devices, [1])
+            self.assertTrue(fake_cudnn.benchmark)
+            # Evicting m1 must keep cudnn.benchmark=True while m2 is still cached.
+            cache._evict_oldest()
+            self.assertTrue(fake_cudnn.benchmark)
+            # Closing the cache restores the true initial False instead of leaking True from m2.
+            cache.close()
+            self.assertFalse(fake_cudnn.benchmark)
 
 
 if __name__ == "__main__":

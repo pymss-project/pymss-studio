@@ -17,12 +17,16 @@ Contract (payload fields, sent by stores/task.ts via start_workflow_inference):
 from __future__ import annotations
 
 import copy
+import gc
+import hashlib
 import inspect
+import json
 import math
 import os
 import re
 import shutil
 import tempfile
+import time
 import traceback
 from contextlib import ExitStack, contextmanager
 from datetime import datetime
@@ -30,7 +34,8 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from worker_cancel import raise_if_cancelled
-from worker_protocol import emit, emit_error, task_logging
+from worker_infer import classify_accelerator_exception, is_oom_error as _is_oom_error
+from worker_protocol import emit, emit_error, mark_request_reusable, task_logging
 from worker_paths import normalize_output_dir as _normalize_output_dir
 from worker_rocm import (
     RocmCompatibilityError, RocmInferenceError, RocmWorkerAbort, assert_rocm_operation_succeeded,
@@ -39,6 +44,371 @@ from worker_rocm import (
 
 if TYPE_CHECKING:
     from worker_workflow_parameters import DownloadFingerprints
+
+
+_WORKFLOW_CACHE_MIN_FREE_VRAM_BYTES = 3 * 1024 * 1024 * 1024
+_WORKFLOW_CACHE_DEFAULT_GPU_MAX_ENTRIES = 4
+_PERSISTENT_WORKFLOW_CACHE: Any = None
+_RUN_DAG_PARAMS_CACHE: tuple[Any, Any] | None = None
+
+
+def _keep_loaded_workflow_models() -> bool:
+    return os.environ.get("PYMSS_STUDIO_KEEP_MODEL") == "1"
+
+
+def _classify_workflow_exception(exc: BaseException) -> str:
+    """Classify a workflow failure in one pass: 'unrecoverable', 'oom', or 'local'."""
+    return classify_accelerator_exception(exc, poisoned=rocm_worker_poisoned())
+
+
+def _primary_device_index(requested: str | None, device_ids: Any) -> int | None:
+    if requested and ":" in requested:
+        suffix = requested.rsplit(":", 1)[1].strip()
+        try:
+            parsed = int(suffix)
+            if parsed >= 0:
+                return parsed
+        except ValueError:
+            pass
+    raw_ids = device_ids if isinstance(device_ids, list) else ([device_ids] if device_ids is not None else [])
+    for raw_id in raw_ids:
+        if isinstance(raw_id, bool):
+            continue
+        try:
+            parsed = int(raw_id)
+        except (TypeError, ValueError):
+            continue
+        if parsed >= 0:
+            return parsed
+    return None
+
+
+def _file_identity(path_value: Any) -> tuple[int, int] | None:
+    if not path_value:
+        return None
+    try:
+        info = Path(path_value).stat()
+    except OSError:
+        return None
+    return info.st_size, info.st_mtime_ns
+
+
+def _separator_file_identities(separator: Any, kwargs: dict[str, Any]) -> tuple[tuple[str, tuple[int, int] | None], ...]:
+    paths: list[str] = []
+    for candidate in (
+        getattr(separator, "model_path", None),
+        getattr(separator, "config_path", None),
+        kwargs.get("model_path"),
+        kwargs.get("config_path"),
+    ):
+        text = str(candidate or "").strip()
+        if text and text not in paths:
+            paths.append(text)
+    return tuple((path, _file_identity(path)) for path in paths)
+
+
+def _workflow_cache_namespace(payload: dict[str, Any]) -> str:
+    descriptor = {
+        "resolvedInferences": payload.get("resolvedInferences"),
+        "modelDir": payload.get("modelDir"),
+        "device": _resolve_device(payload),
+        "deviceIds": payload.get("deviceIds"),
+    }
+    blob = json.dumps(descriptor, sort_keys=True, default=str)
+    return hashlib.sha256(blob.encode("utf-8")).hexdigest()[:16]
+
+
+def _query_free_vram(free_vram_fn: Any, device_index: int | None) -> int | None:
+    if device_index is not None:
+        try:
+            return free_vram_fn(device_index)
+        except TypeError:
+            pass
+    return free_vram_fn()
+
+
+def _gpu_vram_probe(payload: dict[str, Any]) -> tuple[int, Any, Any]:
+    """Return (max_entries, free_vram_fn, empty_cache_fn) for workflow model caching."""
+    env_override = str(os.environ.get("PYMSS_STUDIO_WORKFLOW_MODEL_CACHE") or "").strip()
+    override_entries: int | None = None
+    if env_override:
+        try:
+            parsed = int(env_override)
+            if parsed >= 1:
+                override_entries = parsed
+        except ValueError:
+            pass
+
+    requested = _resolve_device(payload)
+    if requested == "cpu":
+        return override_entries or 1, None, None
+    try:
+        import torch
+    except Exception:
+        return override_entries or 1, None, None
+
+    if getattr(getattr(torch, "version", None), "hip", None):
+        return override_entries or 1, None, None
+
+    default_device_index = _primary_device_index(requested, payload.get("deviceIds"))
+    wants_cuda = requested in {None, "auto", "cuda"} or (requested is not None and requested.startswith("cuda:"))
+    if wants_cuda and hasattr(torch, "cuda") and torch.cuda.is_available():
+        def free_cuda(device_index: int | None = None) -> int | None:
+            try:
+                target = default_device_index if device_index is None else device_index
+                count_fn = getattr(torch.cuda, "device_count", None)
+                device_count = int(count_fn()) if callable(count_fn) else None
+                if target is not None and (device_count is None or 0 <= target < device_count):
+                    try:
+                        free_bytes, _total_bytes = torch.cuda.mem_get_info(target)
+                    except TypeError:
+                        free_bytes, _total_bytes = torch.cuda.mem_get_info()
+                else:
+                    free_bytes, _total_bytes = torch.cuda.mem_get_info()
+                return int(free_bytes)
+            except Exception:
+                return None
+
+        def empty_cuda() -> None:
+            try:
+                torch.cuda.empty_cache()
+            except Exception:
+                pass
+
+        return override_entries or _WORKFLOW_CACHE_DEFAULT_GPU_MAX_ENTRIES, free_cuda, empty_cuda
+
+    wants_xpu = requested in {None, "auto", "xpu"} or (requested is not None and requested.startswith("xpu:"))
+    if wants_xpu and hasattr(torch, "xpu") and torch.xpu.is_available():
+        def free_xpu(device_index: int | None = None) -> int | None:
+            try:
+                mem_info = getattr(torch.xpu, "mem_get_info", None)
+                if callable(mem_info):
+                    target = default_device_index if device_index is None else device_index
+                    count_fn = getattr(torch.xpu, "device_count", None)
+                    device_count = int(count_fn()) if callable(count_fn) else None
+                    if target is not None and (device_count is None or 0 <= target < device_count):
+                        try:
+                            free_bytes, _total_bytes = mem_info(target)
+                        except TypeError:
+                            free_bytes, _total_bytes = mem_info()
+                    else:
+                        free_bytes, _total_bytes = mem_info()
+                    return int(free_bytes)
+            except Exception:
+                return None
+            return None
+
+        def empty_xpu() -> None:
+            try:
+                torch.xpu.empty_cache()
+            except Exception:
+                pass
+
+        return override_entries or _WORKFLOW_CACHE_DEFAULT_GPU_MAX_ENTRIES, free_xpu, empty_xpu
+
+    return override_entries or 1, None, None
+
+
+def _create_workflow_separator_cache(
+    graph: Any,
+    payload: dict[str, Any],
+    *,
+    namespace: str = "",
+) -> Any:
+    base_cls = graph.SeparatorCache
+    max_entries, free_vram, empty_cache = _gpu_vram_probe(payload)
+    factory = _workflow_snapshot_factory(payload)
+    if not isinstance(base_cls, type):
+        return base_cls(factory=factory, max_entries=max_entries)
+
+    class _StudioWorkflowSeparatorCache(base_cls):
+        def __init__(self) -> None:
+            super().__init__(factory=factory, max_entries=max_entries)
+            self._studio_namespace = namespace
+            self._studio_free_vram = free_vram
+            self._studio_empty_cache = empty_cache
+            self._studio_min_free_vram = _WORKFLOW_CACHE_MIN_FREE_VRAM_BYTES
+            self._studio_identities: dict[str, tuple[tuple[str, tuple[int, int] | None], ...]] = {}
+            self._studio_cudnn_benchmark_initial: Any = None
+
+        def _capture_cudnn_benchmark_initial(self, entry: Any) -> None:
+            # Multiple resident separators overwrite cudnn.benchmark sequentially.
+            # Take ownership of the first pre-cache value and restore it once when empty.
+            if not hasattr(entry, "_cudnn_benchmark_initial"):
+                return
+            initial = getattr(entry, "_cudnn_benchmark_initial", None)
+            if initial is not None and self._studio_cudnn_benchmark_initial is None:
+                self._studio_cudnn_benchmark_initial = initial
+            try:
+                entry._cudnn_benchmark_initial = None
+            except Exception:
+                pass
+
+        def _restore_cudnn_benchmark_if_empty(self) -> None:
+            if self._entries:
+                return
+            initial = self._studio_cudnn_benchmark_initial
+            if initial is None:
+                return
+            self._studio_cudnn_benchmark_initial = None
+            try:
+                import torch
+
+                if hasattr(getattr(torch, "backends", None), "cudnn"):
+                    torch.backends.cudnn.benchmark = initial
+            except Exception:
+                pass
+
+        def rebind(self, *, next_factory: Any, next_namespace: str, next_payload: dict[str, Any]) -> None:
+            next_max, next_free, next_empty = _gpu_vram_probe(next_payload)
+            self._factory = next_factory
+            if next_namespace != self._studio_namespace:
+                # Settings or device selection changed; release previous models cleanly.
+                self.close()
+                self._studio_namespace = next_namespace
+            self.max_entries = next_max
+            self._studio_free_vram = next_free
+            self._studio_empty_cache = next_empty
+
+        def has_multiple_entries(self) -> bool:
+            return len(self._entries) > 1
+
+        def shrink_to_single(self) -> bool:
+            changed = len(self._entries) > 1 or (self.max_entries is None or self.max_entries > 1)
+            self.max_entries = 1
+            self.close()
+            if callable(self._studio_empty_cache):
+                self._studio_empty_cache()
+            return changed
+
+        def _evict_oldest(self) -> None:
+            oldest = next(iter(self._entries))
+            self._studio_identities.pop(oldest, None)
+            self._pending_close = self._entries.pop(oldest)
+            self._close_separator(self._pending_close)
+            self._pending_close = None
+            self._restore_cudnn_benchmark_if_empty()
+
+        def get(self, **kwargs: Any) -> Any:
+            if self._pending_close is not None:
+                self._close_separator(self._pending_close)
+                self._pending_close = None
+            raw_key = self.key_for(**kwargs)
+            key = f"{self._studio_namespace}:{raw_key}" if self._studio_namespace else raw_key
+            if key in self._entries:
+                identities = self._studio_identities.get(key, ())
+                if all(_file_identity(path) == expected for path, expected in identities):
+                    entry = self._entries.pop(key)
+                    self._entries[key] = entry
+                    return entry
+                # Underlying weights or config changed on disk; reload cleanly.
+                self._studio_identities.pop(key, None)
+                stale = self._entries.pop(key)
+                self._close_separator(stale)
+                self._restore_cudnn_benchmark_if_empty()
+
+            while self.max_entries is not None and len(self._entries) >= self.max_entries:
+                self._evict_oldest()
+            node_device = str(kwargs.get("device") or "").strip().lower() or None
+            if self._entries and callable(self._studio_free_vram) and node_device != "cpu":
+                target_device_index = _primary_device_index(node_device, kwargs.get("device_ids"))
+                free_bytes = _query_free_vram(self._studio_free_vram, target_device_index)
+                while self._entries and (free_bytes is None or free_bytes < self._studio_min_free_vram):
+                    self._evict_oldest()
+                    if callable(self._studio_empty_cache):
+                        self._studio_empty_cache()
+                    free_bytes = _query_free_vram(self._studio_free_vram, target_device_index)
+            oom_retry = False
+            try:
+                entry = self._factory(**kwargs)
+            except Exception as exc:
+                if _is_oom_error(exc) and self._entries:
+                    oom_retry = True
+                else:
+                    raise
+            if oom_retry:
+                # Retry only after leaving the except block so traceback frames release GPU tensors.
+                self.max_entries = 1
+                self.close()
+                gc.collect()
+                if callable(self._studio_empty_cache):
+                    self._studio_empty_cache()
+                entry = self._factory(**kwargs)
+            self._capture_cudnn_benchmark_initial(entry)
+            self._entries[key] = entry
+            self._studio_identities[key] = _separator_file_identities(entry, kwargs)
+            return entry
+
+        def close(self) -> None:
+            self._studio_identities.clear()
+            super().close()
+            self._restore_cudnn_benchmark_if_empty()
+
+    return _StudioWorkflowSeparatorCache()
+
+
+def release_cached_workflow_separators() -> None:
+    global _PERSISTENT_WORKFLOW_CACHE
+    cache = _PERSISTENT_WORKFLOW_CACHE
+    _PERSISTENT_WORKFLOW_CACHE = None
+    if cache is not None and not rocm_worker_poisoned():
+        try:
+            cache.close()
+        except Exception:
+            pass
+
+
+def has_resident_accelerator_separators() -> bool:
+    cache = _PERSISTENT_WORKFLOW_CACHE
+    if cache is None:
+        return False
+    entries = getattr(cache, "_entries", None)
+    if not entries:
+        return False
+    for separator in entries.values():
+        device = getattr(separator, "device", None)
+        if device is None or not str(device).strip().lower().startswith("cpu"):
+            return True
+    return False
+
+
+def _acquire_workflow_separator_cache(
+    payload: dict[str, Any],
+    *,
+    can_share: bool,
+) -> tuple[Any, bool]:
+    """Return (separator_cache, persisted). Does not import pymss.graph unless can_share is True."""
+    global _PERSISTENT_WORKFLOW_CACHE
+    if not can_share:
+        if _PERSISTENT_WORKFLOW_CACHE is not None:
+            release_cached_workflow_separators()
+        return None, False
+    graph = _workflow_graph()
+    namespace = _workflow_cache_namespace(payload)
+    if _keep_loaded_workflow_models():
+        existing = _PERSISTENT_WORKFLOW_CACHE
+        if existing is not None and hasattr(existing, "rebind"):
+            existing.rebind(
+                next_factory=_workflow_snapshot_factory(payload),
+                next_namespace=namespace,
+                next_payload=payload,
+            )
+            return existing, True
+        release_cached_workflow_separators()
+        cache = _create_workflow_separator_cache(graph, payload, namespace=namespace)
+        _PERSISTENT_WORKFLOW_CACHE = cache
+        return cache, True
+    return _create_workflow_separator_cache(graph, payload, namespace=namespace), False
+
+
+def _run_dag_parameters(run_dag_fn: Any) -> Any:
+    global _RUN_DAG_PARAMS_CACHE
+    cached = _RUN_DAG_PARAMS_CACHE
+    if cached is not None and cached[0] is run_dag_fn:
+        return cached[1]
+    parameters = inspect.signature(run_dag_fn).parameters
+    _RUN_DAG_PARAMS_CACHE = (run_dag_fn, parameters)
+    return parameters
 
 
 @contextmanager
@@ -199,9 +569,16 @@ def _apply_runtime_device(dag: Any, payload: dict[str, Any], *, simple: bool) ->
         widgets[ids_index] = inherited_ids
 
 
+_PROGRESS_MIN_INTERVAL_SECONDS = 0.08
+
+
 def _emit_progress(task_id: str, log_scope: Any = None) -> Any:
     """Forward native overall progress and display only audio-second counters."""
+    last_payload: dict[str, Any] | None = None
+    last_emit_at: float | None = None
+
     def cb(event: dict[str, Any]) -> None:
+        nonlocal last_payload, last_emit_at
         raise_if_cancelled()
         if log_scope is not None:
             log_scope.track(event)
@@ -220,6 +597,30 @@ def _emit_progress(task_id: str, log_scope: Any = None) -> Any:
                 payload[target] = event[source]
         if event.get("unit") == "seconds" and event.get("done") is not None and event.get("total") is not None:
             payload.update(done=event["done"], total=event["total"])
+        now = time.monotonic()
+        if last_payload is not None and last_emit_at is not None:
+            if payload == last_payload:
+                return
+            structural_change = any(
+                payload.get(key) != last_payload.get(key)
+                for key in ("message", "nodeId", "nodeType", "audioIndex", "audioCount", "unit")
+            )
+            done_val = event.get("done")
+            total_val = event.get("total")
+            try:
+                done_boundary = (
+                    done_val is not None
+                    and total_val is not None
+                    and float(total_val) > 0
+                    and (float(done_val) <= 0 or float(done_val) >= float(total_val))
+                )
+            except (TypeError, ValueError):
+                done_boundary = False
+            boundary = fraction <= 0 or fraction >= 1 or done_boundary
+            if not structural_change and not boundary and (now - last_emit_at) < _PROGRESS_MIN_INTERVAL_SECONDS:
+                return
+        last_payload = payload
+        last_emit_at = now
         emit("task_progress", payload, task_id=task_id)
 
     return cb
@@ -321,17 +722,21 @@ class WorkbenchPublishError(RuntimeError):
         self.outputs = outputs
 
 
-def _emit_workflow_failure(task_id: str, exc: Exception) -> int:
-    if isinstance(exc, (RocmInferenceError, RocmCompatibilityError)):
+def _emit_workflow_failure(task_id: str, exc: Exception, *, detail: str | None = None) -> int:
+    explicit_detail = detail is not None
+    if detail is None:
         detail = traceback.format_exc()
-        if getattr(exc, "original_traceback", None):
-            detail = f"{exc.original_traceback}\n{detail}"
+        if detail.strip() == "NoneType: None":
+            detail = ""
+    if isinstance(exc, (RocmInferenceError, RocmCompatibilityError)):
+        if not explicit_detail and getattr(exc, "original_traceback", None):
+            detail = f"{exc.original_traceback}\n{detail}" if detail else str(exc.original_traceback)
         return emit_error(exc.code, str(exc), detail, task_id=task_id,
                           extra={"workerRestartRequired": rocm_worker_poisoned(), "outputPolicy": "preserve_completed"})
     if isinstance(exc, WorkbenchPublishError):
-        return emit_error("WORKFLOW_RUN_FAILED", str(exc), traceback.format_exc(), task_id=task_id,
+        return emit_error("WORKFLOW_RUN_FAILED", str(exc), detail, task_id=task_id,
                           extra={"nodeId": exc.node_id, "outputs": exc.outputs})
-    return emit_error("WORKFLOW_RUN_FAILED", str(exc), traceback.format_exc(), task_id=task_id)
+    return emit_error("WORKFLOW_RUN_FAILED", str(exc), detail, task_id=task_id)
 
 
 def _publish_workbench_outputs(saved_paths: list[str], records: list[Any | None],
@@ -1410,7 +1815,7 @@ def _run_pymss(payload: dict[str, Any], task_id: str, input_path: str | None,
             task_id, batch=isinstance(payload.get("tasks"), list) and bool(payload["tasks"]),
         ))
         if separator_cache is None:
-            separator_cache = cleanup.enter_context(_separator_cache_scope(graph.SeparatorCache(factory=_workflow_snapshot_factory(payload))))
+            separator_cache = cleanup.enter_context(_separator_cache_scope(_create_workflow_separator_cache(graph, payload)))
         # Negotiate the optional kernel protocol once. Published runtimes retain
         # their existing progress API; errors from the new API never trigger a retry.
         callbacks = {"execution_event_callback": _emit_execution(task_id, log_scope)} \
@@ -1420,7 +1825,7 @@ def _run_pymss(payload: dict[str, Any], task_id: str, input_path: str | None,
             callback_key, callback = next(iter(callbacks.items()))
             callbacks[callback_key] = lambda event: callback(native_parameter_node_event(event))
         run_kwargs = {}
-        parameters = inspect.signature(graph.run_dag).parameters
+        parameters = _run_dag_parameters(graph.run_dag)
         if "host_request" in parameters:
             from pymss.operations.host_services import ReadonlyHost
             run_kwargs["host_request"] = ReadonlyHost("studio-workflow")
@@ -1428,24 +1833,45 @@ def _run_pymss(payload: dict[str, Any], task_id: str, input_path: str | None,
             parameter.kind == inspect.Parameter.VAR_KEYWORD for parameter in parameters.values()
         ):
             run_kwargs["node_results"] = node_results
-        saved = graph.run_dag(
-            dag,
-            output_dir=graph_output_dir,
-            input_path=input_path,
-            inputs=runtime_inputs or None,
-            **run_kwargs,
-            **callbacks,
-            logger=log_scope.logger,
-            device=_resolve_device(payload),
-            model_dir=payload.get("modelDir") or None,
-            download=bool(payload.get("downloadMethod") and payload.get("downloadMethod") != "never"),
-            source=str(payload.get("source") or "modelscope"),
-            output_format=output_format,
-            audio_params=payload.get("audioParams") if isinstance(payload.get("audioParams"), dict) else None,
-            debug=bool(payload.get("debug")),
-            strict=True,
-            separator_cache=separator_cache,
-        )
+        def _execute_dag() -> Any:
+            return graph.run_dag(
+                dag,
+                output_dir=graph_output_dir,
+                input_path=input_path,
+                inputs=runtime_inputs or None,
+                **run_kwargs,
+                **callbacks,
+                logger=log_scope.logger,
+                device=_resolve_device(payload),
+                model_dir=payload.get("modelDir") or None,
+                download=bool(payload.get("downloadMethod") and payload.get("downloadMethod") != "never"),
+                source=str(payload.get("source") or "modelscope"),
+                output_format=output_format,
+                audio_params=payload.get("audioParams") if isinstance(payload.get("audioParams"), dict) else None,
+                debug=bool(payload.get("debug")),
+                strict=True,
+                separator_cache=separator_cache,
+            )
+
+        oom_retry = False
+        try:
+            saved = _execute_dag()
+        except Exception as exc:
+            if _is_oom_error(exc) and getattr(separator_cache, "has_multiple_entries", lambda: False)():
+                oom_retry = True
+            else:
+                raise
+        if oom_retry:
+            # Clear failed traceback references and intermediate artifacts before shrinking cache and retrying.
+            node_results.clear()
+            gc.collect()
+            separator_cache.shrink_to_single()
+            for child in list(graph_output_dir.iterdir()):
+                if child.is_dir():
+                    shutil.rmtree(child, ignore_errors=True)
+                else:
+                    child.unlink(missing_ok=True)
+            saved = _execute_dag()
         assert_rocm_operation_succeeded()
         if ensemble_stem is not None:
             return _finalize_ensemble_output(
@@ -1552,11 +1978,14 @@ def cmd_infer_workflow(payload: dict[str, Any]) -> int:
     output_dir = _normalize_output_dir(payload.get("output"))
     output_layout = _normalize_output_layout(payload.get("outputLayout"))
     if not task_id:
+        mark_request_reusable(True)
         return emit_error("WORKFLOW_TASK_ID_MISSING", "Workflow task id is required")
     # No input required: a self-contained graph (load widgets carry real
     # paths) runs without runtime inputs. pymss raises a precise DAGError
     # otherwise, which we forward below.
 
+    persisted_cache = False
+    scoped_cleanup = ExitStack()
     try:
         source_path = Path(input_path) if input_path else (Path(next(iter(inputs.values()))) if inputs else None)
         emit("task_started", {
@@ -1566,20 +1995,43 @@ def cmd_infer_workflow(payload: dict[str, Any]) -> int:
         }, task_id=task_id)
         emit("task_stage", {"stage": "validating_input", "message": "Validating workflow input", "progress": 12}, task_id=task_id)
         if source_path and not source_path.exists():
+            mark_request_reusable(True)
             return emit_error("INPUT_NOT_FOUND", f"Input not found: {source_path}", task_id=task_id)
 
         emit("task_stage", {"stage": "separating", "message": "Running workflow", "progress": 35}, task_id=task_id)
         begin_rocm_operation()
+        run_options: dict[str, Any] = {}
+        definition = payload.get("workflow")
+        if isinstance(definition, dict) and _keep_loaded_workflow_models():
+            _prepare_workflow_plugins(definition)
+            run_options["plugins_prepared"] = True
+            cache, persisted_cache = _acquire_workflow_separator_cache(
+                payload, can_share=_can_share_separator(definition),
+            )
+            if cache is not None:
+                run_options["separator_cache"] = cache if persisted_cache else scoped_cleanup.enter_context(_separator_cache_scope(cache))
         result = _run_pymss(payload, task_id, input_path=input_path or None, inputs=inputs or None,
-                             output_dir=output_dir, output_layout=output_layout)
+                             output_dir=output_dir, output_layout=output_layout, **run_options)
         assert_rocm_operation_succeeded()
         emit("task_stage", {"stage": "writing_output", "message": "Collecting workflow outputs", "progress": 92}, task_id=task_id)
         emit("task_done", {**result, "outputRoot": output_dir}, task_id=task_id)
+        if not rocm_worker_poisoned():
+            mark_request_reusable(True)
         return 0
     except RocmWorkerAbort as aborted:
+        if persisted_cache:
+            release_cached_workflow_separators()
         return _emit_workflow_failure(task_id, aborted.error)
     except Exception as exc:
+        if persisted_cache:
+            release_cached_workflow_separators()
         return _emit_workflow_failure(task_id, exc)
+    except BaseException:
+        if persisted_cache:
+            release_cached_workflow_separators()
+        raise
+    finally:
+        scoped_cleanup.close()
 
 
 def _cmd_infer_workflow_batch(payload: dict[str, Any], raw_tasks: list[Any]) -> int:
@@ -1591,9 +2043,13 @@ def _cmd_infer_workflow_batch(payload: dict[str, Any], raw_tasks: list[Any]) -> 
     output_layout = _normalize_output_layout(payload.get("outputLayout"))
     output_format = str(payload.get("outputFormat") or "wav")
     if not root_task_id:
+        mark_request_reusable(True)
         return emit_error("WORKFLOW_TASK_ID_MISSING", "Workflow task id is required")
 
     failed = False
+    fatal_failure = False
+    persisted_cache = False
+    active_task_id: str | None = None
     terminal_task_ids: set[str] = set()
     batch_cleanup = ExitStack()
     try:
@@ -1604,11 +2060,15 @@ def _cmd_infer_workflow_batch(payload: dict[str, Any], raw_tasks: list[Any]) -> 
         if isinstance(definition, dict):
             _prepare_workflow_plugins(definition)
             batch_options["plugins_prepared"] = True
-            if _can_share_separator(definition):
-                # Rebuild each DAG, but let pymss reuse a single compatible model.
-                graph = _workflow_graph()
-                cache = graph.SeparatorCache(factory=_workflow_snapshot_factory(payload), max_entries=1)
-                batch_options["separator_cache"] = batch_cleanup.enter_context(_separator_cache_scope(cache))
+            cache, persisted_cache = _acquire_workflow_separator_cache(
+                payload, can_share=_can_share_separator(definition),
+            )
+            if cache is not None:
+                # Rebuild each DAG, but let pymss reuse compatible models across files.
+                batch_options["separator_cache"] = (
+                    cache if persisted_cache else batch_cleanup.enter_context(_separator_cache_scope(cache))
+                )
+        aborted_error: tuple[str, Exception] | None = None
         for input_index, item in enumerate(raw_tasks, 1):
             raise_if_cancelled()
             if not isinstance(item, dict):
@@ -1629,6 +2089,8 @@ def _cmd_infer_workflow_batch(payload: dict[str, Any], raw_tasks: list[Any]) -> 
                 "output": str(_workflow_task_output_dir(output_dir, source_name or "workflow", output_layout)),
             }, task_id=task_id)
             emit("task_stage", {"stage": "validating_input", "message": "Validating workflow input", "progress": 12}, task_id=task_id)
+            active_task_id = task_id
+            clear_after_oom = False
             try:
                 with task_logging(task_id):
                     begin_rocm_operation()
@@ -1647,17 +2109,75 @@ def _cmd_infer_workflow_batch(payload: dict[str, Any], raw_tasks: list[Any]) -> 
                 failed = True
                 _emit_workflow_failure(task_id, exc)
                 terminal_task_ids.add(task_id)
+                category = _classify_workflow_exception(exc)
+                if category == "unrecoverable":
+                    fatal_failure = True
+                    aborted_error = (task_id, exc)
+                    active_task_id = None
+                    break
+                if category == "oom":
+                    fatal_failure = True
+                    clear_after_oom = True
+            active_task_id = None
+            if clear_after_oom:
+                # Release failed traceback tensors before trying the next file on a single-model budget.
+                gc.collect()
+                batch_cache = batch_options.get("separator_cache")
+                if batch_cache is not None and hasattr(batch_cache, "shrink_to_single"):
+                    batch_cache.shrink_to_single()
+        if aborted_error is not None:
+            failed_task_id, cause = aborted_error
+            abort_detail = f"Batch aborted after unrecoverable accelerator failure in task {failed_task_id}: {cause}"
+            for item in raw_tasks:
+                if isinstance(item, dict):
+                    remaining_task_id = str(item.get("taskId") or "")
+                    if remaining_task_id and remaining_task_id not in terminal_task_ids:
+                        _emit_workflow_failure(remaining_task_id, cause, detail=abort_detail)
+                        terminal_task_ids.add(remaining_task_id)
+        if not fatal_failure and not rocm_worker_poisoned():
+            mark_request_reusable(True)
+        elif persisted_cache:
+            release_cached_workflow_separators()
         return 1 if failed else 0
     except RocmWorkerAbort as aborted:
+        if persisted_cache:
+            release_cached_workflow_separators()
+        primary_task_id = active_task_id if active_task_id and active_task_id not in terminal_task_ids else None
+        if primary_task_id is None:
+            for item in raw_tasks:
+                if isinstance(item, dict):
+                    candidate_id = str(item.get("taskId") or "")
+                    if candidate_id and candidate_id not in terminal_task_ids:
+                        primary_task_id = candidate_id
+                        break
+        if primary_task_id is not None:
+            _emit_workflow_failure(primary_task_id, aborted.error)
+            terminal_task_ids.add(primary_task_id)
+        abort_detail = (
+            f"Batch aborted after unrecoverable ROCm failure in task {primary_task_id}: {aborted.error}"
+            if primary_task_id
+            else f"Batch aborted after unrecoverable ROCm failure: {aborted.error}"
+        )
         for item in raw_tasks:
-            if isinstance(item, dict) and item.get("taskId") and item["taskId"] not in terminal_task_ids:
-                _emit_workflow_failure(str(item["taskId"]), aborted.error)
+            if isinstance(item, dict):
+                remaining_task_id = str(item.get("taskId") or "")
+                if remaining_task_id and remaining_task_id not in terminal_task_ids:
+                    _emit_workflow_failure(remaining_task_id, aborted.error, detail=abort_detail)
+                    terminal_task_ids.add(remaining_task_id)
         return 1
     except Exception as exc:
+        if persisted_cache:
+            release_cached_workflow_separators()
         detail = traceback.format_exc()
         for item in raw_tasks:
             if isinstance(item, dict):
-                emit_error("WORKFLOW_RUN_FAILED", str(exc), detail, task_id=str(item.get("taskId") or ""))
+                item_task_id = str(item.get("taskId") or "")
+                if item_task_id and item_task_id not in terminal_task_ids:
+                    emit_error("WORKFLOW_RUN_FAILED", str(exc), detail, task_id=item_task_id)
         return 1
+    except BaseException:
+        if persisted_cache:
+            release_cached_workflow_separators()
+        raise
     finally:
         batch_cleanup.close()

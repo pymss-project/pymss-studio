@@ -1,12 +1,15 @@
 from __future__ import annotations
 
 import errno
+import gc
 import inspect
 import json
 import math
 import os
 import re
 import stat
+import sys
+import time
 import traceback
 from collections import deque
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -32,7 +35,7 @@ from worker_models import (
     load_parameter_resolution,
     model_path_for,
 )
-from worker_protocol import ProtocolLogHandler, _as_bool, _as_float, _as_int, current_log_task_id, emit, emit_error, task_logging
+from worker_protocol import ProtocolLogHandler, _as_bool, _as_float, _as_int, current_log_task_id, emit, emit_error, mark_request_reusable, task_logging
 from worker_cancel import TaskCancelled, cancellable, finish_device_work, raise_if_cancelled
 from worker_inference_constraints import InferenceParameterError, validate_chunk_size
 from worker_inference_snapshot import (
@@ -51,6 +54,118 @@ class ModelNotFoundError(RuntimeError):
 
 class ModelDownloadError(RuntimeError):
     pass
+
+
+_FATAL_ACCELERATOR_MARKERS = (
+    "cuda error:",
+    "cudnn_status_",
+    "cublas_status_",
+    "cusolver_status_",
+    "cufft_",
+    "device-side assert",
+    "device side assert",
+    "illegal memory access",
+    "illegal address",
+    "launch failure",
+    "context is destroyed",
+    "context has been destroyed",
+    "device lost",
+    "memory access fault",
+    "no kernel image is available",
+    "invalid device function",
+    "hip error",
+    "hiperror",
+    "miopenstatus",
+    "xpu error",
+    "sycl::",
+    "ur_result_error",
+    "pi_error_",
+    "mps backend",
+    "mpsgraph",
+    "command buffer exited with error",
+)
+
+
+def is_oom_error(exc: BaseException) -> bool:
+    name = type(exc).__name__.lower()
+    if "outofmemory" in name:
+        return True
+    message = str(exc).lower()
+    return (
+        "out of memory" in message
+        or "cublas_status_alloc_failed" in message
+        or "hip out of memory" in message
+        or "hiperroroutofmemory" in message
+        or "miopenstatusallocfailed" in message
+    )
+
+
+def classify_accelerator_exception(exc: BaseException, *, poisoned: bool | None = None) -> str:
+    """Classify an accelerator failure in one pass: 'unrecoverable', 'oom', or 'local'."""
+    if rocm_worker_poisoned() if poisoned is None else poisoned:
+        return "unrecoverable"
+    saw_oom = False
+    saw_unrecoverable = False
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        if isinstance(current, RocmCompatibilityError):
+            saw_unrecoverable = True
+        elif isinstance(current, RocmInferenceError):
+            if getattr(current, "code", "") == "ROCM_OUT_OF_MEMORY":
+                saw_oom = True
+            else:
+                saw_unrecoverable = True
+        elif is_oom_error(current):
+            saw_oom = True
+        else:
+            name = type(current).__name__.lower()
+            message = str(current).lower()
+            if (
+                "acceleratorerror" in name
+                or "cudaerror" in name
+                or "distbackenderror" in name
+                or any(marker in message for marker in _FATAL_ACCELERATOR_MARKERS)
+            ):
+                saw_unrecoverable = True
+        current = current.__cause__ if current.__cause__ is not None else current.__context__
+    if saw_unrecoverable:
+        return "unrecoverable"
+    if saw_oom:
+        return "oom"
+    return "local"
+
+
+def _recorded_separate_failure(separator: Any) -> tuple[Exception, str, str] | None:
+    recorded = getattr(separator, "_studio_separate_failure", None)
+    if (
+        isinstance(recorded, tuple)
+        and len(recorded) == 3
+        and isinstance(recorded[0], Exception)
+        and isinstance(recorded[1], str)
+        and isinstance(recorded[2], str)
+    ):
+        return recorded
+    return None
+
+
+def _empty_accelerator_cache() -> None:
+    torch = sys.modules.get("torch")
+    if torch is None:
+        return
+    for attr in ("cuda", "xpu", "mps"):
+        backend = getattr(torch, attr, None)
+        empty_cache = getattr(backend, "empty_cache", None) if backend is not None else None
+        if not callable(empty_cache):
+            continue
+        is_available = getattr(backend, "is_available", None)
+        try:
+            if callable(is_available) and not is_available():
+                continue
+            empty_cache()
+        except Exception:
+            pass
 
 
 class RuntimeCompatibilityError(RuntimeError):
@@ -347,6 +462,7 @@ def _studio_separator_type() -> type[Any]:
             self._studio_active_output_count = 0
             self._studio_output_sources: dict[Path, str] = {}
             self._studio_track_failure: str | None = None
+            self._studio_separate_failure: tuple[Exception, str, str] | None = None
             self._studio_bind_output_naming(output_naming, output_model)
 
         def _studio_bind_output_naming(self, output_naming: Any, output_model: str) -> None:
@@ -364,12 +480,26 @@ def _studio_separator_type() -> type[Any]:
                 for index, stem in enumerate(ordered_stems)
             }
 
+        def _record_studio_separate_failure(self, exc: Exception, category: str, detail: str) -> None:
+            existing = _recorded_separate_failure(self)
+            if existing is not None:
+                if existing[1] == "unrecoverable":
+                    return
+                if existing[1] == "oom" and category == "local":
+                    return
+            self._studio_separate_failure = (exc, category, detail)
+
         def separate(self, *args: Any, **kwargs: Any) -> Any:
             from worker_rocm import run_rocm_inference
+            in_folder_progress = bool(getattr(self, "_studio_folder_progress", False))
+            if in_folder_progress:
+                prior = _recorded_separate_failure(self)
+                if prior is not None and prior[1] == "unrecoverable":
+                    raise prior[0]
             separate = super().separate
             previous_batch = getattr(self, "_studio_progress_batch", None)
             batch = None
-            if getattr(self, "_studio_folder_progress", False):
+            if in_folder_progress:
                 batches = self._stem_batches_to_save()
                 matches = [index + 1 for index, stems in enumerate(batches) if stems == kwargs.get("stems")]
                 if len(batches) > 1 and len(matches) == 1:
@@ -382,6 +512,11 @@ def _studio_separator_type() -> type[Any]:
                     getattr(self, "device_ids", None), getattr(self, "logger", None),
                     **({"required_checks": checks} if checks else {}),
                 )
+            except Exception as exc:
+                if in_folder_progress:
+                    category = classify_accelerator_exception(exc, poisoned=rocm_worker_poisoned())
+                    self._record_studio_separate_failure(exc, category, traceback.format_exc())
+                raise
             finally:
                 self._studio_progress_batch = previous_batch
 
@@ -512,6 +647,7 @@ def _studio_separator_type() -> type[Any]:
             self._studio_last_outputs = []
             self._studio_output_sources = {}
             self._studio_track_failure = None
+            self._studio_separate_failure = None
             self._prepare_output_contexts(input_folder, input_index)
             previous_folder_progress = getattr(self, "_studio_folder_progress", False)
             self._studio_folder_progress = True
@@ -603,15 +739,19 @@ def resolve_pymss_output_dir(output_dir: str, success_files: list[str], fallback
     file_name = Path(success_files[0]).stem if success_files else Path(fallback_input).stem
     return str(Path(output_dir) / file_name)
 
-def _emit_inference_error(exc: Exception, task_id: str) -> int:
-    if isinstance(exc, ModelNotFoundError):
-        return emit_error("MODEL_NOT_FOUND", str(exc), traceback.format_exc(), task_id=task_id)
-    if isinstance(exc, ModelDownloadError):
-        return emit_error("MODEL_DOWNLOAD_FAILED", str(exc), traceback.format_exc(), task_id=task_id)
-    if isinstance(exc, (RocmInferenceError, RocmCompatibilityError)):
+def _emit_inference_error(exc: Exception, task_id: str, *, detail: str | None = None) -> int:
+    explicit_detail = detail is not None
+    if detail is None:
         detail = traceback.format_exc()
-        if getattr(exc, "original_traceback", None):
-            detail = f"{exc.original_traceback}\n{detail}"
+        if detail.strip() == "NoneType: None":
+            detail = ""
+    if isinstance(exc, ModelNotFoundError):
+        return emit_error("MODEL_NOT_FOUND", str(exc), detail, task_id=task_id)
+    if isinstance(exc, ModelDownloadError):
+        return emit_error("MODEL_DOWNLOAD_FAILED", str(exc), detail, task_id=task_id)
+    if isinstance(exc, (RocmInferenceError, RocmCompatibilityError)):
+        if not explicit_detail and getattr(exc, "original_traceback", None):
+            detail = f"{exc.original_traceback}\n{detail}" if detail else str(exc.original_traceback)
         return emit_error(exc.code, str(exc), detail, task_id=task_id,
                           extra={"workerRestartRequired": rocm_worker_poisoned(), "outputPolicy": "preserve_completed"})
     if isinstance(exc, RuntimeCompatibilityError):
@@ -624,17 +764,47 @@ def _emit_inference_error(exc: Exception, task_id: str) -> int:
         return emit_error(
             "INPUT_AUDIO_STREAM_MISSING",
             message,
-            traceback.format_exc(),
+            detail,
             task_id=task_id,
         )
     if "invalid data found" in lowered or "could not open input" in lowered:
         return emit_error(
             "INPUT_MEDIA_UNSUPPORTED",
             message,
-            traceback.format_exc(),
+            detail,
             task_id=task_id,
         )
-    return emit_error("INFERENCE_FAILED", message, traceback.format_exc(), task_id=task_id)
+    return emit_error("INFERENCE_FAILED", message, detail, task_id=task_id)
+
+
+def _emit_batch_abort_errors(
+    batch_tasks: list[dict[str, Any]],
+    terminal_task_ids: set[str],
+    active_task_id: str | None,
+    exc: Exception,
+    *,
+    reason: str,
+) -> None:
+    primary_task_id = active_task_id if active_task_id and active_task_id not in terminal_task_ids else None
+    if primary_task_id is None:
+        for item in batch_tasks:
+            candidate_id = str(item.get("taskId") or "")
+            if candidate_id and candidate_id not in terminal_task_ids:
+                primary_task_id = candidate_id
+                break
+    if primary_task_id is not None:
+        _emit_inference_error(exc, primary_task_id)
+        terminal_task_ids.add(primary_task_id)
+    abort_detail = (
+        f"Batch aborted after {reason} in task {primary_task_id}: {exc}"
+        if primary_task_id
+        else f"Batch aborted after {reason}: {exc}"
+    )
+    for item in batch_tasks:
+        remaining_task_id = str(item.get("taskId") or "")
+        if remaining_task_id and remaining_task_id not in terminal_task_ids:
+            _emit_inference_error(exc, remaining_task_id, detail=abort_detail)
+            terminal_task_ids.add(remaining_task_id)
 
 _SEPARATOR_CACHE: dict[str, Any] = {"key": None, "separator": None}
 
@@ -706,6 +876,7 @@ def _rebind_cached_separator(
     separator._studio_active_output_count = 0
     separator._studio_output_sources = {}
     separator._studio_track_failure = None
+    separator._studio_separate_failure = None
     separator._studio_track_context = None
     separator._studio_folder_progress = False
 
@@ -731,6 +902,16 @@ def release_cached_separator() -> None:
     _SEPARATOR_CACHE["key"] = None
     _SEPARATOR_CACHE["separator"] = None
     _close_separator(separator)
+
+
+def has_resident_accelerator_separator() -> bool:
+    separator = _SEPARATOR_CACHE.get("separator")
+    if separator is None:
+        return False
+    device = getattr(separator, "device", None)
+    if device is None:
+        return True
+    return not str(device).strip().lower().startswith("cpu")
 
 
 def _close_separator(separator: Any) -> None:
@@ -1232,6 +1413,7 @@ def cmd_infer_batch(payload: dict[str, Any]) -> int:
         })
 
     if not batch_tasks:
+        mark_request_reusable(True)
         return 1
     prepare_task_id = batch_tasks[0]["taskId"]
     cleanup = ExitStack()
@@ -1240,17 +1422,30 @@ def cmd_infer_batch(payload: dict[str, Any]) -> int:
     active_task_id: str | None = None
     terminal_task_ids: set[str] = set()
     failed = len(batch_tasks) != len(raw_tasks)
+    fatal_failure = False
     reuse = False
     last_progress: dict[str, Any] | None = None
     last_progress_task_id: str | None = None
+    last_progress_at: float | None = None
 
     def emit_batch_progress(done: Any, total: Any, message: str | None = None) -> None:
-        nonlocal last_progress, last_progress_task_id
+        nonlocal last_progress, last_progress_task_id, last_progress_at
         progress = _separation_progress_payload(separator, done, total, message)
-        if progress is None or (progress == last_progress and active_task_id == last_progress_task_id):
+        if progress is None:
+            return
+        now = time.monotonic()
+        task_changed = active_task_id != last_progress_task_id
+        if not task_changed and not _should_emit_progress(
+            progress,
+            last_progress,
+            last_progress_at,
+            now,
+            boundary=_is_progress_boundary(done, total),
+        ):
             return
         last_progress = progress
         last_progress_task_id = active_task_id
+        last_progress_at = now
         targets = [active_task_id] if active_task_id else [item["taskId"] for item in batch_tasks]
         for task_id in targets:
             if not task_id:
@@ -1260,10 +1455,10 @@ def cmd_infer_batch(payload: dict[str, Any]) -> int:
     try:
         begin_rocm_operation()
         Path(output_root).mkdir(parents=True, exist_ok=True)
-        for item in batch_tasks:
-            task_output = resolve_pymss_output_dir(output_root, [], item["input"], save_as_folder)
-            emit("task_started", {"model": payload.get("model"), "input": item["input"], "output": task_output}, task_id=item["taskId"])
-            emit("task_stage", {"stage": "validating_input", "message": "Validating input"}, task_id=item["taskId"])
+        first_item = batch_tasks[0]
+        first_output = resolve_pymss_output_dir(output_root, [], first_item["input"], save_as_folder)
+        emit("task_started", {"model": payload.get("model"), "input": first_item["input"], "output": first_output}, task_id=prepare_task_id)
+        emit("task_stage", {"stage": "validating_input", "message": "Validating input"}, task_id=prepare_task_id)
         logger = cleanup.enter_context(separation_logging(
             prepare_task_id,
             task_id_provider=current_log_task_id,
@@ -1278,6 +1473,7 @@ def cmd_infer_batch(payload: dict[str, Any]) -> int:
         if len(batch_tasks) > 1:
             reader = _BatchReader()
             separator._studio_batch_reader = reader
+        aborted_error: tuple[str, Exception] | None = None
         for index, item in enumerate(batch_tasks):
             raise_if_cancelled()
             if reader is not None:
@@ -1285,9 +1481,15 @@ def cmd_infer_batch(payload: dict[str, Any]) -> int:
                 reader.advance(following["prefetchPath"] if item["prefetchPath"] and following else None)
             task_id = item["taskId"]
             active_task_id = task_id
+            clear_after_oom = False
+            task_failed = False
             with task_logging(task_id):
                 begin_rocm_operation()
+                if index > 0:
+                    item_output = resolve_pymss_output_dir(output_root, [], item["input"], save_as_folder)
+                    emit("task_started", {"model": payload.get("model"), "input": item["input"], "output": item_output}, task_id=task_id)
                 emit("task_stage", {"stage": "separating", "message": "Separating"}, task_id=task_id)
+                success_files: list[str] = []
                 try:
                     success_files = separator.process_folder(item["input"], int(item.get("inputIndex") or 1), item.get("audioTracks"))
                     assert_rocm_operation_succeeded()
@@ -1299,34 +1501,84 @@ def cmd_infer_batch(payload: dict[str, Any]) -> int:
                         _emit_inference_error(item_exc, task_id)
                         terminal_task_ids.add(task_id)
                         failed = True
-                        continue
-                    # Only errors attributed to this input are local. A shared dependency
-                    # or output directory failure still aborts the remaining batch.
-                    if isinstance(exc, OSError) and _refers_to_input(exc, item["input"]):
-                        _emit_input_error(exc, task_id)
+                        fatal_failure = True
+                        task_failed = True
+                        category = classify_accelerator_exception(item_exc, poisoned=rocm_worker_poisoned())
+                        if category == "unrecoverable":
+                            aborted_error = (task_id, item_exc)
+                        elif category == "oom":
+                            clear_after_oom = True
+                    else:
+                        # Only errors attributed to this input are local. A shared dependency
+                        # or output directory failure still aborts the remaining batch.
+                        if isinstance(exc, OSError) and _refers_to_input(exc, item["input"]):
+                            _emit_input_error(exc, task_id)
+                            terminal_task_ids.add(task_id)
+                            failed = True
+                            task_failed = True
+                        elif classify_accelerator_exception(exc, poisoned=rocm_worker_poisoned()) == "oom":
+                            _emit_inference_error(exc, task_id)
+                            terminal_task_ids.add(task_id)
+                            failed = True
+                            fatal_failure = True
+                            task_failed = True
+                            clear_after_oom = True
+                        else:
+                            raise
+                if not task_failed:
+                    separate_failure = _recorded_separate_failure(separator)
+                    if separate_failure is not None:
+                        failure_exc, category, failure_detail = separate_failure
+                        separator._studio_separate_failure = None
+                        del separate_failure
+                        _emit_inference_error(failure_exc, task_id, detail=failure_detail)
                         terminal_task_ids.add(task_id)
                         failed = True
-                        continue
-                    raise
-                if Path(item["input"]).name not in {Path(name).name for name in success_files}:
-                    emit_error("INFERENCE_FAILED", getattr(separator, "_studio_track_failure", None) or
-                               f"Batch separation did not produce outputs for {Path(item['input']).name}", task_id=task_id)
-                    terminal_task_ids.add(task_id)
-                    failed = True
-                    continue
-                task_output = resolve_pymss_output_dir(output_root, success_files, item["input"], save_as_folder)
-                emit("task_stage", {"stage": "writing_output", "message": "Collecting outputs"}, task_id=task_id)
-                outputs = separator.studio_outputs()
-                emit("task_done", {
-                    "files": [output["path"] for output in outputs],
-                    "outputs": outputs,
-                    "outputDir": str(Path(task_output).resolve()),
-                    "outputRoot": output_root,
-                    "outputFormat": output_format,
-                }, task_id=task_id)
-                terminal_task_ids.add(task_id)
+                        task_failed = True
+                        if category == "unrecoverable":
+                            fatal_failure = True
+                            aborted_error = (task_id, failure_exc)
+                        elif category == "oom":
+                            fatal_failure = True
+                            clear_after_oom = True
+                        del failure_exc, failure_detail
+                    elif Path(item["input"]).name not in {Path(name).name for name in success_files}:
+                        emit_error("INFERENCE_FAILED", getattr(separator, "_studio_track_failure", None) or
+                                   f"Batch separation did not produce outputs for {Path(item['input']).name}", task_id=task_id)
+                        terminal_task_ids.add(task_id)
+                        failed = True
+                        task_failed = True
+                    else:
+                        task_output = resolve_pymss_output_dir(output_root, success_files, item["input"], save_as_folder)
+                        emit("task_stage", {"stage": "writing_output", "message": "Collecting outputs"}, task_id=task_id)
+                        outputs = separator.studio_outputs()
+                        emit("task_done", {
+                            "files": [output["path"] for output in outputs],
+                            "outputs": outputs,
+                            "outputDir": str(Path(task_output).resolve()),
+                            "outputRoot": output_root,
+                            "outputFormat": output_format,
+                        }, task_id=task_id)
+                        terminal_task_ids.add(task_id)
+            active_task_id = None
+            if aborted_error is not None:
+                break
+            if clear_after_oom:
+                gc.collect()
+                if not rocm_worker_poisoned():
+                    _empty_accelerator_cache()
+        if aborted_error is not None:
+            failed_task_id, cause = aborted_error
+            abort_detail = f"Batch aborted after unrecoverable accelerator failure in task {failed_task_id}: {cause}"
+            for item in batch_tasks:
+                remaining_task_id = str(item.get("taskId") or "")
+                if remaining_task_id and remaining_task_id not in terminal_task_ids:
+                    _emit_inference_error(cause, remaining_task_id, detail=abort_detail)
+                    terminal_task_ids.add(remaining_task_id)
         active_task_id = None
-        reuse = not failed
+        reuse = not fatal_failure and not rocm_worker_poisoned()
+        if reuse:
+            mark_request_reusable(True)
         return 1 if failed else 0
     except TaskCancelled as cancelled:
         if reader is not None:
@@ -1336,14 +1588,18 @@ def cmd_infer_batch(payload: dict[str, Any]) -> int:
             cancelled.device_work_finished = True
         raise
     except RocmWorkerAbort as aborted:
-        for item in batch_tasks:
-            if item["taskId"] not in terminal_task_ids:
-                _emit_inference_error(aborted.error, item["taskId"])
+        fatal_failure = True
+        _emit_batch_abort_errors(
+            batch_tasks, terminal_task_ids, active_task_id, aborted.error,
+            reason="unrecoverable ROCm failure",
+        )
         return 1
     except Exception as exc:
-        for item in batch_tasks:
-            if item["taskId"] not in terminal_task_ids:
-                _emit_inference_error(exc, item["taskId"])
+        fatal_failure = True
+        _emit_batch_abort_errors(
+            batch_tasks, terminal_task_ids, active_task_id, exc,
+            reason="batch failure",
+        )
         return 1
     finally:
         if reader is not None:
@@ -1351,6 +1607,44 @@ def cmd_infer_batch(payload: dict[str, Any]) -> int:
             reader.executor.shutdown(wait=True, cancel_futures=True)
         _release_separator(separator, reuse=reuse)
         cleanup.close()
+
+
+_PROGRESS_MIN_INTERVAL_SECONDS = 0.08
+
+
+def _is_progress_boundary(done: Any, total: Any) -> bool:
+    try:
+        done_val = float(done)
+        total_val = float(total)
+    except (TypeError, ValueError):
+        return False
+    return (
+        math.isfinite(done_val)
+        and math.isfinite(total_val)
+        and (done_val <= 0 or (total_val > 0 and done_val >= total_val))
+    )
+
+
+def _should_emit_progress(
+    progress: dict[str, Any],
+    previous: dict[str, Any] | None,
+    last_emit_at: float | None,
+    now: float,
+    *,
+    boundary: bool = False,
+) -> bool:
+    if previous is None or last_emit_at is None:
+        return True
+    if progress == previous:
+        return False
+    if boundary:
+        return True
+    for key in ("stage", "message", "unit", "stemBatchIndex", "stemBatchCount"):
+        if progress.get(key) != previous.get(key):
+            return True
+    if _is_progress_boundary(progress.get("done"), progress.get("total")):
+        return True
+    return (now - last_emit_at) >= _PROGRESS_MIN_INTERVAL_SECONDS
 
 
 def cmd_infer(payload: dict[str, Any]) -> int:
@@ -1362,15 +1656,19 @@ def cmd_infer(payload: dict[str, Any]) -> int:
     input_path = payload.get("input")
     output_dir = _normalize_output_dir(payload.get("output"))
     if not model_name:
+        mark_request_reusable(True)
         return emit_error("MODEL_NOT_FOUND", "Missing model name", task_id=task_id)
     if not input_path:
+        mark_request_reusable(True)
         return emit_error("INPUT_NOT_FOUND", "Missing input path", task_id=task_id)
     if not Path(input_path).exists():
+        mark_request_reusable(True)
         return emit_error("INPUT_NOT_FOUND", f"Input path does not exist: {input_path}", task_id=task_id)
     emit("task_stage", {"stage": "checking_device", "message": "Checking execution device"}, task_id=task_id)
     try:
         _resolve_separator_device(payload.get("device"), payload.get("deviceIds"))
     except Exception as exc:
+        mark_request_reusable(True)
         return emit_error("DEVICE_CONFIG_INVALID", str(exc), task_id=task_id)
 
     output_format = payload.get("outputFormat") or "wav"
@@ -1379,13 +1677,24 @@ def cmd_infer(payload: dict[str, Any]) -> int:
     task_output = resolve_pymss_output_dir(output_dir, [], input_path, save_as_folder)
 
     last_progress: dict[str, Any] | None = None
+    last_progress_at: float | None = None
 
     def emit_separation_progress(done: Any, total: Any, message: str | None = None) -> None:
-        nonlocal last_progress
+        nonlocal last_progress, last_progress_at
         progress = _separation_progress_payload(separator, done, total, message)
-        if progress is None or progress == last_progress:
+        if progress is None:
+            return
+        now = time.monotonic()
+        if not _should_emit_progress(
+            progress,
+            last_progress,
+            last_progress_at,
+            now,
+            boundary=_is_progress_boundary(done, total),
+        ):
             return
         last_progress = progress
+        last_progress_at = now
         emit("task_progress", progress, task_id=task_id)
 
     separator = None
@@ -1412,7 +1721,18 @@ def cmd_infer(payload: dict[str, Any]) -> int:
         emit("task_stage", {"stage": "separating", "message": "Separating"}, task_id=task_id)
         success_files = separator.process_folder(input_path, int(payload.get("inputIndex") or 1), _normalize_audio_tracks(payload.get("audioTracks")))
         assert_rocm_operation_succeeded()
+        separate_failure = _recorded_separate_failure(separator)
+        if separate_failure is not None:
+            failure_exc, category, failure_detail = separate_failure
+            separator._studio_separate_failure = None
+            reuse = category == "local" and not rocm_worker_poisoned()
+            if reuse:
+                mark_request_reusable(True)
+            return _emit_inference_error(failure_exc, task_id, detail=failure_detail)
         if Path(input_path).name not in {Path(name).name for name in success_files}:
+            reuse = not rocm_worker_poisoned()
+            if reuse:
+                mark_request_reusable(True)
             return emit_error("INFERENCE_FAILED", getattr(separator, "_studio_track_failure", None) or
                               f"Separation did not produce outputs for {Path(input_path).name}", task_id=task_id)
         emit("task_stage", {"stage": "writing_output", "message": "Collecting outputs"}, task_id=task_id)
@@ -1420,11 +1740,15 @@ def cmd_infer(payload: dict[str, Any]) -> int:
         outputs = separator.studio_outputs()
         emit("task_done", {"files": [output["path"] for output in outputs], "outputs": outputs, "outputDir": str(Path(task_output).resolve()), "outputRoot": output_dir, "outputFormat": output_format}, task_id=task_id)
         reuse = True
+        mark_request_reusable(True)
         return 0
     except RocmWorkerAbort as aborted:
         return _emit_inference_error(aborted.error, task_id)
     except Exception as exc:
         if isinstance(exc, OSError) and _refers_to_input(exc, input_path):
+            reuse = not rocm_worker_poisoned()
+            if reuse:
+                mark_request_reusable(True)
             return _emit_input_error(exc, task_id)
         return _emit_inference_error(exc, task_id)
     finally:

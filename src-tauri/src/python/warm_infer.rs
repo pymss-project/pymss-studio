@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::ffi::OsString;
 use std::io::Write;
 use std::process::{ChildStdin, Command, ExitStatus, Stdio};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
@@ -26,8 +26,8 @@ use super::{
     log_worker_parse_error, mark_task_terminal, native_fault_status, native_signal_failure,
     native_worker_failure,
     read_lossy_lines, registered_task_ids, runtime_idle_release_event, runtime_release_event,
-    take_cancelled_tasks, terminate_worker, worker_error_message, BackgroundTask, BACKGROUND_TASKS,
-    RUNTIME_ACCESS,
+    take_cancelled_tasks, terminate_worker, worker_error_message, worker_scratch, BackgroundTask,
+    RuntimeAccess, BACKGROUND_TASKS, RUNTIME_ACCESS,
 };
 
 #[derive(PartialEq, Eq)]
@@ -139,12 +139,21 @@ fn needs_idle_accelerator_lease(device: Option<&str>, managed_cpu: impl FnOnce()
     }
 }
 
-fn park_idle_session(app: &AppHandle, mut session: WarmSession, device: Option<&str>) {
+fn can_park_idle_session(access: &RuntimeAccess) -> bool {
+    !access.updating && access.installing_plugins == 0 && access.active_inferences == 1
+}
+
+fn park_idle_session(
+    app: &AppHandle,
+    mut session: WarmSession,
+    device: Option<&str>,
+    accelerator_resident: Option<bool>,
+) {
     let Ok(root) = crate::storage::runtime_envs_dir(app) else {
         return;
     };
     let mut idle = IDLE_SESSION.lock().unwrap_or_else(|err| err.into_inner());
-    if idle.is_some() || !RUNTIME_ACCESS.lock().is_ok_and(|access| access.users == 1) {
+    if idle.is_some() || !RUNTIME_ACCESS.lock().is_ok_and(|access| can_park_idle_session(&access)) {
         return;
     }
     // CLI inference shares this lock for its lifetime. If it is running,
@@ -155,13 +164,16 @@ fn park_idle_session(app: &AppHandle, mut session: WarmSession, device: Option<&
         .get(std::ffi::OsStr::new("PYMSS_STUDIO_BUNDLED_RUNTIME_ENVS_DIR"))
         .and_then(Option::as_deref)
         .map(std::path::Path::new);
-    if needs_idle_accelerator_lease(device, || {
-        crate::cli_access::managed_cpu_runtime(
-            std::path::Path::new(&session.identity.program),
-            &root,
-            bundled,
-        )
-    }) {
+    let requires_accelerator_lease = accelerator_resident.unwrap_or_else(|| {
+        needs_idle_accelerator_lease(device, || {
+            crate::cli_access::managed_cpu_runtime(
+                std::path::Path::new(&session.identity.program),
+                &root,
+                bundled,
+            )
+        })
+    });
+    if requires_accelerator_lease {
         let Ok(lease) = crate::cli_access::resource(&root, crate::cli_access::IDLE_MODEL, true) else {
             return;
         };
@@ -247,21 +259,30 @@ fn open_session(app: &AppHandle, operation_id: &str) -> AppResult<WarmSession> {
 pub(super) fn spawn_background(
     app: AppHandle,
     state: State<'_, AppState>,
+    command: &str,
     task_id: String,
     mut payload: Value,
     operation_id: String,
 ) -> AppResult<()> {
+    let command_name = command.to_string();
     let cancel_request = cancel_request_path(&operation_id);
     attach_cancel_request(&mut payload, &cancel_request)?;
     let application_access = acquire_application_operation()?;
-    let runtime_access = acquire_worker_runtime_access(&app, "infer", &payload)?;
+    let runtime_access = acquire_worker_runtime_access(&app, &command_name, &payload)?;
     let release_event = runtime_access
         .as_ref()
-        .and_then(|_| runtime_release_event("infer", &payload));
+        .and_then(|_| runtime_release_event(&command_name, &payload));
+    let scratch = worker_scratch(&command_name, &payload)?;
     let registered_ids = registered_task_ids(&task_id, &payload);
     let launch = Arc::new(tauri::async_runtime::Mutex::new(()));
     let launching = launch.try_lock().expect("new inference launch lock");
-    reserve_job(&state, &registered_ids, Arc::clone(&launch), cancel_request)?;
+    reserve_job(
+        &state,
+        &command_name,
+        &registered_ids,
+        Arc::clone(&launch),
+        cancel_request,
+    )?;
     let session = open_session(&app, &operation_id).and_then(|session| {
         session.set_stderr_tasks(&registered_ids);
         let mut tasks = state
@@ -288,9 +309,11 @@ pub(super) fn spawn_background(
         let outcome = collect_job(
             &mut session,
             &app,
+            &command_name,
             &task_id,
             &operation_id,
             &payload,
+            scratch.as_ref().map(|dir| dir.path()),
             &registered_ids,
             &mut terminal,
             &mut last_event,
@@ -301,7 +324,7 @@ pub(super) fn spawn_background(
             .into_iter()
             .filter(|id| !terminal.contains(id))
             .collect::<Vec<_>>();
-        let reusable = matches!(&outcome, Ok(0))
+        let reusable = matches!(&outcome, Ok((_, true, _)))
             && missing.is_empty()
             && cancelled.is_empty()
             && session.stderr_fault.load(Ordering::Acquire) == 0;
@@ -311,7 +334,14 @@ pub(super) fn spawn_background(
             if let Some(access) = runtime_access.as_ref() {
                 session.idle_lease = access.external.clone();
             }
-            park_idle_session(&app, session, payload.get("device").and_then(Value::as_str));
+            let idle_device = (command_name == "infer")
+                .then(|| payload.get("device").and_then(Value::as_str))
+                .flatten();
+            let accelerator_resident = match &outcome {
+                Ok((_, _, resident)) => *resident,
+                Err(_) => None,
+            };
+            park_idle_session(&app, session, idle_device, accelerator_resident);
         } else {
             let status = session.stop().ok();
             let _ = session.stderr_drained.recv_timeout(Duration::from_secs(1));
@@ -331,8 +361,8 @@ pub(super) fn spawn_background(
                     );
                 } else {
                     let message = match &outcome {
-                        Ok(0) => "Separation worker finished without a result".into(),
-                        Ok(code) => format!("Separation worker exited with code {code}"),
+                        Ok((0, _, _)) => "Separation worker finished without a result".into(),
+                        Ok((code, _, _)) => format!("Separation worker exited with code {code}"),
                         Err(error) => error.to_string(),
                     };
                     emit_task_error_to_all(&app, &missing, message);
@@ -340,6 +370,7 @@ pub(super) fn spawn_background(
             }
             drop(session);
         }
+        drop(scratch);
         drop(runtime_access);
         drop(application_access);
         if let Some(event) = last_event {
@@ -353,14 +384,14 @@ pub(super) fn spawn_background(
             "INFO",
             "worker.exit",
             vec![
-                ("command", "infer".into()),
+                ("command", command_name),
                 ("operationId", operation_id),
                 ("taskId", task_id),
                 ("cancelled", (!cancelled.is_empty()).to_string()),
                 (
                     "status",
                     outcome
-                        .map(|code| code.to_string())
+                        .map(|(code, _, _)| code.to_string())
                         .unwrap_or_else(|error| error.to_string()),
                 ),
                 ("durationMs", started_at.elapsed().as_millis().to_string()),
@@ -372,6 +403,7 @@ pub(super) fn spawn_background(
 
 fn reserve_job(
     state: &AppState,
+    command: &str,
     ids: &[String],
     launch: Arc<tauri::async_runtime::Mutex<()>>,
     cancel_request: PathBuf,
@@ -391,7 +423,7 @@ fn reserve_job(
         return Err(AppError::Worker(format!("task already exists: {id}")));
     }
     let record = Arc::new(BackgroundTask {
-        command: "infer".into(),
+        command: command.into(),
         runtime_tree: None,
         completion: None,
         inference_launch: Some(launch),
@@ -440,21 +472,26 @@ fn validate_request_event(envelope: &WorkerEnvelope, operation_id: &str) -> AppR
 fn collect_job(
     session: &mut WarmSession,
     app: &AppHandle,
+    command: &str,
     task_id: &str,
     operation_id: &str,
     payload: &Value,
+    scratch_dir: Option<&Path>,
     registered_ids: &[String],
     terminal: &mut HashSet<String>,
     last_event: &mut Option<WorkerEnvelope>,
-) -> AppResult<i64> {
+) -> AppResult<(i64, bool, Option<bool>)> {
     // Output written after the previous request finished belongs to no task of this request.
     while let Ok(stale) = session.lines.try_recv() {
         if !stale.trim().is_empty() {
             emit_batch_stderr(app, &[], stale);
         }
     }
-    let message =
-        serde_json::json!({ "requestId": operation_id, "command": "infer", "payload": payload });
+    let mut message =
+        serde_json::json!({ "requestId": operation_id, "command": command, "payload": payload });
+    if let Some(dir) = scratch_dir {
+        message["scratchDir"] = Value::String(dir.to_string_lossy().into_owned());
+    }
     writeln!(session.stdin, "{message}")?;
     session.stdin.flush()?;
     loop {
@@ -476,21 +513,31 @@ fn collect_job(
             }
             Err(error) => {
                 let record =
-                    log_worker_parse_error(app, "infer", Some(task_id), operation_id, &error, line.len());
+                    log_worker_parse_error(app, command, Some(task_id), operation_id, &error, line.len());
                 return Err(AppError::Worker(record.message));
             }
         };
         validate_request_event(&envelope, operation_id)?;
         if envelope.event_type == "command_finished" {
-            return envelope
+            let code = envelope
                 .payload
                 .get("code")
                 .and_then(Value::as_i64)
                 .ok_or_else(|| {
                     AppError::Worker("Separation worker returned an invalid exit code".into())
-                });
+                })?;
+            let reusable = envelope
+                .payload
+                .get("reusable")
+                .and_then(Value::as_bool)
+                .unwrap_or(code == 0);
+            let accelerator_resident = envelope
+                .payload
+                .get("acceleratorResident")
+                .and_then(Value::as_bool);
+            return Ok((code, reusable, accelerator_resident));
         }
-        if is_background_terminal_event("infer", &envelope.event_type) {
+        if is_background_terminal_event(command, &envelope.event_type) {
             if let Some(id) = envelope
                 .task_id
                 .as_ref()
@@ -502,12 +549,12 @@ fn collect_job(
         }
         log_worker_event_with_scope(
             app,
-            "infer",
+            command,
             &mut envelope,
             Some(operation_id),
             Some(task_id),
         );
-        if is_background_terminal_event("infer", &envelope.event_type)
+        if is_background_terminal_event(command, &envelope.event_type)
             && terminal.len() == registered_ids.len()
             && last_event.is_none()
         {
@@ -569,13 +616,21 @@ mod tests {
         ];
         let launch = Arc::new(tauri::async_runtime::Mutex::new(()));
         let starting = launch.try_lock().unwrap();
-        reserve_job(&state, &ids, Arc::clone(&launch), std::path::PathBuf::from("cancel-root")).unwrap();
+        reserve_job(
+            &state,
+            "infer",
+            &ids,
+            Arc::clone(&launch),
+            std::path::PathBuf::from("cancel-root"),
+        )
+        .unwrap();
         assert!(state.tasks.lock().unwrap().is_empty());
         let member_launch = background_inference_launch(&ids[1]).unwrap();
         assert!(Arc::ptr_eq(&member_launch, &launch));
         assert!(member_launch.try_lock().is_err());
         assert!(reserve_job(
             &state,
+            "infer",
             &ids[1..],
             Arc::new(tauri::async_runtime::Mutex::new(())),
             std::path::PathBuf::from("cancel-member"),
@@ -603,5 +658,30 @@ mod tests {
                 panic!("explicit accelerator must not probe managed cpu runtime")
             }));
         }
+    }
+
+    #[test]
+    fn idle_session_can_park_while_readonly_queries_are_running() {
+        let access = std::sync::Mutex::new(super::RuntimeAccess::default());
+        let infer = crate::python::worker::acquire_runtime_access(&access, "infer").unwrap();
+        let metadata = crate::python::worker::acquire_runtime_access(&access, "audio_metadata").unwrap();
+        {
+            let state = access.lock().unwrap();
+            assert_eq!(state.users, 2);
+            assert_eq!(state.active_inferences, 1);
+            assert!(super::can_park_idle_session(&state));
+        }
+        let concurrent_workflow =
+            crate::python::worker::acquire_runtime_access(&access, "infer_workflow").unwrap();
+        {
+            let state = access.lock().unwrap();
+            assert_eq!(state.active_inferences, 2);
+            assert!(!super::can_park_idle_session(&state));
+        }
+        drop(concurrent_workflow);
+        assert!(super::can_park_idle_session(&access.lock().unwrap()));
+        drop(metadata);
+        drop(infer);
+        assert_eq!(access.lock().unwrap().active_inferences, 0);
     }
 }

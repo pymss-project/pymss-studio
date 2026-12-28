@@ -220,6 +220,7 @@ pub(crate) fn terminate_background_worker(task_id: &str, child: &mut Child) -> A
 // GPU probes are also exclusive: model inference would compete for memory and skew diagnostics.
 static RUNTIME_ACCESS: Mutex<RuntimeAccess> = Mutex::new(RuntimeAccess {
     users: 0,
+    active_inferences: 0,
     updating: false,
     installing_plugins: 0,
     recovery_required: false,
@@ -230,6 +231,7 @@ static RUNTIME_ACCESS: Mutex<RuntimeAccess> = Mutex::new(RuntimeAccess {
 // importing modules from the old bundle while its directory is being replaced.
 static APPLICATION_ACCESS: Mutex<RuntimeAccess> = Mutex::new(RuntimeAccess {
     users: 0,
+    active_inferences: 0,
     updating: false,
     installing_plugins: 0,
     recovery_required: false,
@@ -272,6 +274,7 @@ pub(crate) fn acquire_plugin_source_update() -> AppResult<impl Drop> {
 #[derive(Default)]
 struct RuntimeAccess {
     users: usize,
+    active_inferences: usize,
     updating: bool,
     installing_plugins: usize,
     recovery_required: bool,
@@ -298,6 +301,7 @@ struct RuntimeAccessGuard<'a> {
     access: &'a Mutex<RuntimeAccess>,
     updating: bool,
     installing_plugins: bool,
+    inference: bool,
 }
 
 impl Drop for RuntimeAccessGuard<'_> {
@@ -309,6 +313,9 @@ impl Drop for RuntimeAccessGuard<'_> {
                 access.updating = false;
             } else {
                 access.users -= 1;
+                if self.inference {
+                    access.active_inferences -= 1;
+                }
             }
         }
     }
@@ -365,6 +372,7 @@ fn acquire_runtime_access<'a>(
 ) -> AppResult<Option<RuntimeAccessGuard<'a>>> {
     let installing_plugins = command == "install_plugin";
     let updating = matches!(command, "update_runtime_core" | "manage_plugin" | "manage_optional_package" | "activate_runtime" | "delete_runtime" | "install_runtime" | "rollback_runtime" | "recover_runtime" | "runtime_gpu_probe" | "install_external_runtime" | "remove_external_runtime");
+    let inference = !installing_plugins && !updating && matches!(command, "infer" | "infer_workflow" | "run_operation");
     if !updating && matches!(command, "health" | "network_diagnostics" | "plugin_source_info" | "runtime_core_versions") {
         return Ok(None);
     }
@@ -392,8 +400,11 @@ fn acquire_runtime_access<'a>(
         state.updating = true;
     } else {
         state.users += 1;
+        if inference {
+            state.active_inferences += 1;
+        }
     }
-    Ok(Some(RuntimeAccessGuard { access, updating, installing_plugins, #[cfg(any(windows, target_os = "macos", target_os = "linux"))] external: Vec::new() }))
+    Ok(Some(RuntimeAccessGuard { access, updating, installing_plugins, inference, #[cfg(any(windows, target_os = "macos", target_os = "linux"))] external: Vec::new() }))
 }
 
 fn worker_scratch(command: &str, payload: &Value) -> std::io::Result<Option<tempfile::TempDir>> {
@@ -483,7 +494,7 @@ fn acquire_worker_runtime_access(app: &AppHandle, command: &str, payload: &Value
     // The idle inference process holds a shared runtime lease, so it must stop before this
     // process takes the exclusive one.
     if guard.as_ref().is_some_and(|guard| guard.updating || guard.installing_plugins)
-        || matches!(command, "infer_workflow" | "run_operation")
+        || command == "run_operation"
     {
         warm_infer::retire_idle_session()?;
     }
@@ -1822,8 +1833,8 @@ fn spawn_worker_background_inner(
     mut payload: Value,
     operation_id: String,
 ) -> AppResult<()> {
-    if command == "infer" {
-        return warm_infer::spawn_background(app, state, task_id, payload, operation_id);
+    if matches!(command, "infer" | "infer_workflow") {
+        return warm_infer::spawn_background(app, state, command, task_id, payload, operation_id);
     }
     let mut application_access = Some(acquire_application_operation()?);
     let mut runtime_access = acquire_worker_runtime_access(&app, command, &payload)?;
@@ -1865,10 +1876,6 @@ fn spawn_worker_background_inner(
                 .map(PathBuf::from)
         })
         .flatten();
-    let cancel_request = (command == "infer_workflow").then(|| cancel_request_path(&operation_id));
-    if let Some(request) = &cancel_request {
-        attach_cancel_request(&mut payload, request)?;
-    }
     let payload_file = make_payload_file(command, Some(&task_id), payload)?;
     let mut cmd = match build_worker_command(&app, command, Some(&payload_file), Some(&task_id), &operation_id) {
         Ok(command) => command,
@@ -1954,7 +1961,7 @@ fn spawn_worker_background_inner(
         .then(|| Arc::new(RuntimeMaintenanceCompletion::default()));
     let task = Arc::new(BackgroundTask {
         command: command_name.clone(), runtime_tree: runtime_tree.clone(), completion: maintenance_completion.clone(),
-        inference_launch: None, cancel_request,
+        inference_launch: None, cancel_request: None,
     });
     for id in &registered_task_ids {
         background_registry.insert(id.clone(), task.clone());

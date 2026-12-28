@@ -2972,3 +2972,54 @@ test('a workflow batch can start file timing from its first execution event', as
   })
   assert.equal(item.durationMs, 4500)
 })
+
+test('execution_started resets workflow node states and execution order on OOM retry without dropping logs', async () => {
+  const { task } = await resumeRestoredQueue(queuedBatch('graph', 1))
+  const item = task.getTaskById('graph-0')
+  task.handleWorkerEvent({
+    type: 'workflow_execution',
+    taskId: item.id,
+    payload: { version: 1, event: 'execution_started', overallFraction: 0 },
+  })
+  task.handleWorkerEvent({
+    type: 'workflow_execution',
+    taskId: item.id,
+    payload: { version: 1, event: 'node_started', nodeId: '1', nodeProgress: 0, overallFraction: 0.1, message: 'Load' },
+  })
+  task.handleWorkerEvent({
+    type: 'workflow_execution',
+    taskId: item.id,
+    payload: { version: 1, event: 'node_completed', nodeId: '1', nodeProgress: 1, overallFraction: 0.3, message: 'Load' },
+  })
+  task.handleWorkerEvent({
+    type: 'workflow_execution',
+    taskId: item.id,
+    payload: { version: 1, event: 'node_failed', nodeId: '2', nodeProgress: 0.2, overallFraction: 0.4, message: 'CUDA out of memory' },
+  })
+  task.handleWorkerEvent({
+    type: 'workflow_execution',
+    taskId: item.id,
+    payload: { version: 1, event: 'execution_failed', nodeId: '2', overallFraction: 0.4, message: 'CUDA out of memory' },
+  })
+  assert.equal(item.nodeStates['2'].status, 'failed')
+  assert.deepEqual(item.nodeExecutionOrder, ['1', '2'])
+  assert.ok(item.nodeLogs['2']?.length > 0)
+
+  // Retry begins with a fresh execution_started: stale failed nodes and order reset, logs remain.
+  task.handleWorkerEvent({
+    type: 'workflow_execution',
+    taskId: item.id,
+    payload: { version: 1, event: 'execution_started', overallFraction: 0 },
+  })
+  assert.deepEqual(item.nodeStates, {})
+  assert.deepEqual(item.nodeExecutionOrder, [])
+  assert.equal(item.currentNodeId, undefined)
+  assert.ok(item.nodeLogs['2']?.length > 0)
+
+  task.handleWorkerEvent({
+    type: 'workflow_execution',
+    taskId: item.id,
+    payload: { version: 1, event: 'node_started', nodeId: '1', nodeProgress: 0, overallFraction: 0.1, message: 'Load' },
+  })
+  assert.deepEqual(item.nodeExecutionOrder, ['1'])
+})

@@ -1951,6 +1951,11 @@ export const useTaskStore = defineStore('task', () => {
       const message = typeof payload.message === 'string' ? payload.message : ''
       const fraction = typeof payload.overallFraction === 'number' && Number.isFinite(payload.overallFraction)
         ? clamp(payload.overallFraction, 0, 1) : undefined
+      if (executionEvent === 'execution_started') {
+        task.nodeStates = {}
+        task.nodeExecutionOrder = []
+        task.currentNodeId = undefined
+      }
       task.status = 'separating'
       markTaskStarted(task, workerEventTime(event.timestamp))
       task.stageLabel = STAGE_META.separating.label
