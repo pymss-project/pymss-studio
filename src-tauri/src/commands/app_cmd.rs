@@ -3328,7 +3328,26 @@ fn is_media_file(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
-fn collect_audio_files(dir: &Path, results: &mut Vec<String>, warnings: &mut Vec<String>) {
+const MAX_SCAN_DIR_DEPTH: usize = 64;
+
+fn collect_matching_files<F>(
+    dir: &Path,
+    matcher: &F,
+    results: &mut Vec<String>,
+    warnings: &mut Vec<String>,
+    visited: &mut std::collections::HashSet<PathBuf>,
+    depth: usize,
+) where
+    F: Fn(&Path) -> bool,
+{
+    if depth >= MAX_SCAN_DIR_DEPTH {
+        warnings.push(format!("{}: maximum directory depth exceeded", dir.display()));
+        return;
+    }
+    let visit_key = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    if !visited.insert(visit_key) {
+        return;
+    }
     let entries = match std::fs::read_dir(dir) {
         Ok(entries) => entries,
         Err(error) => {
@@ -3340,9 +3359,14 @@ fn collect_audio_files(dir: &Path, results: &mut Vec<String>, warnings: &mut Vec
         match entry {
             Ok(entry) => {
                 let path = entry.path();
-                if path.is_dir() {
-                    collect_audio_files(&path, results, warnings);
-                } else if path.is_file() && is_audio_file(&path) {
+                let is_dir = match entry.file_type() {
+                    Ok(file_type) if file_type.is_symlink() => path.is_dir(),
+                    Ok(file_type) => file_type.is_dir(),
+                    Err(_) => path.is_dir(),
+                };
+                if is_dir {
+                    collect_matching_files(&path, matcher, results, warnings, visited, depth + 1);
+                } else if path.is_file() && matcher(&path) {
                     results.push(path.to_string_lossy().to_string());
                 }
             }
@@ -3351,27 +3375,9 @@ fn collect_audio_files(dir: &Path, results: &mut Vec<String>, warnings: &mut Vec
     }
 }
 
-fn collect_media_files(dir: &Path, results: &mut Vec<String>, warnings: &mut Vec<String>) {
-    let entries = match std::fs::read_dir(dir) {
-        Ok(entries) => entries,
-        Err(error) => {
-            warnings.push(format!("{}: {}", dir.display(), error));
-            return;
-        }
-    };
-    for entry in entries {
-        match entry {
-            Ok(entry) => {
-                let path = entry.path();
-                if path.is_dir() {
-                    collect_media_files(&path, results, warnings);
-                } else if path.is_file() && is_media_file(&path) {
-                    results.push(path.to_string_lossy().to_string());
-                }
-            }
-            Err(error) => warnings.push(format!("{}: {}", dir.display(), error)),
-        }
-    }
+fn collect_audio_files(dir: &Path, results: &mut Vec<String>, warnings: &mut Vec<String>) {
+    let mut visited = std::collections::HashSet::new();
+    collect_matching_files(dir, &is_audio_file, results, warnings, &mut visited, 0);
 }
 
 fn collect_audio_files_shallow(dir: &Path, results: &mut Vec<String>, warnings: &mut Vec<String>) {
@@ -3406,39 +3412,14 @@ fn stable_dedup(paths: Vec<String>) -> Vec<String> {
     deduped
 }
 
-#[tauri::command]
-pub async fn scan_audio_paths(paths: Vec<String>) -> AppResult<ScanAudioPathsResult> {
-    let mut files = Vec::new();
-    let mut warnings = Vec::new();
-    for raw in paths {
-        let target = Path::new(&raw);
-        if target.is_file() {
-            if is_audio_file(target) {
-                files.push(target.to_string_lossy().to_string());
-            } else {
-                warnings.push(format!("unsupported file: {}", target.display()));
-            }
-        } else if target.is_dir() {
-            collect_audio_files(target, &mut files, &mut warnings);
-        } else {
-            warnings.push(format!("path not found: {}", raw));
-        }
-    }
-    files.sort();
-    files.dedup();
-    Ok(ScanAudioPathsResult { files, warnings })
-}
-
-#[tauri::command]
-pub async fn scan_audio_paths_with_options(
+fn scan_audio_paths_sync(
     paths: Vec<String>,
-    recursive: Option<bool>,
-    sort_files: Option<bool>,
-) -> AppResult<ScanAudioPathsResult> {
-    let recursive = recursive.unwrap_or(true);
-    let sort_files = sort_files.unwrap_or(true);
+    recursive: bool,
+    sort_files: bool,
+) -> ScanAudioPathsResult {
     let mut files = Vec::new();
     let mut warnings = Vec::new();
+    let mut visited = std::collections::HashSet::new();
     for raw in paths {
         let target = Path::new(&raw);
         if target.is_file() {
@@ -3449,7 +3430,7 @@ pub async fn scan_audio_paths_with_options(
             }
         } else if target.is_dir() {
             if recursive {
-                collect_audio_files(target, &mut files, &mut warnings);
+                collect_matching_files(target, &is_audio_file, &mut files, &mut warnings, &mut visited, 0);
             } else {
                 collect_audio_files_shallow(target, &mut files, &mut warnings);
             }
@@ -3463,13 +3444,13 @@ pub async fn scan_audio_paths_with_options(
     } else {
         files = stable_dedup(files);
     }
-    Ok(ScanAudioPathsResult { files, warnings })
+    ScanAudioPathsResult { files, warnings }
 }
 
-#[tauri::command]
-pub async fn scan_media_paths(paths: Vec<String>) -> AppResult<ScanAudioPathsResult> {
+fn scan_media_paths_sync(paths: Vec<String>) -> ScanAudioPathsResult {
     let mut files = Vec::new();
     let mut warnings = Vec::new();
+    let mut visited = std::collections::HashSet::new();
     for raw in paths {
         let target = Path::new(&raw);
         if target.is_file() {
@@ -3479,14 +3460,41 @@ pub async fn scan_media_paths(paths: Vec<String>) -> AppResult<ScanAudioPathsRes
                 warnings.push(format!("unsupported file: {}", target.display()));
             }
         } else if target.is_dir() {
-            collect_media_files(target, &mut files, &mut warnings);
+            collect_matching_files(target, &is_media_file, &mut files, &mut warnings, &mut visited, 0);
         } else {
             warnings.push(format!("path not found: {}", raw));
         }
     }
     files.sort();
     files.dedup();
-    Ok(ScanAudioPathsResult { files, warnings })
+    ScanAudioPathsResult { files, warnings }
+}
+
+#[tauri::command]
+pub async fn scan_audio_paths(paths: Vec<String>) -> AppResult<ScanAudioPathsResult> {
+    tauri::async_runtime::spawn_blocking(move || scan_audio_paths_sync(paths, true, true))
+        .await
+        .map_err(|error| AppError::Worker(format!("Failed to scan audio paths: {error}")))
+}
+
+#[tauri::command]
+pub async fn scan_audio_paths_with_options(
+    paths: Vec<String>,
+    recursive: Option<bool>,
+    sort_files: Option<bool>,
+) -> AppResult<ScanAudioPathsResult> {
+    let recursive = recursive.unwrap_or(true);
+    let sort_files = sort_files.unwrap_or(true);
+    tauri::async_runtime::spawn_blocking(move || scan_audio_paths_sync(paths, recursive, sort_files))
+        .await
+        .map_err(|error| AppError::Worker(format!("Failed to scan audio paths: {error}")))
+}
+
+#[tauri::command]
+pub async fn scan_media_paths(paths: Vec<String>) -> AppResult<ScanAudioPathsResult> {
+    tauri::async_runtime::spawn_blocking(move || scan_media_paths_sync(paths))
+        .await
+        .map_err(|error| AppError::Worker(format!("Failed to scan media paths: {error}")))
 }
 
 #[tauri::command]
@@ -4683,5 +4691,37 @@ mod tests {
             Some(&tracker),
         );
         assert_eq!(remaining, vec!["still-running".to_string()]);
+    }
+
+    #[test]
+    fn recursive_media_scan_enforces_depth_limit_and_skips_revisited_directories() {
+        let root = tempfile::tempdir().unwrap();
+        let nested = root.path().join("a").join("b");
+        fs::create_dir_all(&nested).unwrap();
+        let song = nested.join("track.wav");
+        fs::write(&song, b"audio").unwrap();
+
+        let mut files = Vec::new();
+        let mut warnings = Vec::new();
+        let mut visited = std::collections::HashSet::new();
+        // Pre-seeding canonical root simulates a symlink cycle pointing back to an ancestor.
+        visited.insert(fs::canonicalize(root.path()).unwrap());
+        collect_matching_files(root.path(), &is_media_file, &mut files, &mut warnings, &mut visited, 0);
+        assert!(files.is_empty());
+        assert!(warnings.is_empty());
+
+        // Starting at MAX_SCAN_DIR_DEPTH stops recursion cleanly with a warning.
+        visited.clear();
+        collect_matching_files(root.path(), &is_media_file, &mut files, &mut warnings, &mut visited, MAX_SCAN_DIR_DEPTH);
+        assert!(files.is_empty());
+        assert!(warnings.iter().any(|w| w.contains("maximum directory depth exceeded")));
+
+        // Normal scan finds the file once even if the same directory is passed twice.
+        let result = scan_media_paths_sync(vec![
+            root.path().to_string_lossy().into_owned(),
+            nested.to_string_lossy().into_owned(),
+        ]);
+        assert_eq!(result.files.len(), 1);
+        assert!(result.files[0].ends_with("track.wav"));
     }
 }

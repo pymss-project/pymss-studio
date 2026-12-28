@@ -726,6 +726,28 @@ class AudioTrackProbeTests(unittest.TestCase):
         self.assertFalse(metadata["audioTrackSelectionSupported"])
         self.assertEqual(metadata["audioTracks"], [])
 
+    def test_large_batch_probe_runs_concurrently_and_preserves_order(self) -> None:
+        import threading
+        from worker_audio import _audio_tracks_by_path
+
+        barrier = threading.Barrier(2, timeout=2.0)
+        paths = [f"video-{i}.mkv" for i in range(6)]
+
+        def probe(path: str):
+            if path in {"video-0.mkv", "video-1.mkv"}:
+                barrier.wait()
+            if path == "video-3.mkv":
+                raise RuntimeError("corrupt header")
+            return [{"index": 1, "language": "eng", "title": path, "channels": 2, "sampleRate": 48000}]
+
+        with mock.patch.dict(sys.modules, {"pymss": SimpleNamespace(list_audio_tracks=probe)}):
+            result = _audio_tracks_by_path(paths)
+        self.assertTrue(result["audioTrackSelectionSupported"])
+        self.assertEqual(list(result["audioTracksByPath"].keys()), paths)
+        self.assertEqual(result["audioTracksByPath"]["video-3.mkv"], [])
+        self.assertEqual(result["audioTrackErrorsByPath"], {"video-3.mkv": "corrupt header"})
+        self.assertEqual(result["audioTracksByPath"]["video-5.mkv"][0]["title"], "video-5.mkv")
+
 
 if __name__ == "__main__":
     unittest.main()

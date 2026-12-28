@@ -10,6 +10,7 @@ import tempfile
 import time
 import traceback
 from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
 from fractions import Fraction
 from pathlib import Path
 from typing import Any
@@ -113,6 +114,9 @@ def _publish_export_path(temporary: Path, path: Path) -> Path:
     raise FileExistsError(f"Failed to publish a unique export filename: {path}")
 
 
+_AUDIO_TRACK_PROBE_WORKERS = 4
+
+
 def _audio_tracks_by_path(paths: list[Any]) -> dict[str, Any]:
     """Expose the active kernel's audio-track API without loading inference models."""
     result: dict[str, Any] = {
@@ -125,15 +129,27 @@ def _audio_tracks_by_path(paths: list[Any]) -> dict[str, Any]:
     except ImportError:
         return result
     result["audioTrackSelectionSupported"] = True
-    for value in dict.fromkeys(str(path) for path in paths):
+    unique_paths = list(dict.fromkeys(str(path) for path in paths))
+
+    def _probe_one(value: str) -> tuple[str, list[Any], str | None]:
         try:
             tracks = list_audio_tracks(value)
             if not tracks:
                 raise ValueError("No audio stream found")
-            result["audioTracksByPath"][value] = tracks
+            return value, tracks, None
         except Exception as exc:
-            result["audioTracksByPath"][value] = []
-            result["audioTrackErrorsByPath"][value] = str(exc)
+            return value, [], str(exc)
+
+    if len(unique_paths) < 4:
+        probed = [_probe_one(value) for value in unique_paths]
+    else:
+        workers = min(_AUDIO_TRACK_PROBE_WORKERS, len(unique_paths))
+        with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="pymss-tracks") as pool:
+            probed = list(pool.map(_probe_one, unique_paths))
+    for value, tracks, error in probed:
+        result["audioTracksByPath"][value] = tracks
+        if error is not None:
+            result["audioTrackErrorsByPath"][value] = error
     return result
 
 
