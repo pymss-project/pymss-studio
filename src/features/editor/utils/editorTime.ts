@@ -71,3 +71,54 @@ export function parseTimecode(input: string): number | null {
   if (values.length > 1 && values[values.length - 1] >= 60) return null
   return values.reduce((total, value) => total * 60 + value, 0)
 }
+
+/**
+ * 将标尺拖拽时的指针横坐标转换为时间（秒）。
+ * 拖拽期间若提供视口左右边界，则指针越过可见轨道区时钳制在边缘，配合自动滚动平滑拖移。
+ */
+export function resolveRulerScrubTime(options: {
+  clientX: number
+  rulerLeft: number
+  pixelsPerSecond: number
+  duration: number
+  viewportLeft?: number
+  viewportRight?: number
+}): number {
+  const { clientX, rulerLeft, pixelsPerSecond, duration, viewportLeft, viewportRight } = options
+  if (!(duration > 0) || !(pixelsPerSecond > 0)) return 0
+  let effectiveX = clientX
+  if (typeof viewportLeft === 'number' && typeof viewportRight === 'number' && viewportRight > viewportLeft) {
+    effectiveX = Math.max(viewportLeft, Math.min(viewportRight, clientX))
+  }
+  return Math.max(0, Math.min(duration, (effectiveX - rulerLeft) / pixelsPerSecond))
+}
+
+/** 返回标尺拖拽边缘自动滚动的归一化速率（[-1, 1]）；指针越出边界时保持全速滚动。 */
+export function rulerEdgeScrollRate(clientX: number, left: number, right: number, zonePx = 40): number {
+  if (right <= left) return 0
+  if (clientX <= left) return -1
+  if (clientX >= right) return 1
+  const zone = Math.min(zonePx, (right - left) / 2)
+  if (zone <= 0) return 0
+  return (Math.max(0, zone - (right - clientX)) - Math.max(0, zone - (clientX - left))) / zone
+}
+
+/** 按住 Shift 拖动标尺时吸附到最近的边界目标。 */
+export function snapRulerTime(
+  time: number,
+  targets: readonly number[],
+  toleranceSeconds: number,
+): { time: number; snapTime: number | null } {
+  if (!(toleranceSeconds > 0)) return { time, snapTime: null }
+  let best: number | null = null
+  let bestDistance = toleranceSeconds
+  for (const target of targets) {
+    if (!Number.isFinite(target)) continue
+    const distance = Math.abs(target - time)
+    if (distance <= bestDistance) {
+      bestDistance = distance
+      best = target
+    }
+  }
+  return best === null ? { time, snapTime: null } : { time: best, snapTime: best }
+}

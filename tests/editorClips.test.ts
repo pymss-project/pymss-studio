@@ -2,6 +2,8 @@ import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
 import {
   adjacentClipEdge,
+  allTracksMoveBounds,
+  clampTrackMove,
   clipIsActive,
   clipMediaTime,
   clipTrimBounds,
@@ -43,6 +45,33 @@ const track: EditorTrack = {
 }
 
 describe('editor clip timeline helpers', () => {
+  it('limits group movement to the nearest locked edges on the same track', () => {
+    const sources = new Map([[source.id, source]])
+    const [clip] = clipsForTrack(track, sources)
+    const mixed = { ...track, clips: [
+      { ...clip, id: 'right', start: 12, locked: true },
+      { ...clip, start: 6 },
+      { ...clip, id: 'left', start: 1, locked: true },
+    ] }
+    const other = { ...track, id: 'other', clips: [{ ...clip, id: 'other-clip', start: 8, locked: true }] }
+    const bounds = allTracksMoveBounds([mixed, other], sources)
+    assert.deepEqual(bounds, { min: -1, max: 2 })
+    assert.equal(clampTrackMove(-20, bounds), -1)
+    assert.equal(clampTrackMove(30, bounds), 2)
+    assert.equal(clampTrackMove(0.25, bounds), 0.25)
+    assert.deepEqual(allTracksMoveBounds([other], sources), { min: 0, max: 0 })
+    assert.deepEqual(allTracksMoveBounds([track], sources), { min: 0, max: Infinity })
+  })
+
+  it('allows overlapping clips to move away from a locked neighbor without crossing it', () => {
+    const sources = new Map([[source.id, source]])
+    const [clip] = clipsForTrack(track, sources)
+    const fixed = { ...clip, id: 'fixed', start: 5, locked: true }
+    const bounds = (start: number) => allTracksMoveBounds([{ ...track, clips: [fixed, { ...clip, start }] }], sources)
+    assert.deepEqual(bounds(3), { min: -3, max: 0 })
+    assert.deepEqual(bounds(7), { min: 0, max: Infinity })
+  })
+
   it('migrates a legacy single-source track into a full-length clip', () => {
     const clips = clipsForTrack(track, new Map([[source.id, source]]))
     assert.equal(clips.length, 1)

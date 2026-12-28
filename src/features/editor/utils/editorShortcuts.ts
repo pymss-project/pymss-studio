@@ -12,6 +12,7 @@ export type EditorShortcutHandlers = {
   save: () => void
   toHome: () => void
   seek: (deltaSeconds: number) => void
+  selectAllTracks: () => void
   toggleMute: () => void
   toggleSolo: () => void
   canUseTimeline: () => boolean
@@ -65,6 +66,7 @@ export const EDITOR_SHORTCUT_GROUPS: EditorShortcutGroup[] = [
   {
     title: 'editor.shortcuts.groupTracks',
     shortcuts: [
+      { command: 'selectAllTracks', label: 'editor.shortcuts.selectAllTracks', chords: [{ key: 'a', mod: true }] },
       { command: 'toggleMute', label: 'editor.shortcuts.toggleMute', chords: [{ key: 'm' }] },
       { command: 'toggleSolo', label: 'editor.shortcuts.toggleSolo', chords: [{ key: 'r' }] },
     ],
@@ -122,13 +124,18 @@ export function createEditorKeydownHandler(handlers: EditorShortcutHandlers) {
       return
     }
     if (event.altKey || event.shiftKey) return
+    const key = event.key.toLowerCase()
+    if (event.ctrlKey !== event.metaKey && key === 'a') {
+      event.preventDefault()
+      if (!event.repeat) handlers.selectAllTracks()
+      return
+    }
     if (event.ctrlKey !== event.metaKey && (event.key === 'ArrowLeft' || event.key === 'ArrowRight')) {
       event.preventDefault()
       handlers.seekClipEdge(event.key === 'ArrowLeft' ? -1 : 1)
       return
     }
     if (event.ctrlKey || event.metaKey) return
-    const key = event.key.toLowerCase()
     if (key !== 'v' && key !== 'c' && key !== 's') return
     event.preventDefault()
     if (event.repeat) return

@@ -1152,6 +1152,7 @@
       "seekForwardLong": "前进 5 秒",
       "previousClipEdge": "跳到上一个片段边界",
       "nextClipEdge": "跳到下一个片段边界",
+      "selectAllTracks": "全选音轨",
       "toggleMute": "切换所选音轨静音",
       "toggleSolo": "切换所选音轨独奏",
       "toggleAssets": "显示或隐藏资产库",

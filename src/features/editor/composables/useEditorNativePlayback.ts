@@ -45,6 +45,7 @@ export function useEditorNativePlayback(
   let timer: ReturnType<typeof setTimeout> | null = null
   let anchor: TransportAnchor | null = null
   let frame: number | null = null
+  let scrubbing = false
 
   function clearPoll() {
     if (timer) clearTimeout(timer)
@@ -207,6 +208,7 @@ export function useEditorNativePlayback(
   }
 
   async function play(position = playback.currentTime, handoff?: PlaybackHandoff) {
+    scrubbing = false
     const project = editor.session
     if (!project || disposed) return false
     const serial = ++generation
@@ -250,6 +252,7 @@ export function useEditorNativePlayback(
   }
 
   async function pause(reset = false) {
+    scrubbing = false
     const preservePosition = playback.recordingProjectId !== null
       && playback.recordingProjectId === (activeProjectId || editor.session?.id)
     if (disposed) {
@@ -296,7 +299,51 @@ export function useEditorNativePlayback(
     }
   }
 
+  function beginScrub(position: number) {
+    const project = editor.session
+    if (!project || disposed) return
+    scrubbing = true
+    const serial = ++generation
+    stopPoll()
+    if (playback.intent === 'play') {
+      playback.setLevel(0)
+      playback.setMasterLevel([0, 0])
+      playback.clearTrackLevels()
+      if (activeProjectId === project.id) {
+        const id = playback.requestId
+        const current = () => !disposed && scrubbing && serial === generation && editor.session === project && playback.requestId === id
+        void retryAfterDialog(current, async () => {
+          const result = await pluginHostRequest<PluginHostStatus>({ op: 'pause', projectId: project.id })
+          if (result.error) throw new Error(result.error)
+        }).catch(cause => {
+          if (!current()) return
+          scrubbing = false
+          fail(id, cause)
+        })
+      }
+    }
+    playback.setCurrentTime(position)
+  }
+
+  function updateScrub(position: number) {
+    if (!scrubbing || disposed) return
+    playback.setCurrentTime(position)
+  }
+
+  function endScrub(position: number) {
+    if (!scrubbing) return
+    scrubbing = false
+    if (disposed) return
+    if (playback.intent === 'play') {
+      playback.setCurrentTime(position)
+      void play(position)
+      return
+    }
+    seek(position)
+  }
+
   function seek(position: number) {
+    scrubbing = false
     const project = editor.session
     if (!project) return
     const playing = playback.intent === 'play'
@@ -373,6 +420,7 @@ export function useEditorNativePlayback(
   })
   watch(() => editor.session, (project, oldProject) => {
     if (project?.id === oldProject?.id) return
+    scrubbing = false
     generation += 1
     stopPoll()
     playingProjectId.value = null
@@ -406,5 +454,5 @@ export function useEditorNativePlayback(
     activeProjectId = null
   })
 
-  return { required, loadingPlugins, preloadingPlugins, play, pause, seek }
+  return { required, loadingPlugins, preloadingPlugins, play, pause, seek, beginScrub, updateScrub, endScrub }
 }

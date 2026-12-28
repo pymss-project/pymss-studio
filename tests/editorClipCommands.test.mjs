@@ -1221,6 +1221,39 @@ test('splits a targeted clip independently of the current selection', t => {
   assert.deepEqual(editor.session.tracks[1].clips, [target])
 })
 
+test('moving all tracks preserves overlapping clips and commits one bounded undo step', t => {
+  const { editor, clip } = environment(t)
+  const [first, second] = editor.session.tracks
+  first.clips.push({ ...clip, id: 'overlap', start: 4, muted: true, color: '#123456' })
+  second.clips.push({ ...clip, id: 'fixed', start: 11, locked: true })
+  const original = editor.session.tracks.map(track => track.clips.map(item => ({ ...item })))
+  const moved = original.map(clips => clips.map(item => item.locked ? item : { ...item, start: item.start + 3 }))
+  const current = () => editor.session.tracks.map(track => track.clips)
+  editor.moveAllTracks(0)
+  assert.equal(editor.canUndo, false)
+  editor.moveAllTracks(30)
+  assert.deepEqual(current(), moved)
+  editor.moveAllTracks(1)
+  editor.undo()
+  assert.deepEqual(current(), original)
+  assert.equal(editor.canUndo, false)
+  editor.redo()
+  assert.deepEqual(current(), moved)
+})
+
+test('moving a legacy track materializes its source clip only when movement is possible', t => {
+  const { editor } = environment(t)
+  const [first, second] = editor.session.tracks
+  delete first.clips
+  editor.moveAllTracks(-10)
+  assert.equal(editor.canUndo, false)
+  assert.equal(first.clips, undefined)
+  editor.moveAllTracks(2)
+  assert.equal(first.clips[0].start, 2)
+  assert.equal(first.clips[0].duration, 12)
+  assert.equal(second.clips[0].start, 4)
+})
+
 test('moves and copies clips across tracks with overwrite and undo', t => {
   const { editor, clip } = environment(t)
   const [origin, destination] = editor.session.tracks

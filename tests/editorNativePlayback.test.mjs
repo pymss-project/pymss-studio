@@ -17,6 +17,7 @@ after(() => vite.close())
 
 globalThis.window = { __TAURI_INTERNALS__: {}, matchMedia: () => ({ matches: false }), addEventListener() {}, removeEventListener() {} }
 Object.defineProperty(globalThis, 'navigator', { value: { language: 'en' }, configurable: true })
+const { useEditorPlayback } = await vite.ssrLoadModule('/src/features/editor/composables/useEditorPlayback.ts')
 const { useEditorNativePlayback } = await vite.ssrLoadModule('/src/features/editor/composables/useEditorNativePlayback.ts')
 const { useEditorPlaybackStore } = await vite.ssrLoadModule('/src/features/editor/stores/editorPlayback.ts')
 const { useEditorStore } = await vite.ssrLoadModule('/src/features/editor/stores/editor.ts')
@@ -35,7 +36,7 @@ async function waitFor(condition) {
   assert.ok(condition(), 'Expected transport transition did not occur')
 }
 
-function setup(t, modalOp, deferredError, tempoOnly = false) {
+function setup(t, modalOp, deferredError, tempoOnly = false, scrollEl = null) {
   const calls = []
   const playRequests = []
   const received = []
@@ -69,7 +70,7 @@ function setup(t, modalOp, deferredError, tempoOnly = false) {
     return execute(request)
   }
   const editor = reactive({
-    session: project,
+    session: project, duration: 60, pixelsPerSecond: 100, missingSourcesInUse: () => [],
     async releasePluginSession() {
       if (!await unloadPendingPluginLoad(project.id)) {
         await unloadPluginSession(project.id, { discardUnsaved: true })
@@ -81,7 +82,9 @@ function setup(t, modalOp, deferredError, tempoOnly = false) {
   const playback = useEditorPlaybackStore(pinia)
   const app = renderer.createApp({
     setup() {
-      native = useEditorNativePlayback(editor, () => {}, () => tempoOnly ? 0.75 : 1, () => tempoOnly)
+      native = scrollEl
+        ? useEditorPlayback({ editor, scrollEl })
+        : useEditorNativePlayback(editor, () => {}, () => tempoOnly ? 0.75 : 1, () => tempoOnly)
       return () => null
     },
   })
@@ -481,3 +484,143 @@ test('reopening a project while its preload is released keeps the new session', 
   assert.deepEqual(ops.filter(op => !op.startsWith('status')), ['load:one', 'unload:one', 'load:one'])
   second.app.unmount()
 })
+
+test('ruler scrubbing updates playhead without IPC spam and resumes playback on release', async t => {
+  const { native, playback, received, playRequests } = setup(t)
+  assert.equal(await native.play(1), true)
+  const initialPlayCount = playRequests.length
+
+  native.beginScrub(4)
+  assert.equal(playback.intent, 'play')
+  assert.equal(playback.currentTime, 4)
+  const callsAfterBegin = received.length
+
+  native.updateScrub(8)
+  native.updateScrub(12.5)
+  assert.equal(playback.currentTime, 12.5)
+  assert.equal(received.length, callsAfterBegin, 'Dragging the ruler must not emit host IPC on every move')
+
+  native.endScrub(15)
+  await waitFor(() => playRequests.length === initialPlayCount + 1 && playback.status === 'playing')
+  assert.equal(playRequests.at(-1).position, 15)
+  assert.equal(playback.currentTime, 15)
+
+  assert.equal(await native.pause(), true)
+  const seeksBefore = received.filter(op => op === 'seek').length
+  native.beginScrub(3)
+  native.updateScrub(6)
+  native.updateScrub(9)
+  assert.equal(playback.currentTime, 9)
+  assert.equal(received.filter(op => op === 'seek').length, seeksBefore)
+  native.endScrub(9)
+  await waitFor(() => received.filter(op => op === 'seek').length === seeksBefore + 1)
+  assert.equal(playback.status, 'paused')
+  assert.equal(playback.currentTime, 9)
+})
+
+function mockAnimationFrames(t) {
+  const frames = new Map()
+  let id = 0
+  globalThis.requestAnimationFrame = callback => { frames.set(++id, callback); return id }
+  globalThis.cancelAnimationFrame = handle => frames.delete(handle)
+  t.after(() => {
+    delete globalThis.requestAnimationFrame
+    delete globalThis.cancelAnimationFrame
+  })
+  return frames
+}
+
+test('native ruler scrubbing cancels a pending timeline page turn', async t => {
+  const viewport = { scrollLeft: 0, clientWidth: 1000, scrollWidth: 6000 }
+  const { native, playRequests } = setup(t, null, null, false, { value: viewport })
+  const frames = mockAnimationFrames(t)
+  assert.equal(await native.requestPlay(9.7), true)
+  assert.equal(frames.size, 2, 'Both playhead and page turn should have scheduled a frame')
+  native.beginScrub(2)
+  for (const callback of [...frames.values()]) callback()
+  assert.equal(viewport.scrollLeft, 0)
+  native.endScrub((200 + viewport.scrollLeft) / 100)
+  await waitFor(() => playRequests.length === 2)
+  assert.equal(playRequests.at(-1).position, 2)
+})
+
+test('scrubbing during a plugin handoff starts native playback only at the release position', async t => {
+  const { native: transport, editor, calls, playRequests, playback, dismiss } = setup(t, 'monitor', null, true, { value: null })
+  mockAnimationFrames(t)
+  assert.equal(await transport.requestPlay(1), true)
+  editor.session.pluginChain.push(slot('first'))
+  await waitFor(() => calls.includes('monitor'))
+  transport.beginScrub(4)
+  transport.updateScrub(7)
+  dismiss()
+  await delay(250)
+  assert.equal(playRequests.length, 0)
+  transport.updateScrub(9)
+  assert.equal(playback.currentTime, 9)
+  transport.endScrub(12)
+  await waitFor(() => playRequests.length === 1 && playback.status === 'playing')
+  assert.equal(playRequests[0].position, 12)
+  assert.equal(playback.currentTime, 12)
+})
+
+async function scrubDuringPluginUpdate(t) {
+  const fixture = setup(t, 'update')
+  const { native, editor, calls } = fixture
+  assert.equal(await native.play(1), true)
+  editor.session.pluginChain.push(slot('second'))
+  await waitFor(() => calls.includes('update'))
+  native.beginScrub(4)
+  await waitFor(() => calls.includes('pause'))
+  return fixture
+}
+
+test('a held ruler scrub pauses native playback after the plugin dialog closes', async t => {
+  const { native, playback, received, dismiss } = await scrubDuringPluginUpdate(t)
+  native.updateScrub(7)
+  dismiss()
+  await waitFor(() => received.includes('pause'))
+  assert.equal(playback.currentTime, 7)
+  assert.equal(playback.intent, 'play')
+})
+
+test('releasing the ruler cancels a pending native scrub pause', async t => {
+  const { native, received, playRequests, dismiss } = await scrubDuringPluginUpdate(t)
+  native.endScrub(9)
+  dismiss()
+  await waitFor(() => playRequests.length === 2)
+  await delay(250)
+  assert.equal(playRequests.at(-1).position, 9)
+  assert.ok(!received.includes('pause'))
+})
+
+test('closing the project cancels a pending native scrub pause', async t => {
+  const { editor, calls, received, dismiss } = await scrubDuringPluginUpdate(t)
+  editor.session = null
+  dismiss()
+  await waitFor(() => received.includes('unload'))
+  await delay(250)
+  assert.equal(calls.filter(op => op === 'pause').length, 1)
+})
+
+for (const failure of ['IPC', 'status']) {
+  test(`a failed native scrub pause reports the ${failure} error`, async t => {
+    const { native, playback, calls, playRequests } = setup(t)
+    assert.equal(await native.play(1), true)
+    const invoke = window.__TAURI_INTERNALS__.invoke
+    window.__TAURI_INTERNALS__.invoke = async (command, args) => {
+      if (args?.request?.op !== 'pause') return invoke(command, args)
+      if (failure === 'IPC') throw new Error('Audio host unavailable')
+      return { error: 'Audio host unavailable' }
+    }
+    native.beginScrub(4)
+    await waitFor(() => playback.status === 'error')
+    native.updateScrub(7)
+    native.endScrub(9)
+    await delay(0)
+    assert.equal(playback.status, 'error')
+    assert.match(playback.error, /Audio host unavailable/)
+    assert.equal(playback.currentTime, 4)
+    assert.ok(!calls.includes('seek'))
+    assert.equal(playRequests.length, 1)
+  })
+}

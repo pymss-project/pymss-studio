@@ -194,6 +194,9 @@ const {
   requestPause: playbackRequestPause,
   toggleTransport,
   seek: playbackSeek,
+  beginScrub: playbackBeginScrub,
+  updateScrub: playbackUpdateScrub,
+  endScrub: playbackEndScrub,
   followPlayhead: playbackFollowPlayhead,
 } = playback
 const {
@@ -395,8 +398,21 @@ function setMasterLimiter(patch: Partial<EditorMasterLimiter>) {
 }
 
 const timelineTool = ref<EditorTimelineTool>('selection')
+const allTracksSelected = ref(false)
 const snappingEnabled = ref(true)
 const clipEdges = computed(() => timelineClipEdges(session.value?.tracks ?? [], editor.sourceMap))
+
+function selectAllTracks() {
+  if (recordingBusy.value || !session.value?.tracks.length) return
+  timelineTool.value = 'selection'
+  editor.selectTrack(null, false)
+  allTracksSelected.value = true
+  mixerRef.value?.focusTimeline()
+}
+
+watch([() => session.value?.id, () => session.value?.tracks.length, () => editor.selectedTrackId, timelineTool, recordingBusy], () => {
+  allTracksSelected.value = false
+}, { flush: 'sync' })
 
 function toggleSnapping() {
   snappingEnabled.value = !snappingEnabled.value
@@ -602,6 +618,21 @@ function seekTimeline(time: number) {
   playbackSeek(time)
 }
 
+function beginScrubTimeline(time: number) {
+  if (isRecording.value) return
+  playbackBeginScrub(time)
+}
+
+function updateScrubTimeline(time: number) {
+  if (isRecording.value) return
+  playbackUpdateScrub(time)
+}
+
+function endScrubTimeline(time: number) {
+  if (isRecording.value) return
+  playbackEndScrub(time)
+}
+
 function seekBy(delta: number) {
   playbackSeek(Math.max(0, playbackCurrentTime.value + delta))
 }
@@ -687,7 +718,11 @@ useEditorShortcuts({
   interceptKeydown: event => mixerRef.value?.interceptKeydown(event) ?? false,
   canUseTimeline: () => Boolean(session.value) && !editor.loading && !showExportDialog.value,
   togglePlay: togglePlayback,
-  stop: stopPlayback,
+  stop: () => {
+    if (allTracksSelected.value) allTracksSelected.value = false
+    else stopPlayback()
+  },
+  selectAllTracks,
   undo: undoEditor,
   redo: redoEditor,
   zoomIn,
@@ -848,6 +883,7 @@ watch(
             :source-map="editor.sourceMap"
             :selected-track-id="editor.selectedTrackId"
             :selected-clip-id="editor.selectedClipId"
+            :all-tracks-selected="allTracksSelected"
             :current-time="playbackCurrentTime"
             :duration="displayedTimelineDuration"
             :pixels-per-second="editor.pixelsPerSecond"
@@ -870,6 +906,9 @@ watch(
             @toggle-mute="(id) => toggleTrackFlag(id, 'muted')"
             @toggle-solo="(id) => toggleTrackFlag(id, 'solo')"
             @seek="seekTimeline"
+            @begin-scrub="beginScrubTimeline"
+            @update-scrub="updateScrubTimeline"
+            @end-scrub="endScrubTimeline"
             @remove-track="removeTrack"
             @clip-command="runClipCommand"
             @import-tracks="importAudioFiles(true)"
@@ -880,6 +919,7 @@ watch(
             @add-empty-track="editor.addEmptyTrack()"
             @split-at="splitAtPointer"
             @drop-clip="dropClip"
+            @move-all-tracks="editor.moveAllTracks"
             @set-clip-locked="setClipLocked"
             @set-clip-muted="setClipMuted"
             @reveal-track="revealTrackSource"

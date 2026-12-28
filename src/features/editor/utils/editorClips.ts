@@ -49,6 +49,36 @@ export function timelineDuration(tracks: EditorTrack[], sourceMap: Map<string, E
   return duration
 }
 
+export function allTracksMoveBounds(tracks: EditorTrack[], sourceMap: Map<string, EditorSource>) {
+  let min = -Infinity
+  let max = Infinity
+  for (const track of tracks) {
+    const clips = clipsForTrack(track, sourceMap)
+    const ordered = clips.some(clip => clip.locked)
+      ? [...clips].sort((a, b) => a.start - b.start)
+      : clips
+    // Only the furthest preceding edge of each group can constrain the other group.
+    let lockedEnd = 0
+    let movingEnd = -Infinity
+    for (const clip of ordered) {
+      const end = clip.start + clip.duration
+      if (clip.locked) {
+        max = Math.min(max, Math.max(0, clip.start - movingEnd))
+        lockedEnd = Math.max(lockedEnd, end)
+      } else {
+        min = Math.max(min, Math.min(0, lockedEnd - clip.start))
+        movingEnd = Math.max(movingEnd, end)
+      }
+    }
+  }
+  if (min === -Infinity) return { min: 0, max: 0 }
+  return { min: min > -TIMELINE_EPSILON ? 0 : min, max: max < TIMELINE_EPSILON ? 0 : max }
+}
+
+export function clampTrackMove(delta: number, bounds: { min: number; max: number }) {
+  return Math.max(bounds.min, Math.min(bounds.max, delta))
+}
+
 export function coversClipStarts(tracks: EditorTrack[], sourceId: string, duration: number) {
   return !tracks.some(track => track.clips?.some(clip =>
     clip.assetId === sourceId && duration - clip.offset <= TIMELINE_EPSILON,

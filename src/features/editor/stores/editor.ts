@@ -11,6 +11,8 @@ import { convertFileSrc, invoke } from '@tauri-apps/api/core'
 import { listen, type UnlistenFn } from '@tauri-apps/api/event'
 import i18n, { getCurrentLocale } from '@/i18n'
 import {
+  allTracksMoveBounds,
+  clampTrackMove,
   clipColor,
   clipsForTrack,
   coversClipStarts,
@@ -2234,6 +2236,24 @@ export const useEditorStore = defineStore('editor', () => {
     scheduleSave()
   }
 
+  function moveAllTracks(delta: number) {
+    if (!session.value || interactionDepth.value || !Number.isFinite(delta)) return
+    const { tracks } = session.value
+    const sources = sourceMap.value
+    const shift = clampTrackMove(delta, allTracksMoveBounds(tracks, sources))
+    if (!shift) return
+
+    pushHistory()
+    for (const track of tracks) {
+      const clips = clipsForTrack(track, sources)
+      for (const clip of clips) {
+        if (!clip.locked) clip.start += shift
+      }
+      if (!track.clips?.length && clips.length) track.clips = clips
+    }
+    scheduleSave()
+  }
+
   function dropClip(drop: EditorClipDrop) {
     if (!session.value || interactionDepth.value || !Number.isFinite(drop.start) || drop.start < 0) return
     const origin = session.value.tracks.find((track) => track.id === drop.fromTrackId)
@@ -2809,6 +2829,7 @@ export const useEditorStore = defineStore('editor', () => {
     copySelectedClip,
     cutSelectedClip,
     deleteSelectedClip,
+    moveAllTracks,
     dropClip,
     pasteClipAt,
     splitClipAt,

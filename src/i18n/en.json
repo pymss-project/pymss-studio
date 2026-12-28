@@ -1152,6 +1152,7 @@
       "seekForwardLong": "Forward 5 seconds",
       "previousClipEdge": "Go to previous clip edge",
       "nextClipEdge": "Go to next clip edge",
+      "selectAllTracks": "Select all tracks",
       "toggleMute": "Mute or unmute selected track",
       "toggleSolo": "Solo or unsolo selected track",
       "toggleAssets": "Show or hide asset library",

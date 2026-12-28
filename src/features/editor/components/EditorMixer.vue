@@ -9,8 +9,17 @@ import EditorWaveform from './EditorWaveform.vue'
 import EditorLevelMeter from './EditorLevelMeter.vue'
 import { formatLevel, formatVolumeDb } from '../utils/editorMeter'
 import { editorClipShortcutLabel, type EditorClipCommand } from '../utils/editorClipShortcuts'
-import { formatTime, formatTimecode } from '../utils/editorTime'
 import {
+  formatTime,
+  formatTimecode,
+  resolveRulerScrubTime,
+  rulerEdgeScrollRate,
+  snapRulerTime,
+} from '../utils/editorTime'
+import { baseTrackHeight, fitTrackScale as resolveFitTrackScale } from '../utils/editorTrackHeight'
+import {
+  allTracksMoveBounds,
+  clampTrackMove,
   clipColor,
   clipTrimBounds,
   clipsForTrack as resolveTrackClips,
@@ -29,6 +38,7 @@ const props = defineProps<{
   sourceMap: Map<string, EditorSource>
   selectedTrackId: string | null
   selectedClipId: string | null
+  allTracksSelected: boolean
   currentTime: number
   duration: number
   pixelsPerSecond: number
@@ -54,6 +64,9 @@ const emit = defineEmits<{
   toggleMute: [trackId: string]
   toggleSolo: [trackId: string]
   seek: [time: number]
+  beginScrub: [time: number]
+  updateScrub: [time: number]
+  endScrub: [time: number]
   removeTrack: [trackId: string]
   clipCommand: [command: EditorClipCommand]
   setClipLocked: [trackId: string, clipId: string, locked: boolean]
@@ -66,6 +79,7 @@ const emit = defineEmits<{
   renameTrack: [trackId: string, name: string, commit?: boolean]
   splitAt: [payload: { trackId: string; clipId: string; time: number }]
   dropClip: [drop: EditorClipDrop]
+  moveAllTracks: [delta: number]
   revealTrack: [trackId: string]
   showInspector: []
   zoomAt: [payload: { direction?: 'in' | 'out'; anchorRatio: number; deltaY?: number }]
@@ -94,13 +108,12 @@ const EDGE_SCROLL_ZONE_PX = 40
 const EDGE_SCROLL_SPEED_PX = 750
 const CLIP_LABEL_HEIGHT = 15
 const RULER_HEIGHT = 34
-// Rows without a stored height share the view, each growing to at most this height.
-const MAX_FIT_ROW_HEIGHT = 160
 const MAX_TRACK_SCALE = 4
 const TRACK_SCALE_STEP = 1.25
 const TRACK_HEIGHT_NUDGE = 10
 const WHEEL_RESIZE_SETTLE_MS = 400
 const scrollEl = ref<HTMLElement | null>(null)
+const rulerTrackEl = ref<HTMLElement | null>(null)
 const scrollViewportWidth = ref(0)
 const scrollViewportHeight = ref(0)
 let trackResize: { trackId: string; startY: number; startHeight: number } | null = null
@@ -132,9 +145,10 @@ watch(
   { immediate: true },
 )
 
+const groupMoveDelta = ref(0)
 const laneWidth = computed(() => {
   const viewportLaneWidth = Math.max(0, scrollViewportWidth.value - headerWidth.value)
-  const contentWidth = props.duration > 0 ? props.duration * props.pixelsPerSecond : 0
+  const contentWidth = (props.duration + Math.max(0, groupMoveDelta.value)) * props.pixelsPerSecond
   // Always fill at least the visible lane area so the track/timeline reaches the
   // inspector edge instead of being cut off where the audio content ends.
   // Rounding keeps a fitted lane from overflowing the viewport by a fraction of a pixel.
@@ -146,6 +160,7 @@ function laneMarkerLeft(time: number, markerWidth: number) {
   return headerWidth.value + Math.min(Math.max(0, time * props.pixelsPerSecond), laneWidth.value - markerWidth)
 }
 const playheadLeft = computed(() => laneMarkerLeft(props.currentTime, 2))
+const playheadTrackLeft = computed(() => Math.max(0, playheadLeft.value - headerWidth.value))
 const hasSolo = computed(() => props.tracks.some((track) => track.solo))
 const dropTargetTrackId = ref<string | null>(null)
 const fallbackDropSourceId = ref<string | null>(null)
@@ -176,6 +191,7 @@ type ClipEditState = {
   duration: number
   sourceDuration: number
   trimBounds?: ClipTrimBounds
+  groupBounds?: ReturnType<typeof allTracksMoveBounds>
   snapTargets: number[]
   begun: boolean
 }
@@ -320,16 +336,12 @@ function trackChannels(track: EditorTrack) {
 }
 
 function baseRowHeight(track: EditorTrack) {
-  return trackChannels(track) >= 2 ? 70 : 50
+  return baseTrackHeight(trackChannels(track))
 }
 
-const fitTrackScale = computed(() => {
-  const total = props.tracks.reduce((sum, track) => sum + baseRowHeight(track), 0)
-  const available = scrollViewportHeight.value - RULER_HEIGHT - props.tracks.length
-  if (!total || available <= 0) return 1
-  const tallestBase = Math.max(...props.tracks.map(baseRowHeight))
-  return Math.max(1, Math.min(available / total, MAX_FIT_ROW_HEIGHT / tallestBase))
-})
+const fitTrackScale = computed(() => (
+  resolveFitTrackScale(props.tracks.map(trackChannels), scrollViewportHeight.value, RULER_HEIGHT)
+))
 const tracksFitView = computed(() => props.tracks.every(track => track.height === undefined))
 const trackHeightsAtMinimum = computed(() => props.tracks.every(track => rowHeight(track) <= baseRowHeight(track)))
 const trackHeightsAtMaximum = computed(() => props.tracks.every(track => rowHeight(track) >= baseRowHeight(track) * MAX_TRACK_SCALE))
@@ -410,7 +422,7 @@ function clipWaveWidth(clip: EditorClip) {
   return Math.max(1, Math.ceil(clip.duration * props.pixelsPerSecond))
 }
 
-function clipStyle(clip: EditorClip, start = clip.start) {
+function clipStyle(clip: EditorClip, start = clip.start + (clip.locked ? 0 : groupMoveDelta.value)) {
   return {
     width: `${Math.max(1, Math.min(laneWidth.value, clip.duration * props.pixelsPerSecond))}px`,
     transform: `translateX(${Math.max(0, start * props.pixelsPerSecond)}px)`,
@@ -432,7 +444,9 @@ function beginClipPointer(event: PointerEvent, track: EditorTrack, clip: EditorC
   event.stopPropagation()
   if (clipEditState) return
   focusTimeline()
-  emit('selectClip', { trackId: track.id, clipId: clip.id })
+  // Wait for the drag threshold before collapsing an all-track selection to a click.
+  const groupMove = props.allTracksSelected && mode === 'move' && !event.altKey && !clip.locked
+  if (!groupMove) emit('selectClip', { trackId: track.id, clipId: clip.id })
   if (props.editingDisabled) return
 
   if (props.timelineTool === 'razor') {
@@ -463,7 +477,9 @@ function beginClipPointer(event: PointerEvent, track: EditorTrack, clip: EditorC
     duration: clip.duration,
     sourceDuration: Math.max(0, Number(sourceForClip(clip)?.duration || 0)),
     trimBounds: mode === 'move' ? undefined : clipTrimBounds(clip, clipsForTrack(track)),
-    snapTargets: [props.currentTime, ...timelineClipEdges(props.tracks, props.sourceMap, copy ? undefined : clip.id)],
+    groupBounds: groupMove ? allTracksMoveBounds(props.tracks, props.sourceMap) : undefined,
+    snapTargets: groupMove ? [0, props.currentTime]
+      : [props.currentTime, ...timelineClipEdges(props.tracks, props.sourceMap, copy ? undefined : clip.id)],
     begun: false,
   }
   activeClipEditId.value = clip.id
@@ -504,6 +520,7 @@ function beginFadeDrag(event: PointerEvent, track: EditorTrack, clip: EditorClip
   focusTimeline()
   emit('selectClip', { trackId: track.id, clipId: clip.id })
   if (props.editingDisabled || clip.locked) return
+  finishWheelResize()
   const target = event.currentTarget as HTMLElement
   target.setPointerCapture(event.pointerId)
   fadeDrag = {
@@ -618,20 +635,29 @@ function clipDropAt(event: PointerEvent, active: ClipEditState): EditorClipDrop 
   }
 }
 
+function groupMoveAt(event: PointerEvent, active: ClipEditState) {
+  const { start = active.start } = timingAtPointer(event, active)
+  const delta = start - active.start
+  const allowed = clampTrackMove(delta, active.groupBounds!)
+  if (allowed !== delta) clipSnapTime.value = null
+  return allowed
+}
+
 async function handleClipPointerMove(event: PointerEvent) {
   const active = clipEditState
   if (!active || event.pointerId !== active.pointerId) return
   const deltaPx = event.clientX - active.clientX
   const starting = !active.begun
   if (starting) {
-    const distance = active.mode === 'move' ? Math.hypot(deltaPx, event.clientY - active.clientY) : Math.abs(deltaPx)
+    const distance = active.mode === 'move' && !active.groupBounds
+      ? Math.hypot(deltaPx, event.clientY - active.clientY) : Math.abs(deltaPx)
     if (distance < 3) return
     active.begun = true
   }
   if (!active.canEdit) return
-  const startedMove = starting && active.mode === 'move'
+  const startedMove = starting && active.mode === 'move' && !active.groupBounds
   if (startedMove) clipMoveActive.value = true
-  else if (starting) emit('beginClipEdit')
+  else if (starting && active.mode !== 'move') emit('beginClipEdit')
   latestClipPointer = event
   if (startedMove) {
     await nextTick()
@@ -645,6 +671,10 @@ async function handleClipPointerMove(event: PointerEvent) {
 }
 
 function updateClipPreview(event: PointerEvent, active: ClipEditState) {
+  if (active.groupBounds) {
+    groupMoveDelta.value = groupMoveAt(event, active)
+    return
+  }
   if (active.mode === 'move') {
     const drop = clipDropAt(event, active)
     const track = props.tracks.find(item => item.id === drop?.toTrackId)
@@ -694,7 +724,7 @@ function scrollAtClipPointer(now: number) {
 
   const speed = EDGE_SCROLL_SPEED_PX * Math.min(now - lastClipScrollTime, 50) / 1000
   const dx = edgeScrollRate(pointer.clientX, left, right)
-  const dy = active.mode === 'move' ? edgeScrollRate(pointer.clientY, bounds.top, bottom) : 0
+  const dy = active.mode === 'move' && !active.groupBounds ? edgeScrollRate(pointer.clientY, bounds.top, bottom) : 0
   const previousX = element.scrollLeft
   const previousY = element.scrollTop
   if (dx) element.scrollLeft += Math.sign(dx) * Math.max(1, Math.round(Math.abs(dx) * speed))
@@ -725,6 +755,7 @@ function clearClipPointer(cancelled: boolean) {
     active.captureTarget.releasePointerCapture(active.pointerId)
   }
   activeClipEditId.value = null
+  groupMoveDelta.value = 0
   clipMoveActive.value = false
   clipDropPreview.value = null
   clipSnapTime.value = null
@@ -735,6 +766,15 @@ function finishClipPointer(event: PointerEvent) {
   const active = clipEditState
   if (!active || event.pointerId !== active.pointerId) return
   const canCommit = event.type === 'pointerup' && !props.editingDisabled
+  // Moves use a separate history entry and cannot commit inside a pending resize.
+  if (canCommit && active.mode === 'move') finishWheelResize()
+  if (active.groupBounds) {
+    const delta = canCommit && active.begun ? groupMoveAt(event, active) : 0
+    clearClipPointer(!canCommit)
+    if (delta) emit('moveAllTracks', delta)
+    else if (canCommit && !active.begun) emit('selectClip', { trackId: active.trackId, clipId: active.clip.id })
+    return
+  }
   const drop = canCommit && clipMoveActive.value ? clipDropAt(event, active) : null
   clearClipPointer(!canCommit)
   if (drop) emit('dropClip', drop)
@@ -746,7 +786,7 @@ function trackLevel(trackId: string) {
 
 function rowClass(track: EditorTrack) {
   return {
-    'track-row--selected': track.id === props.selectedTrackId,
+    'track-row--selected': props.allTracksSelected || track.id === props.selectedTrackId,
     'track-row--dimmed': track.muted || (hasSolo.value && !track.solo),
     'track-row--offline': sourceMissing(track),
     'track-row--stereo': trackChannels(track) >= 2,
@@ -791,12 +831,150 @@ function trackMetaLabel(track: EditorTrack) {
   return `${sourceFor(track)?.channels || 0}ch`
 }
 
-function seekFromEvent(event: MouseEvent) {
+type RulerScrubState = {
+  pointerId: number
+  captureTarget: HTMLElement
+  clientX: number
+  shiftKey: boolean
+  initialTime: number
+  currentTime: number
+  snapTargets: number[]
+}
+let rulerScrubState: RulerScrubState | null = null
+const rulerScrubbing = ref(false)
+let rulerScrollFrame: number | null = null
+let lastRulerScrollTime = 0
+
+function rulerTimeFromPointer(event: Pick<PointerEvent, 'clientX' | 'shiftKey'>, clampToViewport: boolean, snapTargets: readonly number[]) {
+  const trackEl = rulerTrackEl.value
+  const scroll = scrollEl.value
+  if (!trackEl || props.duration <= 0 || props.pixelsPerSecond <= 0) return { time: 0, snapTime: null }
+  const rect = trackEl.getBoundingClientRect()
+  const scrollBounds = clampToViewport && scroll ? scroll.getBoundingClientRect() : null
+  const raw = resolveRulerScrubTime({
+    clientX: event.clientX,
+    rulerLeft: rect.left,
+    pixelsPerSecond: props.pixelsPerSecond,
+    duration: props.duration,
+    viewportLeft: scrollBounds ? scrollBounds.left + headerWidth.value : undefined,
+    viewportRight: scrollBounds && scroll ? scrollBounds.left + scroll.clientWidth : undefined,
+  })
+  if (event.shiftKey && props.snappingEnabled) {
+    return snapRulerTime(raw, snapTargets, SNAP_DISTANCE_PX / props.pixelsPerSecond)
+  }
+  return { time: raw, snapTime: null }
+}
+
+function beginRulerScrub(event: PointerEvent) {
+  if (event.button !== 0) return
   focusTimeline()
-  const element = event.currentTarget as HTMLElement
-  const rect = element.getBoundingClientRect()
-  const x = event.clientX - rect.left + element.scrollLeft
-  emit('seek', Math.max(0, Math.min(props.duration, x / props.pixelsPerSecond)))
+  if (props.editingDisabled || props.duration <= 0 || rulerScrubState) return
+  event.preventDefault()
+  const captureTarget = event.currentTarget as HTMLElement
+  captureTarget.setPointerCapture(event.pointerId)
+  const snapTargets = [0, props.duration, ...timelineClipEdges(props.tracks, props.sourceMap)]
+  const resolved = rulerTimeFromPointer(event, false, snapTargets)
+  rulerScrubState = {
+    pointerId: event.pointerId,
+    captureTarget,
+    clientX: event.clientX,
+    shiftKey: event.shiftKey,
+    initialTime: props.currentTime,
+    currentTime: resolved.time,
+    snapTargets,
+  }
+  rulerScrubbing.value = true
+  clipSnapTime.value = resolved.snapTime
+  emit('beginScrub', resolved.time)
+  window.addEventListener('keydown', handleRulerShift)
+  window.addEventListener('keyup', handleRulerShift)
+  window.addEventListener('pointermove', handleRulerPointerMove)
+  window.addEventListener('pointerup', finishRulerScrub)
+  window.addEventListener('pointercancel', cancelRulerScrub)
+  window.addEventListener('blur', finishRulerScrubFromBlur)
+}
+
+function updateRulerPreview(active: RulerScrubState) {
+  const resolved = rulerTimeFromPointer(active, true, active.snapTargets)
+  active.currentTime = resolved.time
+  clipSnapTime.value = resolved.snapTime
+  emit('updateScrub', resolved.time)
+}
+
+function handleRulerShift(event: KeyboardEvent) {
+  const active = rulerScrubState
+  if (!active || event.key !== 'Shift' || active.shiftKey === event.shiftKey) return
+  active.shiftKey = event.shiftKey
+  updateRulerPreview(active)
+}
+
+function handleRulerPointerMove(event: PointerEvent) {
+  const active = rulerScrubState
+  if (!active || event.pointerId !== active.pointerId) return
+  active.clientX = event.clientX
+  active.shiftKey = event.shiftKey
+  updateRulerPreview(active)
+  if (rulerScrollFrame === null) {
+    lastRulerScrollTime = performance.now()
+    rulerScrollFrame = requestAnimationFrame(scrollAtRulerPointer)
+  }
+}
+
+function scrollAtRulerPointer(now: number) {
+  rulerScrollFrame = null
+  const active = rulerScrubState
+  const element = scrollEl.value
+  if (!active || !element) return
+  const bounds = element.getBoundingClientRect()
+  const left = bounds.left + headerWidth.value
+  const right = bounds.left + element.clientWidth
+  const dx = rulerEdgeScrollRate(active.clientX, left, right, EDGE_SCROLL_ZONE_PX)
+  if (!dx) return
+  const speed = EDGE_SCROLL_SPEED_PX * Math.min(now - lastRulerScrollTime, 50) / 1000
+  const previousX = element.scrollLeft
+  element.scrollLeft += Math.sign(dx) * Math.max(1, Math.round(Math.abs(dx) * speed))
+  if (element.scrollLeft === previousX) return
+  updateRulerPreview(active)
+  lastRulerScrollTime = now
+  rulerScrollFrame = requestAnimationFrame(scrollAtRulerPointer)
+}
+
+function endRulerScrub(restoreInitial: boolean) {
+  const active = rulerScrubState
+  if (!active) return
+  rulerScrubState = null
+  rulerScrubbing.value = false
+  clipSnapTime.value = null
+  if (rulerScrollFrame !== null) {
+    cancelAnimationFrame(rulerScrollFrame)
+    rulerScrollFrame = null
+  }
+  window.removeEventListener('keydown', handleRulerShift)
+  window.removeEventListener('keyup', handleRulerShift)
+  window.removeEventListener('pointermove', handleRulerPointerMove)
+  window.removeEventListener('pointerup', finishRulerScrub)
+  window.removeEventListener('pointercancel', cancelRulerScrub)
+  window.removeEventListener('blur', finishRulerScrubFromBlur)
+  if (active.captureTarget.hasPointerCapture(active.pointerId)) {
+    active.captureTarget.releasePointerCapture(active.pointerId)
+  }
+  emit('endScrub', restoreInitial ? active.initialTime : active.currentTime)
+}
+
+function finishRulerScrub(event: PointerEvent) {
+  const active = rulerScrubState
+  if (!active || event.pointerId !== active.pointerId) return
+  const resolved = rulerTimeFromPointer(event, true, active.snapTargets)
+  active.currentTime = resolved.time
+  endRulerScrub(false)
+}
+
+function finishRulerScrubFromBlur() {
+  endRulerScrub(false)
+}
+
+function cancelRulerScrub() {
+  endRulerScrub(true)
 }
 
 function handleTimelineWheel(event: WheelEvent) {
@@ -835,6 +1013,7 @@ function handleTimelineWheel(event: WheelEvent) {
 }
 
 onBeforeUnmount(() => {
+  endRulerScrub(false)
   finishWheelResize()
   finishTrackResize()
   resizeObserver?.disconnect()
@@ -843,9 +1022,15 @@ onBeforeUnmount(() => {
 })
 
 watch(() => props.editingDisabled, (disabled) => {
-  if (disabled) cancelClipPointer()
+  if (disabled) {
+    endRulerScrub(false)
+    cancelClipPointer()
+  }
 })
 watch(() => [props.timelineTool, props.snappingEnabled], clearRazorGuide)
+watch(() => props.allTracksSelected, selected => {
+  if (!selected && clipEditState?.groupBounds) cancelClipPointer()
+})
 
 function allowAssetDrop(trackId?: string | null) {
   if (!fallbackDropSourceId.value) return
@@ -978,8 +1163,12 @@ function handleContextMenuSelect(key: string | number) {
 }
 
 function interceptKeydown(event: KeyboardEvent) {
-  if (clipEditState) {
-    if (event.key === 'Escape') cancelClipPointer()
+  if (rulerScrubState || clipEditState || fadeDrag) {
+    if (event.key === 'Escape') {
+      if (rulerScrubState) cancelRulerScrub()
+      else if (fadeDrag) cancelFadeDrag()
+      else cancelClipPointer()
+    }
     event.preventDefault()
     return true
   }
@@ -1010,6 +1199,7 @@ defineExpose({
     :aria-label="t('editor.timeline')"
     :class="{
       'editor-mixer--external-drop': externalDragging,
+      'editor-mixer--all-tracks': allTracksSelected,
       'editor-mixer--razor': timelineTool === 'razor' && !editingDisabled,
     }"
     :style="{ '--track-head-width': `${headerWidth}px` }"
@@ -1038,12 +1228,26 @@ defineExpose({
             </button>
           </n-dropdown>
         </div>
-        <div class="ruler__track" :style="{ width: `${laneWidth}px` }" @click="seekFromEvent">
+        <div
+          ref="rulerTrackEl"
+          class="ruler__track"
+          :class="{ 'ruler__track--scrubbing': rulerScrubbing }"
+          :style="{ width: `${laneWidth}px` }"
+          @pointerdown="beginRulerScrub"
+          @lostpointercapture="finishRulerScrubFromBlur"
+        >
           <div class="ruler__grid">
             <span v-for="tick in rulerTicks" :key="tick.time" class="ruler-tick" :class="{ 'ruler-tick--end': tick.end }" :style="{ transform: `translateX(${tick.left}px)` }">
               <span v-if="tick.showLabel" class="ruler-tick__label">{{ formatTimecode(tick.time) }}</span>
             </span>
           </div>
+          <span
+            v-if="duration > 0"
+            class="ruler__playhead"
+            :class="{ 'ruler__playhead--scrubbing': rulerScrubbing }"
+            :style="{ transform: `translateX(${playheadTrackLeft}px)` }"
+            aria-hidden="true"
+          />
         </div>
       </div>
 
@@ -1144,7 +1348,7 @@ defineExpose({
                 :class="{
                   'track-wave__clip--offline': sourceForClip(clip)?.missing,
                   'track-wave__clip--muted': clip.muted,
-                  'track-wave__clip--selected': clip.id === selectedClipId,
+                  'track-wave__clip--selected': allTracksSelected ? !clip.locked : clip.id === selectedClipId,
                   'track-wave__clip--editing': clip.id === activeClipEditId,
                   'track-wave__clip--locked': clip.locked,
                   'track-wave__clip--moving': clipDropPreview?.drop.clipId === clip.id
@@ -1164,7 +1368,7 @@ defineExpose({
                 @contextmenu.stop.prevent="openClipContextMenu($event, track, clip)"
               >
                 <button
-                  v-if="timelineTool === 'selection'"
+                  v-if="timelineTool === 'selection' && !allTracksSelected"
                   class="track-wave__trim track-wave__trim--start"
                   type="button"
                   :disabled="clip.locked || editingDisabled"
@@ -1191,7 +1395,7 @@ defineExpose({
                     <line class="track-wave__fade-line" :x1="clipWaveWidth(clip) - fadeWidth(clip, 'fadeOut')" y1="0" :x2="clipWaveWidth(clip)" y2="100" />
                   </template>
                 </svg>
-                <template v-if="timelineTool === 'selection' && sourceForClip(clip) && !sourceForClip(clip)?.missing">
+                <template v-if="timelineTool === 'selection' && !allTracksSelected && sourceForClip(clip) && !sourceForClip(clip)?.missing">
                   <button
                     v-for="edge in FADE_EDGES"
                     :key="edge"
@@ -1238,7 +1442,7 @@ defineExpose({
                   <div v-else class="track-wave__empty">{{ t('editor.laneNoAudio') }}</div>
                 </div>
                 <button
-                  v-if="timelineTool === 'selection'"
+                  v-if="timelineTool === 'selection' && !allTracksSelected"
                   class="track-wave__trim track-wave__trim--end"
                   type="button"
                   :disabled="clip.locked || editingDisabled"
@@ -1284,7 +1488,7 @@ defineExpose({
                 </template>
               </div>
               <div
-                v-for="range in overlapRangesByTrack.get(track.id)"
+                v-for="range in groupMoveDelta ? [] : overlapRangesByTrack.get(track.id)"
                 :key="range.start"
                 class="track-wave__overlap"
                 :style="{
@@ -1346,7 +1550,11 @@ defineExpose({
         {{ t('editor.dropCreatesTrack') }}
       </div>
 
-      <span class="global-playhead" :style="{ transform: `translateX(${playheadLeft}px)` }" />
+      <span
+        class="global-playhead"
+        :class="{ 'global-playhead--scrubbing': rulerScrubbing }"
+        :style="{ transform: `translateX(${playheadLeft}px)` }"
+      />
     </div>
 
     <div
@@ -1655,23 +1863,69 @@ defineExpose({
   position: relative;
   width: 100%;
   height: 100%;
+  pointer-events: none;
 }
 
 .ruler__track {
   position: relative;
   width: var(--lane-width);
+  overflow-x: clip;
+  overflow-y: visible;
+  cursor: pointer;
+  user-select: none;
+  touch-action: none;
+}
+
+.ruler__track--scrubbing {
+  cursor: grabbing;
+}
+
+.ruler__playhead {
+  position: absolute;
+  bottom: -1px;
+  left: -5px;
+  z-index: 2;
+  width: 12px;
+  height: 12px;
+  cursor: grab;
+  will-change: transform;
+}
+
+.ruler__playhead::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  background: var(--primary);
+  clip-path: polygon(1px 0, 11px 0, 11px 6px, 6px 12px, 1px 6px);
+  transition: background 120ms ease, transform 120ms ease;
+}
+
+.ruler__track:hover .ruler__playhead::before {
+  background: var(--primary-strong);
+}
+
+.ruler__playhead--scrubbing {
+  cursor: grabbing;
+}
+
+.ruler__playhead--scrubbing::before {
+  background: var(--primary-strong);
+  transform: scale(1.08);
+  transform-origin: center bottom;
 }
 
 .ruler-tick {
   position: absolute;
   top: 0;
   left: 0;
-  padding: 10px 0 0 4px;
+  height: 100%;
+  padding: 4px 0 0 4px;
   border-left: 1px solid var(--outline);
   color: var(--on-surface-muted);
   font-size: 10px;
-  min-height: 27px;
+  line-height: 1.2;
   white-space: nowrap;
+  pointer-events: none;
 }
 
 /* Drawn inside the lane, like the playhead (see laneMarkerLeft). */
@@ -1679,7 +1933,7 @@ defineExpose({
 
 .ruler-tick--end .ruler-tick__label {
   position: absolute;
-  top: 10px;
+  top: 4px;
   inset-inline-end: 4px;
 }
 
@@ -2090,6 +2344,10 @@ defineExpose({
   cursor: grabbing;
 }
 
+.editor-mixer--all-tracks .track-wave__clip--selected::after {
+  box-shadow: inset 0 0 0 2px var(--primary-strong);
+}
+
 .track-wave__selection {
   position: absolute;
   z-index: 6;
@@ -2312,12 +2570,17 @@ defineExpose({
 
 .global-playhead {
   position: absolute;
-  top: 30px;
+  top: var(--ruler-height);
   bottom: 0;
   left: 0;
   z-index: 2;
   width: 2px;
   background: var(--primary);
   pointer-events: none;
+  transition: background 120ms ease;
+}
+
+.global-playhead--scrubbing {
+  background: var(--primary-strong);
 }
 </style>

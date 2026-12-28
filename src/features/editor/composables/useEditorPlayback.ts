@@ -112,6 +112,7 @@ export function useEditorPlayback(options: PlaybackOptions) {
   let followScrollTargetLeft = 0
   let audioContext: AudioContext | null = null
   let disposed = false
+  let scrubbing = false
   let masterLimiterNode: AudioWorkletNode | null = null
   let masterLimiterSetup: Promise<void> | null = null
   let masterLimiterModuleLoaded = false
@@ -1054,6 +1055,7 @@ export function useEditorPlayback(options: PlaybackOptions) {
   }
 
   async function requestPlay(offset = currentTime.value) {
+    scrubbing = false
     if (usesNativePlayback()) {
       activeRequestId = playback.nextRequest()
       stopRaf()
@@ -1109,6 +1111,7 @@ export function useEditorPlayback(options: PlaybackOptions) {
   }
 
   function requestPause(reset = false) {
+    scrubbing = false
     if (usesNativePlayback()) return nativePlayback.pause(reset)
     const nextTime = reset ? 0 : clampTime(sampleCurrentTime())
     webPlaybackProjectId = null
@@ -1185,7 +1188,54 @@ export function useEditorPlayback(options: PlaybackOptions) {
     rafId = requestAnimationFrame(tick)
   }
 
-  function seek(time: number) {
+  function beginScrub(time: number) {
+    const next = clampTime(time)
+    scrubbing = true
+    stopRaf()
+    // A pending plugin handoff must not resume playback halfway through the drag.
+    if (nativePlayback.required.value && webOwnsPlayback()) {
+      activeRequestId = playback.nextRequest()
+      releaseAudios()
+    }
+    if (usesNativePlayback()) {
+      nativePlayback.beginScrub(next)
+      return
+    }
+    activeRequestId = playback.nextRequest()
+    if (intent.value === 'play') {
+      pauseAllAudios()
+      playback.setLevel(0)
+      playback.setMasterLevel([0, 0])
+      playback.clearTrackLevels()
+    }
+    playback.setCurrentTime(next)
+    anchorMediaClock(next)
+  }
+
+  function updateScrub(time: number) {
+    if (!scrubbing) return
+    const next = clampTime(time)
+    if (usesNativePlayback()) {
+      nativePlayback.updateScrub(next)
+      return
+    }
+    playback.setCurrentTime(next)
+    anchorMediaClock(next)
+  }
+
+  function endScrub(time: number) {
+    if (!scrubbing) return
+    scrubbing = false
+    const next = clampTime(time)
+    if (usesNativePlayback()) {
+      nativePlayback.endScrub(next)
+      return
+    }
+    seek(next, { follow: false })
+  }
+
+  function seek(time: number, seekOptions?: { follow?: boolean }) {
+    scrubbing = false
     const next = clampTime(time)
     if (usesNativePlayback()) return nativePlayback.seek(next)
     const playing = intent.value === 'play'
@@ -1195,7 +1245,7 @@ export function useEditorPlayback(options: PlaybackOptions) {
     syncPausedAudiosToTime(next)
 
     if (playing) {
-      followPlayhead('seek')
+      if (seekOptions?.follow !== false) followPlayhead('seek')
       void syncActiveAudios(next, id).then((started) => {
         if (id !== activeRequestId || intent.value !== 'play') return
         if (!started) {
@@ -1357,6 +1407,9 @@ export function useEditorPlayback(options: PlaybackOptions) {
     toggleTransport,
     stop,
     seek,
+    beginScrub,
+    updateScrub,
+    endScrub,
     followPlayhead,
     applyMasterVolume,
     preloadActiveTracks,

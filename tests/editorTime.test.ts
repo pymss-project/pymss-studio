@@ -1,6 +1,14 @@
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
-import { correctTransportAnchor, extrapolateTransportPosition, formatTimecodeMs, parseTimecode } from '../src/features/editor/utils/editorTime.ts'
+import {
+  correctTransportAnchor,
+  extrapolateTransportPosition,
+  formatTimecodeMs,
+  parseTimecode,
+  resolveRulerScrubTime,
+  rulerEdgeScrollRate,
+  snapRulerTime,
+} from '../src/features/editor/utils/editorTime.ts'
 
 describe('native transport position', () => {
   const anchor = { position: 10, duration: 60, at: 1000 }
@@ -71,5 +79,34 @@ describe('correctTransportAnchor', () => {
     assert.equal(correctTransportAnchor(report(59.98, 0), report(0.5, 33), false).position, 0.5)
     assert.equal(correctTransportAnchor(report(10, 0), report(10, 100), false).position, 10)
     assert.equal(correctTransportAnchor(report(10, 0), report(10.03, 33, 2), false).position, 10.03)
+  })
+})
+
+describe('ruler scrubbing helpers', () => {
+  it('resolves pointer coordinates to clamped timeline seconds and respects viewport bounds while dragging', () => {
+    assert.equal(resolveRulerScrubTime({ clientX: 250, rulerLeft: 100, pixelsPerSecond: 10, duration: 60 }), 15)
+    assert.equal(resolveRulerScrubTime({ clientX: 50, rulerLeft: 100, pixelsPerSecond: 10, duration: 60 }), 0)
+    assert.equal(resolveRulerScrubTime({ clientX: 900, rulerLeft: 100, pixelsPerSecond: 10, duration: 60 }), 60)
+    // Scrolled right by 200px (rulerLeft = -100 while visible lane is [100, 500]):
+    // dragging past the left header clamps to viewportLeft (100 -> 20s) until auto-scroll catches up.
+    assert.equal(resolveRulerScrubTime({
+      clientX: 40, rulerLeft: -100, pixelsPerSecond: 10, duration: 60, viewportLeft: 100, viewportRight: 500,
+    }), 20)
+    assert.equal(resolveRulerScrubTime({
+      clientX: 620, rulerLeft: -100, pixelsPerSecond: 10, duration: 60, viewportLeft: 100, viewportRight: 500,
+    }), 60)
+  })
+
+  it('computes continuous edge auto-scroll velocity inside and past lane edges', () => {
+    assert.equal(rulerEdgeScrollRate(300, 100, 500, 40), 0)
+    assert.equal(rulerEdgeScrollRate(120, 100, 500, 40), -0.5)
+    assert.equal(rulerEdgeScrollRate(480, 100, 500, 40), 0.5)
+    assert.equal(rulerEdgeScrollRate(40, 100, 500, 40), -1)
+    assert.equal(rulerEdgeScrollRate(600, 100, 500, 40), 1)
+  })
+
+  it('snaps ruler time to nearby targets only within tolerance', () => {
+    assert.deepEqual(snapRulerTime(12.2, [0, 12.5, 30], 0.5), { time: 12.5, snapTime: 12.5 })
+    assert.deepEqual(snapRulerTime(10, [0, 12.5, 30], 0.5), { time: 10, snapTime: null })
   })
 })

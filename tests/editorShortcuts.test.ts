@@ -25,6 +25,7 @@ function recordingHandlers(calls: string[]): EditorShortcutHandlers {
     save: record('save'),
     toHome: record('toHome'),
     seek: record('seek'),
+    selectAllTracks: record('selectAllTracks'),
     toggleMute: record('toggleMute'),
     toggleSolo: record('toggleSolo'),
     clipCommand: record('clipCommand'),
@@ -69,6 +70,47 @@ test('every editor command is documented', () => {
   const documented = new Set(shortcuts.map(shortcut => shortcut.command.split(':')[0]))
   const commands = Object.keys(recordingHandlers([])).filter(name => name !== 'canUseTimeline')
   assert.deepEqual(commands.filter(name => !documented.has(name)), [])
+})
+
+test('select all tracks consumes Ctrl/Cmd+A once per key press', () => {
+  for (const isMac of [false, true]) {
+    const calls: string[] = []
+    const handle = createEditorKeydownHandler(recordingHandlers(calls))
+    for (const repeat of [false, true]) {
+      const event = Object.assign(press({ key: 'A', mod: true }, isMac), { repeat })
+      handle(event)
+      assert.equal(event.defaultPrevented, true)
+    }
+    assert.deepEqual(calls, ['selectAllTracks'])
+  }
+})
+
+test('select all tracks respects timeline, focus and composition guards', t => {
+  const calls: string[] = []
+  const handlers = recordingHandlers(calls)
+  const handle = createEditorKeydownHandler(handlers)
+  const assertIgnored = (overrides: Partial<KeyboardEvent> = {}) => {
+    const event = Object.assign(press({ key: 'a', mod: true }, false), overrides)
+    handle(event)
+    assert.equal(event.defaultPrevented, false)
+    assert.deepEqual(calls, [])
+  }
+  for (const selector of ['input', '[contenteditable]', '[role="dialog"]', '.n-popover']) {
+    const target = Object.assign(new Element(), {
+      closest: (selectors: string) => selectors.includes(selector) ? new Element() : null,
+    })
+    assertIgnored({ target })
+  }
+  assertIgnored({ isComposing: true })
+  assertIgnored({ ctrlKey: false })
+  assertIgnored({ metaKey: true })
+  assertIgnored({ shiftKey: true })
+  assertIgnored({ altKey: true })
+  handlers.canUseTimeline = () => false
+  assertIgnored()
+  handlers.canUseTimeline = () => true
+  t.mock.method(document, 'querySelector', () => new Element())
+  assertIgnored()
 })
 
 test('key caps follow each platform convention', () => {

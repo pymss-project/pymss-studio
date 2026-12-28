@@ -15,7 +15,15 @@ after(() => vite.close())
 globalThis.window = { matchMedia: () => ({ matches: false }), addEventListener() {}, removeEventListener() {} }
 Object.defineProperty(globalThis, 'navigator', { value: { language: 'en' }, configurable: true })
 const { useEditorStore } = await vite.ssrLoadModule('/src/features/editor/stores/editor.ts')
-const { normalizeTrackHeight } = await vite.ssrLoadModule('/src/features/editor/utils/editorTrackHeight.ts')
+const {
+  TRACK_BASE_HEIGHT_MONO,
+  TRACK_BASE_HEIGHT_STEREO,
+  TRACK_FIT_MAX_HEIGHT_MONO,
+  TRACK_FIT_MAX_HEIGHT_STEREO,
+  baseTrackHeight,
+  fitTrackScale,
+  normalizeTrackHeight,
+} = await vite.ssrLoadModule('/src/features/editor/utils/editorTrackHeight.ts')
 const { pluginProjectSignature } = await vite.ssrLoadModule('/src/features/editor/utils/editorPlugins.ts')
 
 function environment(t) {
@@ -47,6 +55,23 @@ test('stored track heights are bounded and invalid values mean automatic', () =>
   assert.equal(normalizeTrackHeight(10), 50)
   assert.equal(normalizeTrackHeight(1000), 280)
   for (const value of [undefined, null, '', 'tall', Number.NaN]) assert.equal(normalizeTrackHeight(value), undefined)
+})
+
+test('automatic track heights stay compact in tall viewports and shrink down to base heights', () => {
+  const twoStereoScale = fitTrackScale([2, 2], 480, 34)
+  assert.equal(Math.round(baseTrackHeight(2) * twoStereoScale), TRACK_FIT_MAX_HEIGHT_STEREO)
+
+  const twoMonoScale = fitTrackScale([1, 1], 480, 34)
+  assert.equal(Math.round(baseTrackHeight(1) * twoMonoScale), TRACK_FIT_MAX_HEIGHT_MONO)
+
+  const mixedScale = fitTrackScale([2, 1], 480, 34)
+  assert.equal(Math.round(baseTrackHeight(2) * mixedScale), TRACK_FIT_MAX_HEIGHT_STEREO)
+  assert.equal(Math.round(baseTrackHeight(1) * mixedScale), TRACK_FIT_MAX_HEIGHT_MONO)
+
+  const crowdedScale = fitTrackScale([2, 2, 2, 2, 2, 2, 2, 2], 420, 34)
+  assert.equal(crowdedScale, 1)
+  assert.equal(Math.round(baseTrackHeight(2) * crowdedScale), TRACK_BASE_HEIGHT_STEREO)
+  assert.equal(Math.round(baseTrackHeight(1) * crowdedScale), TRACK_BASE_HEIGHT_MONO)
 })
 
 test('track height edits are undoable and saved with the project', async t => {
