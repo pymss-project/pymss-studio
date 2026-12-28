@@ -4,8 +4,10 @@ import sys
 import tempfile
 import types
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from pathlib import Path
+from threading import Event
 from unittest import mock
 
 try:
@@ -253,6 +255,185 @@ class InferenceLifecycleTests(unittest.TestCase):
         self.logger.removeHandler.side_effect = RuntimeError("handler removal failed")
         self.assertEqual(self.run_command(), 0)
         self.separator.close.assert_called_once_with()
+
+
+class BatchReadAheadTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.loads = []
+        self.processed = []
+        self.next_started = Event()
+        self.fail_read = None
+        self.on_process = lambda name: None
+        case = self
+
+        class Kernel:
+            @staticmethod
+            def _submit_load(executor, paths, index, sample_rate, downmix_stereo=False):
+                if index >= len(paths):
+                    return None
+                return executor.submit(case.load, Path(paths[index]).name, sample_rate, downmix_stereo)
+
+            def process_folder(self, path):
+                paths = [path] if Path(path).is_file() else [str(p) for p in Path(path).iterdir()]
+                with ThreadPoolExecutor(max_workers=1) as executor:
+                    future = self._submit_load(executor, paths, 0, 48000, True)
+                    try:
+                        audio = future.result()
+                    except ValueError:
+                        self._submit_load(executor, paths, 1, 48000, True)
+                        return []
+                    self._submit_load(executor, paths, 1, 48000, True)
+                    case.processed.append(audio)
+                    case.on_process(audio)
+                    return [Path(path).name]
+
+            def process_audio_tracks(self, path, *, audio_tracks):
+                case.processed.append((Path(path).name, audio_tracks))
+                return [{"success": True}]
+
+            def close(self):
+                pass
+
+        with mock.patch.dict(sys.modules, {"pymss": types.SimpleNamespace(MSSeparator=Kernel)}):
+            adapter = worker_infer._studio_separator_type()
+        self.separator = adapter.__new__(adapter)
+        self.enterContext(mock.patch.object(worker_infer, "_prepare_separator", return_value=self.separator))
+        self.enterContext(mock.patch.object(worker_infer, "separation_logging"))
+        self.events = self.enterContext(mock.patch.object(worker_infer, "emit"))
+        self.errors = self.enterContext(mock.patch.object(worker_infer, "emit_error", return_value=1))
+
+    def load(self, name, sample_rate, downmix_stereo):
+        self.loads.append((name, sample_rate, downmix_stereo))
+        if name == "b.wav":
+            self.next_started.set()
+        if name == self.fail_read:
+            raise ValueError("Invalid audio")
+        return name
+
+    def run_batch(self, *names):
+        tasks = []
+        for index, name in enumerate(names):
+            path = self.root / name
+            if not path.is_dir():
+                path.touch()
+            item = {"input": str(path), "taskId": str(index)}
+            if path.suffix == ".mkv":
+                item["audioTracks"] = [2]
+            tasks.append(item)
+        return worker_infer.cmd_infer_batch({"tasks": tasks, "output": str(self.root / "out")})
+
+    def test_next_file_load_overlaps_processing_and_keeps_native_decode_options(self):
+        def process(name):
+            if name == "a.wav":
+                self.assertTrue(self.next_started.wait(timeout=2))
+                self.assertEqual(len(self.loads), 2)
+        self.on_process = process
+        self.assertEqual(self.run_batch("a.wav", "b.wav", "c.wav"), 0)
+        self.assertEqual(self.processed, ["a.wav", "b.wav", "c.wav"])
+        self.assertEqual(self.loads, [(name, 48000, True) for name in self.processed])
+        self.assertEqual([call.kwargs["task_id"] for call in self.events.call_args_list
+                          if call.args[0] == "task_done"], ["0", "1", "2"])
+
+    def test_slow_prefetch_does_not_hold_back_the_current_terminal_event(self):
+        first_done = Event()
+        load = self.load
+
+        def wait_for_first(name, *args):
+            if name == "b.wav":
+                self.next_started.set()
+                self.assertTrue(first_done.wait(timeout=3))
+            return load(name, *args)
+
+        def observe(kind, payload, *, task_id):
+            if kind == "task_done" and task_id == "0":
+                first_done.set()
+
+        self.load = wait_for_first
+        self.events.side_effect = observe
+        self.on_process = lambda _name: self.assertTrue(self.next_started.wait(timeout=2))
+        self.assertEqual(self.run_batch("a.wav", "b.wav"), 0)
+        self.assertTrue(first_done.is_set())
+        self.assertIsNone(self.separator._studio_batch_reader)
+
+    def test_prefetch_failure_belongs_to_its_file_and_the_next_file_runs(self):
+        self.fail_read = "b.wav"
+        self.assertEqual(self.run_batch("a.wav", "b.wav", "c.wav"), 1)
+        self.assertEqual(self.processed, ["a.wav", "c.wav"])
+        self.assertEqual([call.kwargs["task_id"] for call in self.errors.call_args_list], ["1"])
+        self.assertEqual([row[0] for row in self.loads], ["a.wav", "b.wav", "c.wav"])
+
+    def test_tracks_and_directories_keep_their_native_loaders(self):
+        folder = self.root / "album"
+        folder.mkdir()
+        (folder / "inside.wav").touch()
+        self.assertEqual(self.run_batch("a.wav", "clip.mkv", "b.wav", "album", "c.wav"), 0)
+        self.assertEqual(self.processed, ["a.wav", ("clip.mkv", [2]), "b.wav", "inside.wav", "c.wav"])
+        self.assertEqual([row[0] for row in self.loads], ["a.wav", "b.wav", "inside.wav", "c.wav"])
+
+    def test_disappearing_prefetched_file_does_not_replace_the_following_input(self):
+        def process(name):
+            if name == "a.wav":
+                (self.root / "b.wav").unlink()
+        self.on_process = process
+        self.assertEqual(self.run_batch("a.wav", "b.wav", "c.wav"), 1)
+        self.assertEqual(self.processed, ["a.wav", "c.wav"])
+        self.assertEqual(self.errors.call_args.kwargs["task_id"], "1")
+
+    def test_cancellation_syncs_once_before_joining_slow_prefetch_and_cancels_queued_work(self):
+        import worker
+        from worker_cancel import TaskCancelled
+
+        release_decode = Event()
+        synced = Event()
+        load = self.load
+        queued = []
+
+        def blocked_load(name, *args):
+            if name == "b.wav":
+                self.next_started.set()
+                release_decode.wait(timeout=5)
+            return load(name, *args)
+
+        def cancel(_name):
+            self.assertTrue(self.next_started.wait(timeout=2))
+            reader = self.separator._studio_batch_reader
+            queued.append(reader.executor.submit(self.load, "c.wav", 48000, True))
+            raise TaskCancelled()
+
+        self.load = blocked_load
+        self.on_process = cancel
+        cuda = types.SimpleNamespace(is_initialized=lambda: True, synchronize=mock.Mock(side_effect=synced.set))
+        with (
+            mock.patch.dict(sys.modules, {"torch": types.SimpleNamespace(cuda=cuda)}),
+            mock.patch.object(worker, "run_protocol_command", side_effect=lambda *_: self.run_batch("a.wav", "b.wav")),
+            ThreadPoolExecutor(max_workers=1) as executor,
+        ):
+            command = executor.submit(worker.main, ["worker.py", "infer"])
+            try:
+                self.assertTrue(synced.wait(timeout=2))
+                self.assertTrue(queued[0].cancelled())
+                self.assertFalse(command.done())
+            finally:
+                release_decode.set()
+            self.assertEqual(command.result(timeout=2), worker.CANCELLED_EXIT_CODE)
+        cuda.synchronize.assert_called_once_with()
+        self.assertIsNone(self.separator._studio_batch_reader)
+        self.assertEqual([row[0] for row in self.loads], ["a.wav", "b.wav"])
+
+    def test_cancelled_batch_does_not_keep_a_pending_load_on_the_separator(self):
+        from worker_cancel import TaskCancelled
+
+        def cancel(_name):
+            raise TaskCancelled()
+        self.on_process = cancel
+        with self.assertRaises(TaskCancelled):
+            self.run_batch("a.wav", "b.wav", "c.wav")
+        self.assertIsNone(self.separator._studio_batch_reader)
+        self.assertNotIn("c.wav", [row[0] for row in self.loads])
+        self.on_process = lambda name: None
+        self.assertEqual(self.run_batch("c.wav", "c.wav"), 0)
+        self.assertEqual(self.processed, ["a.wav", "c.wav", "c.wav"])
 
 
 class BatchInferenceLifecycleTests(unittest.TestCase):

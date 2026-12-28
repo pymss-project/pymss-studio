@@ -25,6 +25,21 @@ export const useWorkbenchStore = defineStore('workbench', () => {
     }
   }
   function applyRemoteState(state: WorkbenchState, preserveInputs = false) {
+    if ('updates' in state) {
+      const jobs = new Map(remoteJobs[state.workflowKey]?.map(job => [job.id, job]))
+      for (const { tasks, ...summary } of state.updates) {
+        const job = jobs.get(summary.id)
+        if (!job) continue
+        const changed = new Map(tasks.map(task => [task.id, task]))
+        job.tasks = job.tasks.map(task => {
+          const update = changed.get(task.id)
+          return update ? { ...update, runConfig: task.runConfig } : task
+        })
+        job.primary = job.tasks[0]
+        Object.assign(job, summary)
+      }
+      return
+    }
     for (const job of state.jobs) restoreWorkbenchBatch([job.primary, ...job.tasks])
     remoteJobs[state.workflowKey] = state.jobs
     const target = session(state.workflowKey)

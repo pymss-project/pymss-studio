@@ -67,6 +67,35 @@ async function environment(t: any, preserveInputs = false) {
   return { host, editor, mirror, channel, state, performed }
 }
 
+test('the main window watches only attached workflows and releases idle subscriptions', async t => {
+  const channel = bus()
+  const watched = new Map<string, (taskId?: string) => void>()
+  const host = await createWorkbenchBridge({ label: 'main', transport: channel.transport('main'), host: {
+    snapshot: workflowKey => ({ workflowKey, jobs: [] }),
+    remember() {},
+    async perform() { return {} },
+    watchTasks(notify, key) {
+      watched.set(key, notify)
+      return () => { watched.delete(key) }
+    },
+  } })
+  const editor = await createWorkbenchBridge({ label: 'child', transport: channel.transport('child') })
+  t.after(async () => { await editor.dispose(); await host.dispose() })
+  assert.equal(watched.size, 0)
+  await editor.attach('first')
+  assert.deepEqual([...watched.keys()], ['first'])
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  watched.get('first')!('file-a')
+  await editor.attach('second')
+  assert.deepEqual([...watched.keys()], ['second'])
+  watched.get('second')!('file-b')
+  await editor.dispose()
+  assert.equal(watched.size, 0)
+  t.mock.timers.tick(150)
+  const broadcasts = channel.messages.filter(message => message.event === WORKBENCH_STATE && !message.payload.requestId)
+  assert.equal(broadcasts.length, 0)
+})
+
 test('an editor receives session bindings and queues only through the main window', async t => {
   const env = await environment(t)
   await env.editor.attach('a')
@@ -187,7 +216,7 @@ async function lostReceipts(t: any, dropCount: number) {
     await new Promise(resolve => setImmediate(resolve))
   }
   const run = () => editor.request({ action: 'run', workflowKey: 'a' })
-  return { editor, channel, run, tick, states, notify, starts: () => starts }
+  return { editor, channel, run, tick, states, notify: () => notify(), starts: () => starts }
 }
 
 test('a lost final receipt is recovered by request ID and restores progress broadcasts', async t => {

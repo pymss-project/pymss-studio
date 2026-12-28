@@ -48,7 +48,7 @@ const { settings } = await vite.ssrLoadModule('/src/stores/settings.ts')
 const { useTaskStore } = await vite.ssrLoadModule('/src/stores/task.ts')
 const { useModelStore } = await vite.ssrLoadModule('/src/stores/model.ts')
 const { useAppStore } = await vite.ssrLoadModule('/src/stores/app.ts')
-const { selectQueuedJobGroups } = await vite.ssrLoadModule('/src/features/tasks/lifecycle.ts')
+const { selectQueuedJobGroups, formatTaskDuration } = await vite.ssrLoadModule('/src/features/tasks/lifecycle.ts')
 const { describeTaskReminder } = await vite.ssrLoadModule('/src/features/tasks/reminders.ts')
 const { runWindowCloseGuards, registerWindowCloseGuard } = await vite.ssrLoadModule('/src/utils/windowCloseGuards.ts')
 const { default: i18n } = await vite.ssrLoadModule('/src/i18n/index.ts')
@@ -347,6 +347,35 @@ test('simple workbench batches retain the selected file order when tasks share a
   assert.equal(task.resultJobs[0].primary.input, expected[0])
 })
 
+test('focused progress keeps batch order stable and ignores unrelated history', async () => {
+  storage()
+  const task = await newStore()
+  const previous = await task.startSeparation()
+  task.inputFiles = ['D:/Audio/first.wav', 'D:/Audio/second.wav']
+  const current = await task.startSeparation()
+  const old = task.tasks.find(item => item.jobId === previous.jobId)
+  old.status = 'done'
+  let unrelatedReads = 0
+  Object.defineProperty(old, 'outputs', { configurable: true, get() { unrelatedReads++; return [] } })
+  const first = task.getJobById(current.jobId)
+  assert.deepEqual(first.tasks.map(item => item.input), task.inputFiles)
+  first.tasks[0].status = 'separating'
+  first.tasks[0].progress = 40
+  const updated = task.getJobById(current.jobId)
+  assert.equal(updated.progress, 20)
+  assert.equal(unrelatedReads, 0)
+  assert.equal(updated.tasks, first.tasks)
+  assert.equal(task.getJobById(null), null)
+  assert.equal(task.getJobById('absent'), null)
+  assert.deepEqual(task.sessionTasks.map(item => item.id), task.tasks.map(item => item.id))
+  task.clearFinishedSessionJobs([previous.jobId])
+  assert.deepEqual(task.sessionTasks.map(item => item.id), task.tasks.filter(item => item.jobId === current.jobId).map(item => item.id))
+  assert.equal(task.getJobById(previous.jobId).status, 'done')
+  task.tasks = task.tasks.filter(item => item.jobId !== current.jobId)
+  assert.equal(task.getJobById(current.jobId), null)
+  assert.deepEqual(task.sessionTasks, [])
+})
+
 test('scoped session cleanup retains workflow records and all underlying tasks', async () => {
   storage()
   const task = await newStore()
@@ -626,6 +655,96 @@ test('new inference tasks freeze resolved parameters; retry and a new run have d
   assert.equal(first.runConfig.inferenceParams.batch_size, 1)
 })
 
+test('a 180-file rerun prepares one model once, preserves input order and freezes current naming', async () => {
+  storage()
+  const task = await newStore()
+  const model = useModelStore()
+  task.inputFiles = Array.from({ length: 180 }, (_, index) => 'D:/Audio/' + index + '.wav')
+  task.selectedStems = ['vocals', 'instrumental']
+  const { tasks: original } = await task.startSeparation({
+    outputNaming: { enabled: true, template: 'old_%stem%', stemOrder: ['vocals', 'instrumental'] },
+  })
+  for (const item of original) item.status = 'failed'
+  original[1].audioTracks = [2]
+  task.selectedStems = ['other']
+  task.separateOutputNamingTemplate = 'mix_%filename%_%stem%'
+  task.separateCustomStemOrder = ['other', 'Instrumental', 'vocals']
+  const metadata = Promise.withResolvers()
+  let loads = 0
+  model.ensureModelMetadata = async () => { loads++; return metadata.promise }
+  const requests = []
+  window.__TAURI_INTERNALS__ = {
+    metadata: { currentWindow: { label: 'main' } },
+    async invoke(command, args) {
+      if (command === 'start_separation') requests.push(args.payload)
+      return true
+    },
+  }
+  const ids = original.map(item => item.id)
+  const pending = task.rerunFailedTasksWithCurrentParameters(ids)
+  const duplicate = task.rerunFailedTasksWithCurrentParameters(ids)
+  task.separateOutputNamingTemplate = 'later_%stem%'
+  task.separateCustomStemOrder.reverse()
+  metadata.resolve(model.selectedInfo)
+  const [result, repeated] = await Promise.all([pending, duplicate])
+  assert.equal(loads, 1)
+  assert.equal(repeated.tasks.length, 0)
+  assert.deepEqual(result.errors, [])
+  assert.equal(result.tasks.length, 180)
+  assert.equal(task.tasks.length, 360)
+  assert.equal(requests.length, 1)
+  assert.deepEqual(requests[0].tasks.map(item => item.input), task.inputFiles)
+  assert.deepEqual(requests[0].tasks[1].audioTracks, [2])
+  assert.deepEqual(requests[0].selectedStems, ['vocals', 'instrumental'])
+  assert.deepEqual(requests[0].outputNaming, {
+    enabled: true, template: 'mix_%filename%_%stem%', stemOrder: ['instrumental', 'vocals'],
+  })
+  assert.deepEqual(result.tasks.at(-1).runConfig.outputNaming, requests[0].outputNaming)
+  assert.equal(result.tasks.at(-1).retryOf, ids.at(-1))
+  assert.notEqual(result.tasks[0].runConfig, result.tasks[1].runConfig)
+  assert.equal(original[0].runConfig.outputNaming.template, 'old_%stem%')
+})
+
+test('failed rerun preparation reports each affected file once and permits another attempt', async () => {
+  storage()
+  const task = await newStore()
+  const model = useModelStore()
+  task.inputFiles = ['D:/a.wav', 'D:/b.wav', 'D:/c.wav']
+  const { tasks: original } = await task.startSeparation()
+  for (const item of original) item.status = 'failed'
+  const ids = original.map(item => item.id)
+  const ensure = model.ensureModelMetadata
+  let loads = 0
+  model.ensureModelMetadata = async () => { loads++; throw new Error('Metadata unavailable') }
+  const failed = await task.rerunFailedTasksWithCurrentParameters(ids)
+  assert.equal(loads, 1)
+  assert.deepEqual(failed.errors, ids.map(taskId => ({ taskId, message: 'Metadata unavailable' })))
+  assert.equal(task.tasks.length, 3)
+  model.ensureModelMetadata = ensure
+  const retried = await task.rerunFailedTasksWithCurrentParameters(ids)
+  assert.equal(retried.tasks.length, 3)
+})
+
+test('single reruns use the current naming template and the original model stems', async () => {
+  storage()
+  const task = await newStore()
+  const model = useModelStore()
+  model.models[0].configInstruments = ['vocals', 'instrumental']
+  const original = (await task.startSeparation()).tasks[0]
+  original.status = 'done'
+  task.separateOutputNamingTemplate = '  %filename%_%stem%  '
+  task.separateCustomStemOrder = ['instrumental']
+  const fresh = await task.rerunTaskWithCurrentParameters(original.id)
+  assert.deepEqual(fresh.runConfig.outputNaming, {
+    enabled: true, template: '%filename%_%stem%', stemOrder: ['instrumental', 'vocals'],
+  })
+  assert.deepEqual(fresh.runConfig.selectedStems, [])
+  task.separateOutputNamingTemplate = ''
+  const disabled = await task.rerunTaskWithCurrentParameters(original.id)
+  assert.equal(disabled.runConfig.outputNaming.enabled, false)
+  assert.equal(fresh.runConfig.outputNaming.enabled, true)
+})
+
 test('audio track choices are frozen on submission and retained by retry and a new-parameter run', async () => {
   storage()
   const task = await newStore()
@@ -672,20 +791,18 @@ test('audio-track metadata uses one bounded queue and stale responses cannot aff
       return new Promise(resolve => pending.push(resolve))
     },
   }
-  const videos = Array.from({ length: 17 }, (_, index) => `D:/Audio/${index}.mkv`)
-  task.addInputFiles(videos)
-  await new Promise(resolve => setTimeout(resolve, 0))
-  assert.equal(calls.length, 1)
-  assert.ok(calls[0].length <= 8)
-  pending.shift()({ audioTrackSelectionSupported: true, audioTracksByPath: {}, audioTrackErrorsByPath: {} })
-  await new Promise(resolve => setTimeout(resolve, 0))
-  assert.equal(calls.length, 2)
-  assert.ok(calls[1].length <= 8)
-  pending.shift()({ audioTrackSelectionSupported: true, audioTracksByPath: {}, audioTrackErrorsByPath: {} })
-  await new Promise(resolve => setTimeout(resolve, 0))
-  assert.equal(calls.length, 3)
-  assert.ok(calls[2].length <= 8)
-  pending.shift()({ audioTrackSelectionSupported: true, audioTracksByPath: {}, audioTrackErrorsByPath: {} })
+  const videos = Array.from({ length: 129 }, (_, index) => `D:/Audio/${index}.mkv`)
+  task.addInputFiles(videos.slice(0, 1))
+  task.addInputFiles(videos.slice(1))
+  assert.equal(calls.length, 0)
+  assert.equal(task.audioTrackProbeState[videos.at(-1)], 'loading')
+  for (const [index, size] of [64, 64, 1].entries()) {
+    await new Promise(resolve => setTimeout(resolve, 0))
+    assert.equal(calls.length, index + 1)
+    assert.equal(calls[index].length, size)
+    pending.shift()({ audioTrackSelectionSupported: true, audioTracksByPath: {}, audioTrackErrorsByPath: {} })
+  }
+  assert.deepEqual(calls.flat(), videos)
 
   const path = 'D:/Audio/re-added.mkv'
   task.addInputFiles([path])
@@ -714,7 +831,12 @@ test('removing queued videos stops their metadata work before a worker is starte
       return new Promise(resolve => { finishCurrent = resolve })
     },
   }
-  task.addInputFiles(Array.from({ length: 20 }, (_, index) => `D:/Video/remove-${index}.mkv`))
+  task.addInputFiles(['D:/Video/removed-before-start.mkv'])
+  task.clearInputFiles()
+  await new Promise(resolve => setTimeout(resolve, 0))
+  assert.equal(calls.length, 0)
+  task.addInputFiles(Array.from({ length: 100 }, (_, index) => `D:/Video/remove-${index}.mkv`))
+  await Promise.resolve()
   assert.equal(calls.length, 1)
   task.clearInputFiles()
   finishCurrent({ audioTrackSelectionSupported: true, audioTracksByPath: {}, audioTrackErrorsByPath: {} })
@@ -771,12 +893,14 @@ test('submission freezes known track choices while another file is still being p
     },
   }
   task.addInputFiles([known])
+  await Promise.resolve()
   finishProbe({ audioTrackSelectionSupported: true, audioTracksByPath: { [known]: tracks }, audioTrackErrorsByPath: {} })
   await new Promise(resolve => setTimeout(resolve, 0))
   task.inputTrackSelection[known] = [2]
   task.addInputFiles([waiting])
   const start = task.startSeparation()
   task.inputTrackSelection[known] = [1]
+  await Promise.resolve()
   finishProbe({ audioTrackSelectionSupported: true, audioTracksByPath: { [waiting]: tracks }, audioTrackErrorsByPath: {} })
   const run = await start
   assert.deepEqual(run.tasks.find(item => item.input === known).audioTracks, [2])
@@ -797,6 +921,7 @@ test('submission waits for metadata, freezes selection before model metadata, an
     },
   }
   task.addInputFiles(['D:/Audio/wait.mkv'])
+  await Promise.resolve()
   resolveTracks({ audioTrackSelectionSupported: true, audioTracksByPath: { 'D:/Audio/wait.mkv': [{ index: 1, language: 'jpn', title: '', channels: 2 }, { index: 2, language: 'eng', title: '', channels: 2 }] }, audioTrackErrorsByPath: {} })
   await new Promise(resolve => setTimeout(resolve, 0))
   task.inputTrackSelection['D:/Audio/wait.mkv'] = [2]
@@ -930,6 +1055,7 @@ test('metadata returned by the previous runtime cannot overwrite the new probe',
     },
   }
   task.addInputFiles([path])
+  await Promise.resolve()
   app.envInfo = { ...app.envInfo, pymssVersion: '2.4.0' }
   pending.shift()({ audioTrackSelectionSupported: false, audioTracksByPath: {}, audioTrackErrorsByPath: {} })
   await new Promise(resolve => setTimeout(resolve, 0))
@@ -960,6 +1086,7 @@ test('a runtime change during submission requires confirmation of the refreshed 
   }
   task.addInputFiles([path])
   const submitted = assert.rejects(task.startSeparation(), /separate.audioTrackRuntimeChanged/)
+  await Promise.resolve()
   app.envInfo = { ...app.envInfo, pymssVersion: '2.4.0' }
   pending.shift()({ audioTrackSelectionSupported: false, audioTracksByPath: {}, audioTrackErrorsByPath: {} })
   await new Promise(resolve => setTimeout(resolve, 0))
@@ -1060,12 +1187,36 @@ for (const choice of [[2], [1, 3]]) {
     reprobing = true
     app.runtimeInfo = { installedBackend: 'cpu', installState: { pythonPath: 'D:/Runtime/refreshed/python.exe' } }
     const submitted = assert.rejects(task.startSeparation(), /separate.audioTrackSelectionInvalidForFile/)
+    await Promise.resolve()
     finishProbe({ audioTrackSelectionSupported: true, audioTracksByPath: { [path]: tracks.slice(0, choice.length) }, audioTrackErrorsByPath: {} })
     await submitted
     assert.equal(task.tasks.length, 0)
     assert.deepEqual(task.inputTrackSelection[path], choice.filter(index => index <= choice.length))
   })
 }
+
+test('submission batches transient probe retries and leaves file errors for manual retry', async () => {
+  storage()
+  const task = await newStore()
+  task.clearInputFiles()
+  const videos = Array.from({ length: 65 }, (_, index) => `D:/Video/retry-${index}.mkv`)
+  const calls = []
+  window.__TAURI_INTERNALS__ = {
+    metadata: { currentWindow: { label: 'main' }, currentWebview: { label: 'main' } },
+    async invoke(command, args) {
+      if (command !== 'get_audio_metadata') return { started: true }
+      calls.push(args.payload.paths)
+      if (calls.length === 1) throw new Error('RUNTIME_BUSY')
+      return { audioTrackSelectionSupported: true, audioTrackErrorsByPath: calls.length === 2 ? { [videos[64]]: 'Invalid media' } : {} }
+    },
+  }
+  task.addInputFiles(videos)
+  await new Promise(resolve => setTimeout(resolve, 0))
+  await assert.rejects(task.startSeparation(), /separate.audioTrackProbeFailedForFile/)
+  assert.deepEqual(calls, [videos.slice(0, 64), videos.slice(64), videos.slice(0, 64)])
+  assert.deepEqual(task.audioTrackProbeState, { [videos[64]]: 'failed' })
+  assert.deepEqual(task.audioTrackProbeErrors, { [videos[64]]: 'Invalid media' })
+})
 
 test('submission retries a transient metadata failure once and clears its error', async () => {
   storage()
@@ -1123,6 +1274,7 @@ test('file metadata errors require an explicit retry and duplicate retry clicks 
   assert.equal(task.retryAudioTrackProbe(path), true)
   assert.equal(task.audioTrackProbeErrors[path], undefined)
   assert.equal(task.retryAudioTrackProbe(path), false)
+  await Promise.resolve()
   assert.equal(calls, 2)
   finishRetry({ audioTrackSelectionSupported: true, audioTracksByPath: { [path]: [
     { index: 1, language: 'jpn', title: '', channels: 2 }, { index: 2, language: 'eng', title: '', channels: 2 },
@@ -1499,6 +1651,262 @@ function queuedBatch(id, inputCount, mode = 'workflow', createdAt = 1) {
   }))
 }
 
+test('large model batches submit once in input order and keep the newest task selected', async () => {
+  storage()
+  const task = await newStore()
+  const calls = []
+  window.__TAURI_INTERNALS__ = {
+    metadata: { currentWindow: { label: 'main' } },
+    async invoke(command, args) {
+      if (command === 'start_separation') calls.push(args.payload)
+      return true
+    },
+  }
+  const files = Array.from({ length: 180 }, (_, i) => `D:/Audio/clip-${i}.wav`)
+  task.inputFiles = files
+  const submitted = await task.startSeparation()
+  assert.equal(calls.length, 1)
+  assert.deepEqual(calls[0].tasks.map(item => item.input), files)
+  assert.deepEqual(task.sessionJobs[0].tasks.map(item => item.input), files)
+  assert.equal(task.activeTaskId, submitted.tasks.at(-1).id)
+  assert.equal(task.tasks[0].id, task.activeTaskId)
+})
+
+test('workbench progress skips ordinary tasks and unchanged history, including files in the same batch', async t => {
+  const { initializeWorkbenchBridge } = await vite.ssrLoadModule('/src/utils/workbenchBridge.ts')
+  const { WORKBENCH_REQUEST } = await vite.ssrLoadModule('/src/workflows/workbenchBridge.ts')
+  storage()
+  const task = await newStore()
+  const { tasks: [file] } = await task.startSeparation()
+  const bindings = files => ({ inputs: { input: { files } }, outputs: {}, primaryInput: 'input', outputLayout: 'flat' })
+  const { tasks: [previous] } = await task.startWorkbenchInference(workflow, bindings(['D:/old.wav']))
+  task.handleWorkerEvent({ type: 'task_done', taskId: previous.id, payload: {} })
+  const files = ['D:/first.wav', 'D:/second.wav', 'D:/third.wav']
+  const { tasks: [first, second, third] } = await task.startWorkbenchInference(workflow, bindings(files))
+  const listeners = new Map()
+  const replies = []
+  window.__TAURI_EVENT_PLUGIN_INTERNALS__ = { unregisterListener() {} }
+  window.__TAURI_INTERNALS__ = {
+    metadata: { currentWindow: { label: 'main' } },
+    transformCallback: fn => fn,
+    async invoke(command, args) {
+      if (command === 'plugin:event|listen') listeners.set(args.event, args.handler)
+      if (command === 'plugin:event|emit_to') replies.push(args.payload)
+      return true
+    },
+  }
+  settings.maxConcurrentSeparations = 2
+  task.scheduleQueue()
+  task.handleWorkerEvent({ type: 'task_done', taskId: first.id, payload: {} })
+  await runWindowCloseGuards()
+  let reads = 0
+  const probe = item => Object.defineProperty(item.logs[0], 'context', { enumerable: true, get() { reads++; return {} } })
+  probe(file)
+  assert.ok(second.batchStartedAt)
+  const bridge = await initializeWorkbenchBridge()
+  try {
+    await listeners.get(WORKBENCH_REQUEST)({ payload: {
+      action: 'attach', workflowKey: workflow.id, windowLabel: 'workflow-simple-editor-a', requestId: 'attach',
+    } })
+    const { useWorkbenchStore } = await vite.ssrLoadModule('/src/stores/workbench.ts')
+    const mirror = useWorkbenchStore()
+    mirror.applyRemoteState(replies[0].state)
+    const restoredJobs = () => mirror.remoteJobs[workflow.id]
+    assert.equal(restoredJobs().length, 2)
+    const savedJob = restoredJobs()[1]
+    const savedFirst = restoredJobs()[0].tasks[0]
+    probe(previous)
+    probe(first)
+    t.mock.timers.enable({ apis: ['setTimeout'] })
+    const flush = async () => {
+      await new Promise(resolve => setImmediate(resolve))
+      t.mock.timers.tick(110)
+      await new Promise(resolve => setImmediate(resolve))
+    }
+    task.handleWorkerEvent({ taskId: file.id, type: 'task_progress', payload: { stage: 'separating', done: 1, total: 2 } })
+    await flush()
+    assert.equal(replies.length, 1)
+    assert.equal(reads, 0)
+    task.handleWorkerEvent({ taskId: second.id, type: 'task_progress', payload: { stage: 'separating', done: 1, total: 2 } })
+    task.handleWorkerEvent({ taskId: second.id, type: 'task_done', payload: { files: ['second.wav'] } })
+    task.handleWorkerEvent({ taskId: third.id, type: 'task_progress', payload: { stage: 'separating', done: 1, total: 4 } })
+    await flush()
+    assert.equal(reads, 0)
+    assert.equal(replies.length, 2)
+    mirror.applyRemoteState(replies[1].state)
+    const [job, previousJob] = restoredJobs()
+    assert.equal(previousJob, savedJob)
+    assert.equal(job.tasks[0], savedFirst)
+    assert.equal(job.tasks[1].status, 'done')
+    assert.equal(job.tasks[2].progressCurrent, 1)
+    assert.equal(job.progress, task.getJobById(job.id).progress)
+    assert.deepEqual(job.tasks[2].runConfig.workbench.bindings.inputs.input.files, files)
+    task.handleWorkerEvent({ taskId: third.id, type: 'task_log', payload: { message: 'ready' } })
+    await flush()
+    mirror.applyRemoteState(replies[2].state)
+    assert.equal(restoredJobs()[0].tasks[2].logs.at(-1).message, 'ready')
+    assert.equal(reads, 0)
+    await task.removeResults([previous.id])
+    await flush()
+    mirror.applyRemoteState(replies[3].state)
+    assert.equal(restoredJobs().length, 1)
+  } finally {
+    t.mock.timers.reset()
+    await bridge.dispose()
+  }
+})
+
+test('overall elapsed time includes preparation and continues across file changes', async t => {
+  const start = Date.now()
+  t.mock.method(Date, 'now', () => start)
+  const { task } = await resumeRestoredQueue(queuedBatch('clock', 1, 'model'))
+  const time = ms => new Date(start + ms).toISOString()
+  const job = () => task.allJobs[0]
+  assert.equal(formatTaskDuration(job(), start + 5000), '5s')
+  assert.equal(formatTaskDuration(job().tasks[0], start + 5000), '0s')
+  task.handleWorkerEvent({ taskId: 'clock-0', type: 'task_stage', timestamp: time(5000), payload: { stage: 'separating' } })
+  task.handleWorkerEvent({ taskId: 'clock-0', type: 'task_done', timestamp: time(15000), payload: {} })
+  task.handleWorkerEvent({ taskId: 'clock-1', type: 'task_stage', timestamp: time(15000), payload: { stage: 'separating' } })
+  assert.equal(formatTaskDuration(job(), start + 17000), '17s')
+  assert.equal(formatTaskDuration(job().tasks[1], start + 17000), '2s')
+  task.handleWorkerEvent({ taskId: 'clock-1', type: 'task_done', timestamp: time(25000), payload: {} })
+  assert.equal(formatTaskDuration(job(), start + 30000), '25s')
+})
+
+for (const mode of ['model', 'workflow']) {
+  test(`batch timing excludes waiting for earlier ${mode} inputs and event delivery`, async t => {
+    const start = Date.now()
+    t.mock.method(Date, 'now', () => start)
+    const { task } = await resumeRestoredQueue(queuedBatch('timing', 1, mode))
+    const send = (index, type, ms, stage) => task.handleWorkerEvent({
+      type, taskId: 'timing-' + index, timestamp: new Date(start + ms).toISOString(), payload: { stage },
+    })
+    send(0, 'task_started', 10)
+    if (mode === 'model') {
+      send(1, 'task_started', 10)
+      send(1, 'task_stage', 20, 'validating_input')
+      send(0, 'task_stage', 100, 'separating')
+    }
+    assert.equal(task.getTaskById('timing-1').startedAt, undefined)
+    send(0, 'task_done', 450)
+    send(1, mode === 'model' ? 'task_stage' : 'task_started', 500, 'separating')
+    send(1, 'task_progress', 600, 'separating')
+    send(1, 'task_done', 850)
+    const job = task.allJobs[0]
+    assert.equal(job.tasks[0].durationMs, mode === 'model' ? 350 : 440)
+    assert.equal(job.tasks[1].durationMs, 350)
+    assert.equal(job.durationMs, 850)
+    let saved
+    window.__TAURI_INTERNALS__.invoke = async (command, args) => {
+      if (command === 'save_app_store' && args.name === 'task-history') saved = args.data
+    }
+    await runWindowCloseGuards()
+    storage({ 'task-history': saved })
+    const restored = (await newStore()).allJobs[0]
+    assert.equal(restored.durationMs, 850)
+    assert.equal(restored.tasks[1].durationMs, 350)
+  })
+}
+
+test('progress, stage and log bursts share a checkpoint and the batch end saves promptly', async t => {
+  const { task } = await resumeRestoredQueue(queuedBatch('bulk', 1, 'model'))
+  await waitForSave()
+  const writes = []
+  window.__TAURI_INTERNALS__.invoke = async (command, args) => {
+    if (command === 'save_app_store' && args.name === 'task-history') writes.push(args.data)
+  }
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const tick = async ms => {
+    t.mock.timers.tick(ms)
+    await new Promise(resolve => setImmediate(resolve))
+  }
+  try {
+    for (let i = 0; i < 10; i++) {
+      task.handleWorkerEvent({ taskId: 'bulk-0', type: 'task_progress', payload: { stage: 'separating', done: i, total: 10 } })
+      task.handleWorkerEvent({ taskId: 'bulk-0', type: 'task_log', payload: { message: 'chunk ' + i } })
+      await tick(150)
+    }
+    task.handleWorkerEvent({ taskId: 'bulk-0', type: 'task_done', payload: {} })
+    task.handleWorkerEvent({ taskId: 'bulk-1', type: 'task_stage', payload: { stage: 'separating' } })
+    await tick(200)
+    assert.equal(writes.length, 0)
+    await tick(3500)
+    assert.equal(writes.length, 1)
+    assert.deepEqual(writes[0].tasks.map(item => item.status), ['done', 'separating'])
+    task.handleWorkerEvent({ taskId: 'bulk-1', type: 'task_done', payload: {} })
+    await tick(150)
+    assert.equal(writes.length, 2)
+    assert.ok(writes[1].tasks.every(item => item.status === 'done'))
+    await tick(6000)
+    assert.equal(writes.length, 2)
+  } finally {
+    t.mock.timers.reset()
+  }
+})
+
+test('slow history writes coalesce pending snapshots and close waits for the latest state', async t => {
+  const { task } = await resumeRestoredQueue(queuedBatch('slow', 1, 'model'))
+  const writes = []
+  let release
+  const blocked = new Promise(resolve => { release = resolve })
+  window.__TAURI_INTERNALS__.invoke = async (command, args) => {
+    if (command === 'save_app_store' && args.name === 'task-history') {
+      writes.push(args.data)
+      if (writes.length === 1) await blocked
+    }
+  }
+  await waitForSave()
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  try {
+    for (const done of [1, 2, 3]) {
+      task.handleWorkerEvent({ taskId: 'slow-0', type: 'task_progress', payload: { stage: 'separating', done, total: 4 } })
+      t.mock.timers.tick(5500)
+      await new Promise(resolve => setImmediate(resolve))
+    }
+    const closing = runWindowCloseGuards()
+    release()
+    await closing
+    assert.deepEqual(writes.map(snapshot => snapshot.tasks[0].progressCurrent), [undefined, 3])
+  } finally {
+    release()
+    t.mock.timers.reset()
+  }
+})
+
+for (const type of ['task_done', 'error', 'task_cancelled']) {
+  test(`intermediate ${type} skips unrelated history with notifications enabled`, async () => {
+    const { task, calls } = await resumeRestoredQueue(queuedBatch('active', 1, 'model'))
+    settings.taskSystemNotifications = true
+    settings.appPaths = { systemNotificationSupported: true }
+    let reads = 0
+    const history = Array.from({ length: 100 }, (_, index) => ({
+      ...task.tasks[0], id: `other-${index}`,
+      get jobId() { reads++; return `other-${index}` },
+      get status() { reads++; return 'done' },
+    }))
+    task.tasks.unshift(...history)
+    // Adding history changes membership once. Finishing a file must reuse that index.
+    task.getJobById('active')
+    reads = 0
+    task.handleWorkerEvent({ type, taskId: 'active-0', payload: { message: 'Finished' } })
+    assert.equal(reads, 0)
+    assert.equal(calls.length, 1)
+    assert.equal(task.getTaskById('active-1').status, 'preparing')
+  })
+}
+
+test('only the last batch completion releases its slot for the next queued job', async () => {
+  const { task, calls } = await resumeRestoredQueue([
+    ...queuedBatch('first', 1, 'model'), ...queuedBatch('next', 1, 'model', 10),
+  ])
+  const complete = taskId => task.handleWorkerEvent({ taskId, type: 'task_done', payload: {} })
+  complete('first-0')
+  assert.deepEqual(calls.map(call => call.taskId), ['first-0'])
+  complete('first-1')
+  assert.deepEqual(calls.map(call => call.taskId), ['first-0', 'next-0'])
+  assert.deepEqual(calls[1].tasks.map(item => item.taskId), ['next-0', 'next-1'])
+})
+
 test('cancel all drains the queued batches before freeing a worker slot', async () => {
   const { task, calls } = await resumeRestoredQueue([
     ...queuedBatch('active', 1, 'model'), ...queuedBatch('waiting', 1, 'model', 10),
@@ -1564,6 +1972,33 @@ test('individual cancellation still fills the released worker slot', async () =>
   assert.equal(calls.length, 1)
   await task.cancelTask('active-1')
   assert.deepEqual(calls.map(call => call.taskId), ['active-0', 'waiting-0'])
+})
+
+test('closing waits for a queued deletion to roll back before saving cancelled work', async () => {
+  const saved = queuedBatch('saved', 1, 'model').map(item => ({ ...item, status: 'done', files: ['vocals.wav'] }))
+  const { task } = await resumeRestoredQueue([...saved, ...queuedBatch('running', 1, 'model', 10)])
+  const writes = []
+  const initial = Promise.withResolvers()
+  const deletion = Promise.withResolvers()
+  window.__TAURI_INTERNALS__.invoke = async (command, args) => {
+    if (command !== 'save_app_store' || args.name !== 'task-history') return true
+    writes.push(args.data)
+    if (writes.length === 1) return initial.promise
+    if (writes.length === 2) return deletion.promise
+  }
+  await waitForSave()
+  const removed = assert.rejects(task.removeResults(['saved-0']), /Disk full/)
+  initial.resolve()
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(writes[1].tasks.length, 2)
+  await task.cancelAllTasks()
+  const closing = runWindowCloseGuards()
+  await new Promise(resolve => setImmediate(resolve))
+  deletion.reject(new Error('Disk full'))
+  await Promise.all([removed, closing])
+  assert.deepEqual(writes.at(-1).tasks.map(item => [item.id, item.status]), [
+    ['saved-0', 'done'], ['saved-1', 'done'], ['running-0', 'cancelled'], ['running-1', 'cancelled'],
+  ])
 })
 
 test('closing joins a pending write of the same history without submitting it twice', async () => {
@@ -2199,4 +2634,90 @@ test('config preflight respects the advanced separation node download setting', 
   const retry = await restored.retryTask(oldTask.id)
   assert.equal(retry.runConfig.workflowParameters.nodes['1'].downloadMissing, false)
   assert.equal(retry.runConfig.workflowParameters.nodes['1'].fingerprint, resolution.fingerprint)
+})
+
+test('rerun with current parameters refreshes model metadata before normalizing stem order while keeping output settings frozen', async () => {
+  storage()
+  const task = await newStore()
+  const model = useModelStore()
+  const resolution = model.selectedInfo.inferenceParamMeta.resolution
+  const failed = await task.startSeparation('model-a', { selectedStems: [] })
+  const original = failed.tasks[0]
+  original.status = 'failed'
+  original.runConfig.modelType = null
+  original.runConfig.selectedStems = []
+
+  // Cold session: model list does not yet contain configInstruments or modelType.
+  model.models = []
+  model.selectedInfo = null
+  let resolveMetadata
+  model.ensureModelMetadata = async () => new Promise(resolve => { resolveMetadata = resolve })
+
+  task.separateTemporaryOutputDir = 'E:/FrozenOutput'
+  task.separateOutputLayout = 'folders'
+  task.separateOutputNamingTemplate = '%stem%_%filename%'
+  task.separateCustomStemOrder = ['Drums', 'Instrumental']
+
+  const rerunPromise = task.rerunTaskWithCurrentParameters(original.id)
+  // Mutate live UI state while metadata lookup is still in flight.
+  task.separateTemporaryOutputDir = 'F:/LaterOutput'
+  task.separateOutputLayout = 'flat'
+  task.separateOutputNamingTemplate = '%filename%_%stem%'
+  task.separateCustomStemOrder = ['Vocals']
+
+  resolveMetadata({
+    name: 'model-a',
+    modelType: 'bs_roformer',
+    configInstruments: 'Vocals, Instrumental',
+    inferenceParamMeta: { resolution },
+    defaultInferenceParams: resolution.defaults,
+  })
+  const retried = await rerunPromise
+  assert.equal(retried.runConfig.modelType, 'bs_roformer')
+  assert.equal(retried.jobOutput, 'E:/FrozenOutput')
+  assert.equal(retried.runConfig.outputLayout, 'folders')
+  assert.equal(retried.runConfig.outputNaming.template, '%stem%_%filename%')
+  assert.deepEqual(retried.runConfig.outputNaming.stemOrder, ['Instrumental', 'Vocals'])
+})
+
+test('single workflow timing includes preparation from desktop dispatch and excludes result delivery', async t => {
+  const start = Date.now()
+  t.mock.method(Date, 'now', () => start)
+  const { task, calls } = await resumeRestoredQueue(queuedWorkflowSnapshots(1, [1]))
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].command, 'start_workflow_inference')
+  assert.equal(calls[0].tasks, undefined)
+  const item = task.getTaskById(calls[0].taskId)
+  assert.equal(item.status, 'preparing')
+  assert.equal(item.startedAt, start)
+  const time = ms => new Date(start + ms).toISOString()
+  task.handleWorkerEvent({ type: 'task_started', taskId: item.id, timestamp: time(1200), payload: {} })
+  task.handleWorkerEvent({
+    type: 'workflow_execution', taskId: item.id, timestamp: time(2000),
+    payload: { version: 1, event: 'execution_started', overallFraction: 0 },
+  })
+  assert.equal(item.startedAt, start)
+  task.handleWorkerEvent({
+    type: 'task_done', taskId: item.id, timestamp: time(6500),
+    payload: { files: ['D:/DefaultOutput/vocals.wav'] },
+  })
+  assert.equal(item.durationMs, 6500)
+  assert.equal(task.getJobById(item.jobId).durationMs, 6500)
+})
+
+test('a workflow batch can start file timing from its first execution event', async t => {
+  const start = Date.now()
+  t.mock.method(Date, 'now', () => start)
+  const { task } = await resumeRestoredQueue(queuedBatch('graph', 1))
+  const item = task.getTaskById('graph-0')
+  assert.equal(item.startedAt, undefined)
+  task.handleWorkerEvent({
+    type: 'workflow_execution', taskId: item.id, timestamp: new Date(start + 2000).toISOString(),
+    payload: { version: 1, event: 'execution_started', overallFraction: 0 },
+  })
+  assert.equal(item.startedAt, start + 2000)
+  task.handleWorkerEvent({
+    type: 'task_done', taskId: item.id, timestamp: new Date(start + 6500).toISOString(), payload: {},
+  })
+  assert.equal(item.durationMs, 4500)
 })

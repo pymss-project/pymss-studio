@@ -6,8 +6,10 @@ import json
 import math
 import os
 import re
+import stat
 import traceback
 from collections import deque
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
 from datetime import datetime
 from pathlib import Path
@@ -31,7 +33,7 @@ from worker_models import (
     model_path_for,
 )
 from worker_protocol import ProtocolLogHandler, _as_bool, _as_float, _as_int, current_log_task_id, emit, emit_error, task_logging
-from worker_cancel import cancellable
+from worker_cancel import TaskCancelled, cancellable, finish_device_work, raise_if_cancelled
 from worker_inference_constraints import InferenceParameterError, validate_chunk_size
 from worker_inference_snapshot import (
     SNAPSHOT_PARAMS_VERSION,
@@ -222,29 +224,28 @@ def _replace_output_tokens(
     return _safe_filename_part(name)
 
 
-def _claim_output_path(path: Path, reserved: set[Path] | None = None) -> Path:
+def _output_path_candidates(path: Path, start: int) -> Iterator[Path]:
+    for index in range(start, start + 999):
+        yield path if index == 1 else path.with_name(f"{path.stem}_{index}{path.suffix}")
+    for _ in range(10):
+        yield path.with_name(f"{path.stem}_{uuid4().hex}{path.suffix}")
+
+
+def _claim_output_path(path: Path, reserved: set[Path] | None = None, *,
+                       next_indices: dict[Path, int] | None = None) -> Path:
     """Reserve an unused output path so concurrent workers cannot overwrite it."""
-    reserved = reserved or set()
     path.parent.mkdir(parents=True, exist_ok=True)
-    for index in range(1, 1000):
-        candidate = path if index == 1 else path.with_name(f"{path.stem}_{index}{path.suffix}")
-        if candidate in reserved:
+    start = next_indices.get(path, 1) if next_indices is not None else 1
+    for index, candidate in enumerate(_output_path_candidates(path, start), start):
+        if reserved is not None and candidate in reserved:
             continue
         try:
             candidate.touch(exist_ok=False)
         except FileExistsError:
             continue
+        if next_indices is not None:
+            next_indices[path] = index + 1
         return candidate
-    # Keep reservations exclusive even if a generated suffix also collides.
-    for _ in range(10):
-        fallback = path.with_name(f"{path.stem}_{uuid4().hex}{path.suffix}")
-        if fallback in reserved:
-            continue
-        try:
-            fallback.touch(exist_ok=False)
-        except FileExistsError:
-            continue
-        return fallback
     raise FileExistsError(f"Failed to reserve a unique output filename: {path}")
 
 
@@ -258,11 +259,44 @@ def _normalize_audio_tracks(value: Any) -> list[int] | None:
     return sorted(set(value))
 
 
+class _BatchReader:
+    """Hand one native decode future from a file to its immediate successor."""
+
+    def __init__(self) -> None:
+        self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="pymss-prefetch")
+        self.next_path: str | None = None
+        self.current: Future | None = None
+        self.pending: Future | None = None
+
+    def advance(self, next_path: str | None) -> None:
+        # Always advance, even when a file vanished before process_folder could load it.
+        self.current, self.pending = self.pending, None
+        self.next_path = next_path
+
+
 def _studio_separator_type() -> type[Any]:
     """Build the pymss adapter lazily so non-inference worker commands do not import Torch."""
     from pymss import MSSeparator  # type: ignore
 
     class StudioMSSeparator(MSSeparator):
+        _studio_batch_reader: _BatchReader | None = None
+
+        def _submit_load(self, load_executor: ThreadPoolExecutor, paths: list[str], index: int,
+                         *args: Any, **kwargs: Any) -> Future | None:
+            # pymss asks for index 1 just before separating a single input.
+            # Use its loader and decode options, but a batch-owned executor so
+            # closing this file's executor need not wait for the next decode.
+            reader = self._studio_batch_reader
+            if reader is not None and len(paths) == 1:
+                if index == 0 and reader.current is not None:
+                    future, reader.current = reader.current, None
+                    return future
+                if index == 1 and reader.next_path is not None:
+                    raise_if_cancelled()
+                    reader.pending = super()._submit_load(reader.executor, [reader.next_path], 0, *args, **kwargs)
+                    return None
+            return super()._submit_load(load_executor, paths, index, *args, **kwargs)
+
         def update_inference_params(self, config: Any, params: Any) -> Any:
             updated = super().update_inference_params(config, params)
             validate_chunk_size(self.model_type, config, config.get("audio", {}).get("chunk_size"))
@@ -316,6 +350,7 @@ def _studio_separator_type() -> type[Any]:
             self._studio_bind_output_naming(output_naming, output_model)
 
         def _studio_bind_output_naming(self, output_naming: Any, output_model: str) -> None:
+            self._studio_next_output_indices: dict[Path, int] = {}
             self._studio_naming = _normalize_output_naming(output_naming)
             self._studio_output_model = output_model
             self._studio_expected_output_count = self._calculate_expected_output_count()
@@ -426,13 +461,12 @@ def _studio_separator_type() -> type[Any]:
                 except OSError as exc:
                     self.logger.warning(f"Cannot remove incomplete output: {path}, error: {exc}")
                 self._studio_claimed_paths.discard(path)
+                self._studio_next_output_indices.clear()
                 output_sources.pop(path, None)
             self._studio_last_outputs = kept_outputs
 
         def _save_output(self, instr: str, audio: Any, sr: int, file_name: str, save_dir: str) -> None:
-            # pymss invokes _save_output from its own save executor. Keep the
-            # naming and reservation adapter under one lock, while leaving the
-            # separation, prefetch, and save scheduling to pymss itself.
+            # Reserve names under the lock, then let both pymss save threads encode.
             with self._studio_output_lock:
                 context = self._output_context_for(file_name)
                 stem = str(instr or "").strip() or file_name
@@ -450,16 +484,22 @@ def _studio_separator_type() -> type[Any]:
                     target_name = _safe_filename_part(f"{file_name}_{stem}")
 
                 target_name = _fit_windows_path(save_dir, target_name, self.output_format.lower())
+                preferred = Path(save_dir) / f"{target_name}.{self.output_format.lower()}"
                 target = _claim_output_path(
-                    Path(save_dir) / f"{target_name}.{self.output_format.lower()}",
-                    self._studio_claimed_paths,
+                    preferred, self._studio_claimed_paths, next_indices=self._studio_next_output_indices,
                 )
-                try:
-                    self.save_audio(audio, sr, target.stem, str(target.parent))
-                except Exception:
-                    target.unlink(missing_ok=True)
-                    raise
                 self._studio_claimed_paths.add(target)
+
+            try:
+                self.save_audio(audio, sr, target.stem, str(target.parent))
+            except Exception:
+                with self._studio_output_lock:
+                    self._studio_claimed_paths.discard(target)
+                    self._studio_next_output_indices.pop(preferred, None)
+                    target.unlink(missing_ok=True)
+                raise
+
+            with self._studio_output_lock:
                 self._studio_last_outputs.append({"stem": stem, "path": str(target)})
                 output_sources = getattr(self, "_studio_output_sources", None)
                 if output_sources is None:
@@ -614,7 +654,7 @@ def _file_identity(path_value: Any) -> tuple[int, int] | None:
     return stat.st_size, stat.st_mtime_ns
 
 
-def _separator_cache_key(resolved: dict[str, Any], *, device: str, device_ids: list[int], use_tta: bool, inference_params: dict[str, Any], audio_params: dict[str, Any]) -> tuple[Any, ...]:
+def _separator_cache_key(resolved: dict[str, Any], *, device: str, device_ids: list[int], use_tta: bool, inference_params: dict[str, Any]) -> tuple[Any, ...]:
     return (
         resolved.get("model_type"),
         resolved.get("model_path"),
@@ -626,7 +666,6 @@ def _separator_cache_key(resolved: dict[str, Any], *, device: str, device_ids: l
         tuple(device_ids),
         bool(use_tta),
         json.dumps(inference_params, sort_keys=True, default=str),
-        json.dumps(audio_params, sort_keys=True, default=str),
     )
 
 
@@ -637,6 +676,7 @@ def _rebind_cached_separator(
     progress_callback: Any,
     logger: Any,
     output_format: str,
+    audio_params: dict[str, Any],
     selected_stems: list[str],
     save_as_folder: bool,
 ) -> None:
@@ -647,6 +687,7 @@ def _rebind_cached_separator(
         model.progress_callback = progress_callback
     separator.logger = logger
     separator.output_format = output_format
+    separator.audio_params = audio_params
     separator.debug = bool(payload.get("debug", False))
     instruments = list(separator.config.training.instruments)
     store_dirs = _store_dirs_for_selected_stems(str(payload["output"]), selected_stems)
@@ -912,7 +953,6 @@ def _prepare_separator(
         device_ids=device_ids,
         use_tta=use_tta,
         inference_params=runtime_inference_params,
-        audio_params=audio_params,
     )
     cached = _SEPARATOR_CACHE.get("separator")
     if _keep_loaded_model() and cached is not None and _SEPARATOR_CACHE.get("key") == cache_key:
@@ -922,6 +962,7 @@ def _prepare_separator(
             progress_callback=progress_callback,
             logger=logger,
             output_format=output_format,
+            audio_params=audio_params,
             selected_stems=selected_stems,
             save_as_folder=bool(payload.get("saveAsFolder", False)),
         )
@@ -1173,7 +1214,7 @@ def cmd_infer_batch(payload: dict[str, Any]) -> int:
             continue
         source_path = Path(input_path)
         try:
-            source_path.stat()
+            regular_file = stat.S_ISREG(source_path.stat().st_mode)
         except OSError as error:
             _emit_input_error(error, task_id)
             continue
@@ -1187,6 +1228,7 @@ def cmd_infer_batch(payload: dict[str, Any]) -> int:
             "input": str(source_path),
             "inputIndex": int(item.get("inputIndex") or index + 1),
             "audioTracks": audio_tracks,
+            "prefetchPath": str(source_path) if regular_file and audio_tracks is None else None,
         })
 
     if not batch_tasks:
@@ -1194,6 +1236,7 @@ def cmd_infer_batch(payload: dict[str, Any]) -> int:
     prepare_task_id = batch_tasks[0]["taskId"]
     cleanup = ExitStack()
     separator = None
+    reader = None
     active_task_id: str | None = None
     terminal_task_ids: set[str] = set()
     failed = len(batch_tasks) != len(raw_tasks)
@@ -1232,7 +1275,14 @@ def cmd_infer_batch(payload: dict[str, Any]) -> int:
             progress_callback=emit_batch_progress,
             logger=logger,
         )
-        for item in batch_tasks:
+        if len(batch_tasks) > 1:
+            reader = _BatchReader()
+            separator._studio_batch_reader = reader
+        for index, item in enumerate(batch_tasks):
+            raise_if_cancelled()
+            if reader is not None:
+                following = batch_tasks[index + 1] if index + 1 < len(batch_tasks) else None
+                reader.advance(following["prefetchPath"] if item["prefetchPath"] and following else None)
             task_id = item["taskId"]
             active_task_id = task_id
             with task_logging(task_id):
@@ -1278,6 +1328,13 @@ def cmd_infer_batch(payload: dict[str, Any]) -> int:
         active_task_id = None
         reuse = not failed
         return 1 if failed else 0
+    except TaskCancelled as cancelled:
+        if reader is not None:
+            # Stop queued reads and drain the device before joining a running CPU decode.
+            reader.executor.shutdown(wait=False, cancel_futures=True)
+            finish_device_work()
+            cancelled.device_work_finished = True
+        raise
     except RocmWorkerAbort as aborted:
         for item in batch_tasks:
             if item["taskId"] not in terminal_task_ids:
@@ -1289,6 +1346,9 @@ def cmd_infer_batch(payload: dict[str, Any]) -> int:
                 _emit_inference_error(exc, item["taskId"])
         return 1
     finally:
+        if reader is not None:
+            separator._studio_batch_reader = None
+            reader.executor.shutdown(wait=True, cancel_futures=True)
         _release_separator(separator, reuse=reuse)
         cleanup.close()
 

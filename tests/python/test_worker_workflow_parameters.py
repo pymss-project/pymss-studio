@@ -229,14 +229,12 @@ class NativeWorkflowParameterTests(unittest.TestCase):
         return compute_inference_fingerprint(model_type, config_path, self.model_path)
 
     def run_workflow(self, definition, nodes, *, task_id="workflow-params", context=None, download_method=None, **kwargs):
-        try:
-            return worker_workflows._run_pymss(
-                {"workflow": definition, "workflowParameters": {"version": 1, "nodes": nodes, "context": context or {}},
-                 "modelDir": str(self.root), "device": "cpu", "downloadMethod": download_method},
-                task_id, str(self.root / "input.wav"), None, str(self.root / "output"), "flat", **kwargs,
-            )
-        finally:
-            worker_workflows._cleanup_workflow_file(task_id)
+        return worker_workflows._run_pymss(
+            {"workflow": definition, "workflowParameters": {"version": 1, "nodes": nodes, "context": context or {}},
+             "modelDir": str(self.root), "device": "cpu", "downloadMethod": download_method},
+            task_id, str(self.root / "input.wav"), None, str(self.root / "output"), "flat", **kwargs,
+        )
+
 
     def reports(self):
         return [(call.kwargs["task_id"], call.args[1]) for call in self.events.call_args_list

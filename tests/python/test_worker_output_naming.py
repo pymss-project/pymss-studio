@@ -6,7 +6,7 @@ import unittest
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from pathlib import Path
-from threading import Barrier, Lock
+from threading import Barrier, Event, Lock
 from types import SimpleNamespace
 from unittest import mock
 
@@ -180,6 +180,51 @@ class StudioOutputNamingTests(unittest.TestCase):
             output = root / "song_vocals_2.wav"
             self.assertEqual(separator.studio_outputs(), [{"stem": "vocals", "path": str(output)}])
             self.assertEqual(output.read_bytes(), b"new")
+
+    def test_saves_encode_concurrently_and_report_stems_in_configured_order(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            separator = self._new_separator(
+                naming={"enabled": True, "template": "mix"}, stems=["vocals", "drums"],
+            )
+            first_started = Event()
+            release_first = Event()
+            save_audio = separator.save_audio.side_effect
+
+            def encode(audio, *args):
+                if audio == b"vocals":
+                    first_started.set()
+                    self.assertTrue(release_first.wait(timeout=5))
+                save_audio(audio, *args)
+
+            separator.save_audio.side_effect = encode
+            with ThreadPoolExecutor(max_workers=2) as executor:
+                first = executor.submit(separator._save_output, "vocals", b"vocals", 44100, "song", tmp)
+                try:
+                    self.assertTrue(first_started.wait(timeout=5))
+                    second = executor.submit(separator._save_output, "drums", b"drums", 44100, "song", tmp)
+                    second.result(timeout=2)
+                finally:
+                    release_first.set()
+                first.result(timeout=5)
+
+            self.assertEqual([item["stem"] for item in separator.studio_outputs()], ["vocals", "drums"])
+            self.assertEqual((root / "mix.wav").read_bytes(), b"vocals")
+            self.assertEqual((root / "mix_2.wav").read_bytes(), b"drums")
+
+    def test_fixed_template_resumes_after_the_last_claim_and_checks_external_writers(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            separator = self._new_separator(naming={"enabled": True, "template": "mix"})
+            with mock.patch.object(worker_infer, "_output_path_candidates", wraps=worker_infer._output_path_candidates) as names:
+                separator._save_output("vocals", b"first", 44100, "song", tmp)
+                (root / "mix_2.wav").write_bytes(b"other worker")
+                separator._save_output("vocals", b"second", 44100, "song", tmp)
+                separator._save_output("vocals", b"third", 44100, "song", tmp)
+            self.assertEqual([call.args[1] for call in names.call_args_list], [1, 2, 4])
+            self.assertEqual((root / "mix_2.wav").read_bytes(), b"other worker")
+            self.assertEqual((root / "mix_3.wav").read_bytes(), b"second")
+            self.assertEqual((root / "mix_4.wav").read_bytes(), b"third")
 
     def test_concurrent_output_reservations_do_not_overwrite_audio(self) -> None:
         for shared_separator in [True, False]:
@@ -468,6 +513,7 @@ class OutputNamingTests(unittest.TestCase):
             separator._studio_output_model = "model-a"
             separator._studio_output_lock = Lock()
             separator._studio_claimed_paths = set()
+            separator._studio_next_output_indices = {}
             separator._studio_last_outputs = []
             separator._studio_input_path = str(root / "song.mp3")
             separator._studio_input_index = 1
@@ -501,6 +547,7 @@ class OutputNamingTests(unittest.TestCase):
             separator._studio_output_model = "model-a"
             separator._studio_output_lock = Lock()
             separator._studio_claimed_paths = set()
+            separator._studio_next_output_indices = {}
             separator._studio_last_outputs = []
             separator._studio_input_path = str(root / "song.mp3")
             separator._studio_input_index = 1
@@ -583,6 +630,7 @@ class OutputNamingTests(unittest.TestCase):
             separator._studio_output_model = "model-a"
             separator._studio_output_lock = Lock()
             separator._studio_claimed_paths = set()
+            separator._studio_next_output_indices = {}
             separator._studio_last_outputs = []
             separator._studio_input_path = str(root / "song.mp3")
             separator._studio_input_index = 1
@@ -611,6 +659,7 @@ class OutputNamingTests(unittest.TestCase):
         separator._studio_output_model = "model-a"
         separator._studio_output_lock = Lock()
         separator._studio_claimed_paths = set()
+        separator._studio_next_output_indices = {}
         separator._studio_last_outputs = []
         separator._studio_input_path = ""
         separator._studio_input_index = 1

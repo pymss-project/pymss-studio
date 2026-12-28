@@ -1,3 +1,5 @@
+import type { SeparationJob, SeparationTask } from '../../stores/task.ts'
+
 export type TaskStatus =
   | 'queued'
   | 'preparing'
@@ -48,6 +50,30 @@ export type TaskLifecycleItem = {
 
 export function isTerminalTaskStatus(status: TaskStatus) {
   return TERMINAL_TASK_STATUSES.includes(status as (typeof TERMINAL_TASK_STATUSES)[number])
+}
+
+export function jobProgress(items: readonly Pick<SeparationTask, 'status' | 'progress'>[]) {
+  if (!items.length) return 0
+  const total = items.reduce((sum, item) => {
+    if (isTerminalTaskStatus(item.status)) return sum + 100
+    if (item.status === 'queued') return sum
+    return sum + Math.max(0, Math.min(99, Number(item.progress || 0)))
+  }, 0)
+  return Math.round(total / items.length)
+}
+
+export function formatTaskDuration(item: SeparationTask | SeparationJob, now: number) {
+  const terminal = isTerminalTaskStatus(item.status)
+  const startedAt = item.startedAt ?? item.createdAt
+  const durationMs = terminal
+    ? (typeof item.durationMs === 'number' && Number.isFinite(item.durationMs) && item.durationMs >= 0
+        ? item.durationMs : (item.finishedAt ?? item.updatedAt) - startedAt)
+    : item.status === 'queued' || ('batchStartedAt' in item && item.batchStartedAt && !item.startedAt) ? 0 : now - startedAt
+  const seconds = Math.max(0, Math.round(durationMs / 1000))
+  if (seconds < 60) return `${seconds}s`
+  const minutes = Math.floor(seconds / 60)
+  const rest = seconds % 60
+  return `${minutes}m ${rest}s`
 }
 
 export function isInterruptedTaskStatus(status: TaskStatus) {

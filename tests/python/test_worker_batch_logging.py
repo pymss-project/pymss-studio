@@ -124,20 +124,19 @@ class BatchLogAttributionTests(unittest.TestCase):
                 self.assertFalse(thread.is_alive())
             return {}
 
-        def cleanup(_task_id):
-            logging.getLogger("library.decoder").warning("Workflow file released")
+        def run_batch(payload):
+            code = worker_workflows.cmd_infer_workflow(payload)
+            logging.getLogger("library.decoder").warning("Workflow batch released")
+            return code
 
         payload = {**self.payload(), "workflow": {"nodes": []}}
-        with patch.object(worker_workflows, "_run_pymss", side_effect=run), \
-             patch.object(worker_workflows, "_cleanup_workflow_file", side_effect=cleanup):
-            result, events = self.run_hosted("infer_workflow", payload, worker_workflows.cmd_infer_workflow)
+        with patch.object(worker_workflows, "_run_pymss", side_effect=run):
+            result, events = self.run_hosted("infer_workflow", payload, run_batch)
         self.assertEqual(result, 1)
-        # Cleanup runs once per file; exclude those repeated messages from the once-only check.
-        self.assert_attribution([event for event in events if event["payload"].get("message") != "Workflow file released"])
-        releases = [event for event in events if event["payload"].get("message") == "Workflow file released"]
-        self.assertEqual(len(releases), 2)
-        self.assertTrue(all(event["taskId"] is None for event in releases))
-        self.assertTrue(all(event["payload"]["context"]["taskScope"] == "operation" for event in releases))
+        self.assert_attribution(events)
+        release = next(event for event in events if event["payload"].get("message") == "Workflow batch released")
+        self.assertIsNone(release["taskId"])
+        self.assertEqual(release["payload"]["context"]["taskScope"], "operation")
 
     def test_empty_workflow_batch_uses_single_file_background_attribution(self):
         def run(payload, task_id, **_kwargs):

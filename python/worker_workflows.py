@@ -16,8 +16,8 @@ Contract (payload fields, sent by stores/task.ts via start_workflow_inference):
 """
 from __future__ import annotations
 
+import copy
 import inspect
-import json
 import math
 import os
 import re
@@ -106,9 +106,8 @@ def _prepare_legacy_global_input(
     if not isinstance(definition, dict) or not isinstance(definition.get("nodes"), list):
         return payload, merged_inputs
 
-    # Do not mutate the payload retained by the caller; only the transient
-    # workflow file written for this task may be adjusted.
-    transient = json.loads(json.dumps(definition))
+    # Load-node bindings belong only to the current input.
+    transient = copy.deepcopy(definition)
     for node in transient.get("nodes", []):
         if not isinstance(node, dict):
             continue
@@ -156,51 +155,15 @@ def _prepare_legacy_global_input(
     return {**payload, "workflow": transient}, merged_inputs
 
 
-def _write_workflow_file(payload: dict[str, Any], task_id: str) -> tuple[Path, str]:
-    """Write the workflow dict to a temp file and return (path, format).
-
-    format is 'comfy' for a ComfyUI graph dict or 'yaml' for a pymss linear
-    workflow dict (detected by the presence of a top-level 'steps' list).
-    """
-    definition = payload.get("workflow")
-    if not isinstance(definition, dict):
-        return Path(""), "comfy"
-
-    fmt = "yaml" if "steps" in definition and "nodes" not in definition else "comfy"
-    ext = "yaml" if fmt == "yaml" else "json"
-    temp_dir = Path(tempfile.gettempdir()) / "pymss-studio-workflows"
-    temp_dir.mkdir(parents=True, exist_ok=True)
-    path = temp_dir / f"{task_id}.{ext}"
-    if fmt == "yaml":
-        # The YAML compiler consumes a parsed mapping; write the dict as JSON so
-        # pymss.workflow.load_workflow_data can read it back losslessly.
-        path.write_text(json.dumps(definition, ensure_ascii=False, indent=2), encoding="utf-8")
-    else:
-        path.write_text(json.dumps(definition, ensure_ascii=False, indent=2), encoding="utf-8")
-    return path, fmt
-
-
-def _cleanup_workflow_file(task_id: str) -> None:
-    """Remove the transient graph definition created for one workflow task."""
-    temp_dir = Path(tempfile.gettempdir()) / "pymss-studio-workflows"
-    for extension in ("json", "yaml"):
-        try:
-            (temp_dir / f"{task_id}.{extension}").unlink(missing_ok=True)
-        except OSError:
-            pass
-
-
 def _resolve_device(payload: dict[str, Any]) -> str | None:
     device = str(payload.get("device") or "").strip().lower()
     return device or None
 
 
 def _apply_runtime_device(dag: Any, payload: dict[str, Any], *, simple: bool) -> None:
-    """Materialize the selected adapter into nodes that inherit the runtime."""
+    """Normalize native widget values before resolving inherited adapters."""
     requested = _resolve_device(payload)
-    if requested != "auto":
-        return
-    targets = []
+    inherited_ids = None
     for node in dag.nodes:
         node_type = node.type.removeprefix("pymss_").removesuffix("_list")
         if node_type not in {"mss_separate", "vr_separate", "custom_mss_separate"}:
@@ -208,26 +171,32 @@ def _apply_runtime_device(dag: Any, payload: dict[str, Any], *, simple: bool) ->
         widgets = node.data["widgets_values"]
         custom = node_type == "custom_mss_separate"
         device_index, ids_index = (2, 3) if custom else (1, 4)
-        device = widgets[device_index] if len(widgets) > device_index else "auto"
-        if device in {None, "", "auto"}:
-            node_ids = widgets[ids_index] if len(widgets) > ids_index else None
-            # Graph adapter widgets are explicit, including zero. The native
-            # graph context already supplies the inherited backend.
-            if not simple and node_ids not in (None, "", []) and str(node_ids).strip():
-                continue
-            targets.append((widgets, custom))
-    if not targets:
-        return
-    from worker_infer import _resolve_separator_device
+        device = "auto"
+        if len(widgets) > device_index:
+            device = str(widgets[device_index] or "").strip().lower() or "auto"
+            widgets[device_index] = device
+        node_ids = widgets[ids_index] if len(widgets) > ids_index else None
+        if isinstance(node_ids, list):
+            # pymss parses a comma-separated string. Preserve explicit order and GPU 0.
+            node_ids = ",".join(map(str, node_ids))
+            widgets[ids_index] = node_ids
 
-    _, ids, _ = _resolve_separator_device(requested, payload.get("deviceIds"))
-    for widgets, custom in targets:
+        if requested in {None, "cpu", "mps", "mlx"} or device in {"cpu", "mps", "mlx"}:
+            continue
+        if requested != "auto" and device not in {"auto", requested}:
+            continue
+        # YAML compilation inserts "0". In a native graph it is an explicit selection.
+        if not simple and node_ids is not None and str(node_ids).strip():
+            continue
+        if inherited_ids is None:
+            from worker_infer import _normalize_device_ids
+
+            inherited_ids = ",".join(map(str, _normalize_device_ids(payload.get("deviceIds"))))
         defaults = ["", "mel_band_roformer", "auto", "0"] if custom else ["", "auto", True, "modelscope", "0"]
-        device_index, ids_index = (2, 3) if custom else (1, 4)
         while len(widgets) <= ids_index:
             widgets.append(defaults[len(widgets)])
-        widgets[device_index] = requested
-        widgets[ids_index] = ",".join(str(index) for index in ids)
+        widgets[device_index] = requested if device == "auto" else device
+        widgets[ids_index] = inherited_ids
 
 
 def _emit_progress(task_id: str, log_scope: Any = None) -> Any:
@@ -367,7 +336,8 @@ def _emit_workflow_failure(task_id: str, exc: Exception) -> int:
 
 def _publish_workbench_outputs(saved_paths: list[str], records: list[Any | None],
                                metadata: list[dict[str, str]], targets: dict[str, str], root: Path,
-                               dynamic_folders: dict[str, str] | None = None) -> list[str]:
+                               dynamic_folders: dict[str, str] | None = None,
+                               next_output_indices: dict[Path, int] | None = None) -> list[str]:
     if len(records) != len(saved_paths) or any(record is None for record in records):
         raise RuntimeError("Workflow output records are required for node directory routing")
     names = {item["node_id"]: item.get("filename", "") for item in metadata}
@@ -392,7 +362,9 @@ def _publish_workbench_outputs(saved_paths: list[str], records: list[Any | None]
                 target = target / relative_folder
         filename = names.get(str(record.node_id)) or source.name
         try:
-            files = _finalize_simple_output_paths([str(source)], [{"filename": filename}], target, source_root=root)
+            files = _finalize_simple_output_paths(
+                [str(source)], [{"filename": filename}], target, source_root=root, next_output_indices=next_output_indices,
+            )
         except Exception as exc:
             raise WorkbenchPublishError(str(exc), str(record.node_id), published) from exc
         finalized.extend(files)
@@ -462,9 +434,9 @@ def _prepare_simple_runtime_definition(definition: dict[str, Any]) -> dict[str, 
     has_output_names = _simple_output_names(definition)
     has_ensembles = isinstance(definition.get("ensembles"), list) and bool(definition.get("ensembles"))
     has_legacy_intermediate_policy = "save_intermediate" in definition
+    transient = copy.deepcopy(definition)
     if not has_output_names and not has_ensembles and "studio" not in definition and not has_legacy_intermediate_policy:
-        return definition
-    transient = json.loads(json.dumps(definition))
+        return transient
     # ``studio`` is editor-only metadata and is not part of pymss' YAML
     # schema. Keep it in the persisted Studio record, but never pass it to
     # the runtime parser.
@@ -569,22 +541,16 @@ def _render_simple_filename(template: Any, *, input_path: str, stem: str, model:
     return f"{safe or stem or 'audio'}.{output_format}"
 
 
-def _reserve_simple_filename(filename: str, output_dir: Path | None,
-                             reserved_names: set[str]) -> str:
-    if output_dir is None:
-        reserved_names.add(filename.casefold())
-        return filename
+def _reserve_simple_filename(filename: str, reserved_names: set[str]) -> str:
+    """Disambiguate saves within one private DAG. Publication handles on-disk collisions."""
     candidate = Path(filename)
-    base = candidate.stem
-    suffix = candidate.suffix
-    for collision_index in range(1, 1000):
-        name = filename if collision_index == 1 else f"{base}_{collision_index}{suffix}"
-        if name.casefold() in reserved_names or (output_dir / name).exists():
-            continue
-        filename = name
-        break
-    reserved_names.add(filename.casefold())
-    return filename
+    name = filename
+    index = 1
+    while name.casefold() in reserved_names:
+        index += 1
+        name = f"{candidate.stem}_{index}{candidate.suffix}"
+    reserved_names.add(name.casefold())
+    return name
 
 
 def _simple_inference_params(workflow: Any) -> dict[str, dict[str, Any]]:
@@ -662,7 +628,7 @@ def _apply_simple_inference_params(dag: Any, params_by_step: dict[str, dict[str,
 
 
 def _apply_simple_output_names(dag: Any, definition: dict[str, Any], *, input_path: str,
-                               output_format: str, output_dir: Path | None = None,
+                               output_format: str,
                                reserved_names: set[str] | None = None,
                                start_index: int = 0,
                                apply_names: bool = True) -> list[dict[str, str]]:
@@ -719,7 +685,7 @@ def _apply_simple_output_names(dag: Any, definition: dict[str, Any], *, input_pa
                         index=output_index,
                         output_format=step_output_format,
                     )
-                    _reserve_simple_filename(native_filename, output_dir, reserved_names)
+                    _reserve_simple_filename(native_filename, reserved_names)
                 continue
             hint = names.get(stem_name)
             if hint is None:
@@ -733,12 +699,9 @@ def _apply_simple_output_names(dag: Any, definition: dict[str, Any], *, input_pa
                 index=output_index,
                 output_format=step_output_format,
             )
-            filename = _reserve_simple_filename(filename, output_dir, reserved_names)
+            filename = _reserve_simple_filename(filename, reserved_names)
             metadata["filename"] = filename
-            # pymss graph sanitizer now natively supports Unicode filenames.
-            # Use the target filename stem directly so files are created with
-            # their intended names; _finalize_simple_output_paths acts as a no-op
-            # when source and target match, while remaining compatible with older runtimes.
+            # Preserve Unicode names when passing the filename hint to pymss.
             filename_hint = Path(filename).stem
             constant_id = f"studio:filename:{step_id}:{stem_name}"
             # The compiler emits eight slots for pymss_save_audio. Slot 1 is the
@@ -834,7 +797,7 @@ def _validate_simple_audio_dependencies(steps: list[Any], extensions: list[Any])
 
 
 def _apply_simple_ensembles(dag: Any, definition: dict[str, Any], *, input_path: str,
-                            output_format: str, output_dir: Path | None = None,
+                            output_format: str,
                             reserved_names: set[str] | None = None,
                             start_index: int = 0) -> list[dict[str, str]]:
     """Compile simple Ensemble and audio-operation records into native nodes."""
@@ -999,7 +962,7 @@ def _apply_simple_ensembles(dag: Any, definition: dict[str, Any], *, input_path:
             index=output_index,
             output_format=output_format,
         )
-        filename = _reserve_simple_filename(filename, output_dir, reserved_names)
+        filename = _reserve_simple_filename(filename, reserved_names)
         output_metadata.append({"node_id": save_id, "stem": output_stem, "filename": filename})
         constant_id = f"studio:ensemble-filename:{ensemble_id}"
         save_inputs[1] = graph.DAGLink(
@@ -1086,10 +1049,11 @@ def _finalize_simple_output_paths(
     output_dir: Path,
     *,
     source_root: Path | None = None,
+    next_output_indices: dict[Path, int] | None = None,
 ) -> list[str]:
     """Publish graph outputs without overwriting files from concurrent tasks.
 
-    Simple workflows run inside a task-owned directory.  Each completed file
+    Workflows run inside a task-owned directory.  Each completed file
     is hard-linked into the final directory, which makes claiming the target
     name atomic while avoiding a second copy of large audio files.  Filesystems
     without hard-link support fall back to an exclusive-create copy.  Legacy
@@ -1100,10 +1064,11 @@ def _finalize_simple_output_paths(
         preferred.parent.mkdir(parents=True, exist_ok=True)
         if source == preferred:
             return source
-        for collision_index in range(1, 1000):
-            target = preferred if collision_index == 1 else preferred.with_name(
-                f"{preferred.stem}_{collision_index}{preferred.suffix}"
-            )
+        from worker_infer import _output_path_candidates
+
+        # The batch cursor is only a hint. Claim each name atomically across workers.
+        start = next_output_indices.get(preferred, 1) if next_output_indices is not None else 1
+        for index, target in enumerate(_output_path_candidates(preferred, start), start):
             try:
                 os.link(source, target)
             except FileExistsError:
@@ -1129,12 +1094,15 @@ def _finalize_simple_output_paths(
                 # The published target is already complete. The enclosing
                 # TemporaryDirectory will retry removal of the private source.
                 pass
+            if next_output_indices is not None:
+                next_output_indices[preferred] = index + 1
             return target
         raise FileExistsError(f"Failed to reserve a unique workflow output filename: {preferred}")
 
     sources = [Path(value) for value in saved_paths]
     resolved_root = source_root.resolve() if source_root is not None else None
     seen_sources: set[Path] = set()
+    relative_paths: list[Path] = []
     for source in sources:
         resolved_source = source.resolve()
         if resolved_source in seen_sources:
@@ -1142,24 +1110,22 @@ def _finalize_simple_output_paths(
         seen_sources.add(resolved_source)
         if not source.is_file():
             raise RuntimeError(f"Workflow output is missing: {source}")
-        if resolved_root is not None and not resolved_source.is_relative_to(resolved_root):
-            raise RuntimeError("Workflow output is outside its task directory")
+        if resolved_root is not None:
+            try:
+                relative_paths.append(resolved_source.relative_to(resolved_root))
+            except ValueError as exc:
+                raise RuntimeError("Workflow output is outside its task directory") from exc
 
     finalized: list[str] = []
-    for index, source_value in enumerate(saved_paths):
-        source = Path(source_value)
+    for index, source in enumerate(sources):
         metadata = output_metadata[index] if index < len(output_metadata) else {}
         filename = str(metadata.get("filename") or "").strip()
         if filename:
             candidate = output_dir / filename
         elif source_root is not None:
-            try:
-                relative = source.resolve().relative_to(source_root.resolve())
-            except ValueError as exc:
-                raise RuntimeError("Workflow output is outside its task directory") from exc
-            candidate = output_dir / relative
+            candidate = output_dir / relative_paths[index]
         else:
-            finalized.append(source_value)
+            finalized.append(saved_paths[index])
             continue
         finalized.append(str(publish(source, candidate)))
     return finalized
@@ -1181,7 +1147,7 @@ def _ensemble_output_stem(definition: Any) -> str | None:
 
 def _finalize_ensemble_output(saved: Any, *, payload: dict[str, Any], input_path: str,
                               stem: str, output_dir: Path, temporary_dir: Path,
-                              started_at: datetime) -> dict[str, Any]:
+                              started_at: datetime, next_output_indices: dict[Path, int] | None = None) -> dict[str, Any]:
     from worker_infer import _claim_output_path, _fit_windows_path, _normalize_output_naming, _replace_output_tokens
     from worker_protocol import _as_int
 
@@ -1200,7 +1166,7 @@ def _finalize_ensemble_output(saved: Any, *, payload: dict[str, Any], input_path
     record = next((record for record in getattr(saved, "records", []) or []
                    if getattr(record, "path", None) and Path(record.path).resolve() == source.resolve()), None)
     name = _fit_windows_path(str(output_dir), name, source.suffix.lstrip("."))
-    target = _claim_output_path(output_dir / f"{name}{source.suffix}")
+    target = _claim_output_path(output_dir / f"{name}{source.suffix}", next_indices=next_output_indices)
     try:
         source.replace(target)
     except Exception:
@@ -1291,15 +1257,19 @@ def _validate_workflow_plugin_nodes(definition: Any) -> None:
     validate_plugin_node_types(node_type for node_type in node_types if node_type)
 
 
-def _run_pymss(payload: dict[str, Any], task_id: str, input_path: str | None,
-               inputs: dict[str, str] | None, output_dir: str, output_layout: str,
-               *, separator_cache: Any = None,
-               model_downloads: DownloadFingerprints | None = None) -> dict[str, Any]:
-    graph = _workflow_graph()
+def _is_simple_workflow(definition: dict[str, Any]) -> bool:
+    return "steps" in definition and "nodes" not in definition
 
-    # Activate marketplace plugins so plugin-contributed graph node types are
-    # registered (graph node registry and plugin nodes share one pool). Readers
-    # only take the shared lock for recovery; writers stay unblocked.
+
+def _prepare_workflow_plugins(definition: dict[str, Any]) -> None:
+    if not _is_simple_workflow(definition):
+        # Validation already activates plugins and checks live node ownership.
+        try:
+            _validate_workflow_plugin_nodes(definition)
+        except (ImportError, ModuleNotFoundError):
+            _workflow_graph()
+            raise
+        return
     try:
         from worker_plugins import operation_runtime
 
@@ -1308,6 +1278,39 @@ def _run_pymss(payload: dict[str, Any], task_id: str, input_path: str | None,
         import sys
         print(f"[workflow] plugin nodes unavailable: {exc}", file=sys.stderr)
 
+
+def _can_share_separator(definition: dict[str, Any]) -> bool:
+    if _is_simple_workflow(definition):
+        return True
+    nodes = definition.get("nodes")
+    if not isinstance(nodes, list):
+        return False
+    types = {str(node.get("type") or "").strip() for node in nodes if isinstance(node, dict)}
+    if not any(t.removeprefix("pymss_").removesuffix("_list") in {
+        "mss_separate", "vr_separate", "custom_mss_separate",
+    } for t in types):
+        return False
+    # Only built-in graph executors have the native separator lifetime contract.
+    try:
+        from pymss.plugins import get_registry
+    except (ImportError, ModuleNotFoundError):
+        return False
+    registered = get_registry().nodes
+    return all(t in registered and registered[t].source in {"builtin", "pymss.builtin"} for t in types)
+
+
+def _run_pymss(payload: dict[str, Any], task_id: str, input_path: str | None,
+               inputs: dict[str, str] | None, output_dir: str, output_layout: str,
+               *, separator_cache: Any = None, plugins_prepared: bool = False,
+               next_output_indices: dict[Path, int] | None = None,
+               model_downloads: DownloadFingerprints | None = None) -> dict[str, Any]:
+    graph = _workflow_graph()
+    definition = payload.get("workflow")
+    if not isinstance(definition, dict):
+        raise RuntimeError("Workflow definition is required")
+    if not plugins_prepared:
+        _prepare_workflow_plugins(definition)
+
     workbench = payload.get("workbench") is True
     output_targets = _normalize_inputs(payload.get("workbenchOutputs")) if workbench else {}
     if workbench:
@@ -1315,22 +1318,11 @@ def _run_pymss(payload: dict[str, Any], task_id: str, input_path: str | None,
     else:
         runtime_payload, runtime_inputs = _prepare_legacy_global_input(payload, input_path, inputs)
     primary = input_path or (list(runtime_inputs.values())[0] if runtime_inputs else "")
-    workflow_definition = runtime_payload.get("workflow")
-    simple_definition = workflow_definition if isinstance(workflow_definition, dict) and "steps" in workflow_definition else None
+    workflow_definition = runtime_payload["workflow"]
+    simple_definition = workflow_definition if _is_simple_workflow(workflow_definition) else None
     ensemble_stem = None if workbench else _ensemble_output_stem(workflow_definition)
     started_at = datetime.now()
-    if isinstance(workflow_definition, dict) and "steps" in workflow_definition:
-        runtime_payload = {
-            **runtime_payload,
-            "workflow": _prepare_simple_runtime_definition(workflow_definition),
-        }
-    # Output-folder naming follows the primary input: the explicit single
-    # input, else the first value of the named inputs mapping.
     task_output_dir = _workflow_task_output_dir(output_dir, primary, output_layout)
-
-    workflow_path, fmt = _write_workflow_file(runtime_payload, task_id)
-    if not workflow_path.is_file():
-        raise RuntimeError("Workflow definition is required")
 
     simple_output_metadata: list[dict[str, str]] = []
     simple_params: dict[str, dict[str, Any]] | None = None
@@ -1338,15 +1330,15 @@ def _run_pymss(payload: dict[str, Any], task_id: str, input_path: str | None,
     simple_model_dirs: dict[str, str | None] | None = None
     output_format = str(payload.get("outputFormat") or "").strip().lower()
     output_format = output_format or "wav"
-    if fmt == "yaml":
+    if simple_definition is not None:
         import pymss.workflow as pwf
-        data = json.loads(workflow_path.read_text(encoding="utf-8"))
+        data = _prepare_simple_runtime_definition(simple_definition)
         _normalize_simple_output_formats(data)
         if not str(payload.get("outputFormat") or "").strip():
             defaults = data.get("defaults")
             if isinstance(defaults, dict):
                 output_format = str(defaults.get("output_format") or output_format).strip().lower() or output_format
-        if data.get("steps") == [] and simple_definition is not None and simple_definition.get("ensembles"):
+        if data.get("steps") == [] and simple_definition.get("ensembles"):
             # pymss' YAML loader requires a separation step. Its native DAG
             # compiler accepts an empty Workflow, allowing pure audio processing
             # while still applying the compiler's normal defaults validation.
@@ -1370,24 +1362,22 @@ def _run_pymss(payload: dict[str, Any], task_id: str, input_path: str | None,
             data,
             input_path=primary,
             output_format=output_format,
-            output_dir=task_output_dir,
             reserved_names=reserved_simple_names,
-            apply_names=_simple_output_names(simple_definition if simple_definition is not None else data),
+            apply_names=_simple_output_names(simple_definition),
         )
-        if simple_definition is not None:
-            simple_output_metadata.extend(_apply_simple_ensembles(
-                dag,
-                simple_definition,
-                input_path=primary,
-                output_format=output_format,
-                output_dir=task_output_dir,
-                reserved_names=reserved_simple_names,
-                start_index=len(simple_output_metadata),
-            ))
+        simple_output_metadata.extend(_apply_simple_ensembles(
+            dag,
+            simple_definition,
+            input_path=primary,
+            output_format=output_format,
+            reserved_names=reserved_simple_names,
+            start_index=len(simple_output_metadata),
+        ))
         _apply_simple_output_bit_depth(dag, wf.defaults)
     else:
-        _validate_workflow_plugin_nodes(json.loads(workflow_path.read_text(encoding="utf-8")))
-        dag = graph.load_comfy_file(workflow_path)
+        # The loader retains raw node data. Legacy input binding already copied it.
+        data = copy.deepcopy(workflow_definition) if workflow_definition is definition else workflow_definition
+        dag = graph.load_comfy_graph(data)
 
     _apply_runtime_device(dag, payload, simple=simple_definition is not None)
     dynamic_folders: dict[str, str] = {}
@@ -1409,16 +1399,10 @@ def _run_pymss(payload: dict[str, Any], task_id: str, input_path: str | None,
     saved_paths: list[str] = []
     output_records: list[Any | None] = []
     with ExitStack() as cleanup:
-        graph_output_dir = task_output_dir
-        if workbench or simple_definition is not None:
-            # Never let pymss write a simple-workflow output directly into the
-            # shared destination.  Publishing below atomically claims the
-            # final filename, including when multiple workers finish together.
-            graph_output_dir = cleanup.enter_context(_output_staging_dir(task_output_dir, ".pymss-workflow-"))
-        elif ensemble_stem is not None:
-            # The ensemble node loses source/stem metadata and saves as audio.ext. Isolate that
-            # intermediate file, then reserve and rename the final output on the same filesystem.
-            graph_output_dir = cleanup.enter_context(_output_staging_dir(task_output_dir, ".pymss-ensemble-"))
+        # Native save nodes may produce the same name for every input. Publish
+        # only completed files from this task, including ordinary advanced graphs.
+        prefix = ".pymss-ensemble-" if ensemble_stem is not None else ".pymss-workflow-"
+        graph_output_dir = cleanup.enter_context(_output_staging_dir(task_output_dir, prefix))
         node_results: dict[int, Any] = {}
         from worker_workflow_logs import workflow_logging
 
@@ -1430,7 +1414,7 @@ def _run_pymss(payload: dict[str, Any], task_id: str, input_path: str | None,
         # Negotiate the optional kernel protocol once. Published runtimes retain
         # their existing progress API; errors from the new API never trigger a retry.
         callbacks = {"execution_event_callback": _emit_execution(task_id, log_scope)} \
-            if fmt != "yaml" and getattr(graph, "EXECUTION_EVENT_VERSION", 0) >= 1 \
+            if simple_definition is None and getattr(graph, "EXECUTION_EVENT_VERSION", 0) >= 1 \
             else {"progress_event_callback": _emit_progress(task_id, log_scope)}
         if "workflowParameters" in payload:
             callback_key, callback = next(iter(callbacks.items()))
@@ -1467,12 +1451,12 @@ def _run_pymss(payload: dict[str, Any], task_id: str, input_path: str | None,
             return _finalize_ensemble_output(
                 saved, payload=payload, input_path=primary, stem=ensemble_stem,
                 output_dir=task_output_dir, temporary_dir=graph_output_dir, started_at=started_at,
+                next_output_indices=next_output_indices,
             )
         original_saved_paths = [str(path).strip() for path in saved if path is not None and str(path).strip()]
         records = getattr(saved, "records", None) or []
         record_map = {Path(r.path).resolve(): r for r in records if getattr(r, "path", None)}
         output_records = [record_map.get(Path(path).resolve()) for path in original_saved_paths]
-        saved_paths = original_saved_paths
         if workbench:
             # Plugin-owned persistent artifacts may not have an explicit UI
             # directory binding. Publish them to the task's selected directory.
@@ -1483,8 +1467,9 @@ def _run_pymss(payload: dict[str, Any], task_id: str, input_path: str | None,
                     output_targets.setdefault(str(record.node_id), str(task_output_dir))
             saved_paths = _publish_workbench_outputs(
                 original_saved_paths, output_records, simple_output_metadata, output_targets, graph_output_dir, dynamic_folders,
+                next_output_indices=next_output_indices,
             )
-        elif fmt == "yaml" and simple_definition is not None:
+        else:
             if simple_output_metadata:
                 simple_output_metadata = _match_simple_output_metadata(output_records, simple_output_metadata)
             saved_paths = _finalize_simple_output_paths(
@@ -1492,6 +1477,7 @@ def _run_pymss(payload: dict[str, Any], task_id: str, input_path: str | None,
                 simple_output_metadata,
                 task_output_dir,
                 source_root=graph_output_dir,
+                next_output_indices=next_output_indices,
             )
 
     output_stems = [item["stem"] for item in simple_output_metadata] \
@@ -1506,7 +1492,7 @@ def _run_pymss(payload: dict[str, Any], task_id: str, input_path: str | None,
         if not stem and rec and rec.stem:
             stem = rec.stem
         if not stem:
-            stem = _workflow_output_stem(str(rec.path) if workbench and rec else path, primary)
+            stem = _workflow_output_stem(original_saved_paths[index], primary)
         item: dict[str, Any] = {
             "stem": stem,
             "path": path,
@@ -1594,8 +1580,6 @@ def cmd_infer_workflow(payload: dict[str, Any]) -> int:
         return _emit_workflow_failure(task_id, aborted.error)
     except Exception as exc:
         return _emit_workflow_failure(task_id, exc)
-    finally:
-        _cleanup_workflow_file(task_id)
 
 
 def _cmd_infer_workflow_batch(payload: dict[str, Any], raw_tasks: list[Any]) -> int:
@@ -1614,18 +1598,19 @@ def _cmd_infer_workflow_batch(payload: dict[str, Any], raw_tasks: list[Any]) -> 
     batch_cleanup = ExitStack()
     try:
         definition = payload.get("workflow")
-        separator_cache = None
-        parameter_options = {"model_downloads": {}} if "workflowParameters" in payload else {}
-        if isinstance(definition, dict) and "steps" in definition:
-            # Match pymss' workflow batch runner: reuse the bounded native cache
-            # across files, and release it when the batch finishes. Limit the
-            # cache to one separator so different models do not accumulate
-            # in GPU memory. Advanced graphs retain their native per-run scope.
-            graph = _workflow_graph()
-            separator_cache = batch_cleanup.enter_context(_separator_cache_scope(graph.SeparatorCache(
-                factory=_workflow_snapshot_factory(payload), max_entries=1,
-            )))
+        batch_options: dict[str, Any] = {"next_output_indices": {}}
+        if "workflowParameters" in payload:
+            batch_options["model_downloads"] = {}
+        if isinstance(definition, dict):
+            _prepare_workflow_plugins(definition)
+            batch_options["plugins_prepared"] = True
+            if _can_share_separator(definition):
+                # Rebuild each DAG, but let pymss reuse a single compatible model.
+                graph = _workflow_graph()
+                cache = graph.SeparatorCache(factory=_workflow_snapshot_factory(payload), max_entries=1)
+                batch_options["separator_cache"] = batch_cleanup.enter_context(_separator_cache_scope(cache))
         for input_index, item in enumerate(raw_tasks, 1):
+            raise_if_cancelled()
             if not isinstance(item, dict):
                 continue
             task_id = str(item.get("taskId") or "")
@@ -1653,8 +1638,7 @@ def _cmd_infer_workflow_batch(payload: dict[str, Any], raw_tasks: list[Any]) -> 
                                         input_path=input_path or None,
                                         inputs=item_inputs or None,
                                         output_dir=output_dir, output_layout=output_layout,
-                                        **parameter_options,
-                                        **({"separator_cache": separator_cache} if separator_cache is not None else {}))
+                                        **batch_options)
                     assert_rocm_operation_succeeded()
                     emit("task_stage", {"stage": "writing_output", "message": "Collecting workflow outputs", "progress": 92}, task_id=task_id)
                     emit("task_done", {**result, "outputRoot": output_dir}, task_id=task_id)
@@ -1663,8 +1647,6 @@ def _cmd_infer_workflow_batch(payload: dict[str, Any], raw_tasks: list[Any]) -> 
                 failed = True
                 _emit_workflow_failure(task_id, exc)
                 terminal_task_ids.add(task_id)
-            finally:
-                _cleanup_workflow_file(task_id)
         return 1 if failed else 0
     except RocmWorkerAbort as aborted:
         for item in raw_tasks:

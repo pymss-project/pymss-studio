@@ -194,11 +194,11 @@ impl Context {
     }
 }
 
-fn access_for_args(args: &[OsString]) -> (bool, bool) {
+fn command_args(args: &[OsString]) -> impl Iterator<Item = &OsString> {
     // Upstream removes binding selectors with argparse.parse_known_args
     // before parsing the command. Selectors can also follow the subcommand.
     let mut args = args.iter();
-    let mut words = std::iter::from_fn(|| loop {
+    std::iter::from_fn(move || loop {
         let arg = args.next()?;
         if let Some(option) = arg.to_str().filter(|arg| arg.starts_with("--")) {
             let (name, has_value) = option
@@ -212,10 +212,68 @@ fn access_for_args(args: &[OsString]) -> (bool, bool) {
             }
         }
         return Some(arg);
-    });
+    })
+}
+
+fn command_words(args: &[OsString]) -> (Option<&str>, Option<&str>) {
+    let mut words = command_args(args);
     let command = words.next().and_then(|word| word.to_str());
     let action = words.next().and_then(|word| word.to_str());
-    match (command, action) {
+    (command, action)
+}
+
+fn serve_preloads_model(args: &[OsString]) -> bool {
+    // Only the positional model is loaded at startup. All serve options
+    // except debug and webui take one value, including --model-dir.
+    let mut words = command_args(args).skip(1);
+    while let Some(word) = words.next() {
+        let option = word.to_string_lossy();
+        if option == "--" {
+            return words.next().is_some();
+        }
+        if !option.starts_with("--") {
+            return !option.is_empty();
+        }
+        if !option.contains('=')
+            && !"--debug".starts_with(&*option)
+            && !"--webui".starts_with(&*option)
+        {
+            words.next();
+        }
+    }
+    false
+}
+
+fn uses_accelerator(args: &[OsString], cpu_only: bool) -> bool {
+    if args.iter().any(|arg| arg == "--help" || arg == "-h") {
+        return false;
+    }
+    match command_words(args) {
+        (Some("infer"), _) | (Some("workflow" | "comfy"), Some("run")) => {}
+        (Some("serve"), _) if serve_preloads_model(args) => {}
+        _ => return false,
+    }
+    // argparse stores the last --device, independently of repeated --device-id.
+    let mut words = command_args(args);
+    let mut device = "auto";
+    while let Some(arg) = words.next() {
+        if arg == "--" {
+            break;
+        }
+        if arg == "--device" {
+            device = words
+                .next()
+                .and_then(|value| value.to_str())
+                .unwrap_or("auto");
+        } else if let Some(value) = arg.to_str().and_then(|arg| arg.strip_prefix("--device=")) {
+            device = value;
+        }
+    }
+    device != "cpu" && !(device == "auto" && cpu_only)
+}
+
+fn access_for_args(args: &[OsString]) -> (bool, bool) {
+    match command_words(args) {
         (Some("register" | "unregister"), _) => (false, true),
         (Some("install" | "uninstall"), _)
         | (Some("ops"), Some("prepare-python"))
@@ -446,6 +504,19 @@ fn run(args: Vec<OsString>, linux_resources: Option<PathBuf>) -> AppResult<ExitS
     if !status.success() {
         return Ok(status);
     }
+    // This is a cache optimization, not a prerequisite for upstream inference.
+    let cpu_only = cli_access::managed_cpu_runtime(&python, &ctx.root, ctx.bundled.as_deref());
+    let _inference = if uses_accelerator(&args, cpu_only) {
+        match cli_access::inference_lease(&ctx.root) {
+            Ok(lease) => Some(lease),
+            Err(error) => {
+                eprintln!("无法确认 Studio 已释放空闲模型，继续运行命令。{error}");
+                None
+            }
+        }
+    } else {
+        None
+    };
     cmd.env("PYMSS_MODEL_DIR", model_dir).env(
         "PYMSS_USER_MODELS",
         ctx.data.join("settings/user_models.json"),
@@ -497,6 +568,54 @@ fn finish(result: AppResult<ExitStatus>) -> ! {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_accelerated_inference_commands_need_the_idle_model_released() {
+        for (args, expected) in [
+            (&["infer", "--model", "m", "--device-id", "1"][..], true),
+            (
+                &["--plugin-store", "path", "workflow", "run", "workflow.yaml"],
+                true,
+            ),
+            (
+                &["comfy", "--plugin-binding=local", "run", "graph.json"],
+                true,
+            ),
+            (&["serve", "--device", "cuda"], false),
+            (&["serve", "--webui", "--port", "8080", "--debug"], false),
+            (
+                &["--plugin-store", "path", "serve", "--model-dir=models"],
+                false,
+            ),
+            (&["serve", "--device", "cuda", "m"], true),
+            (&["serve", "m", "--device=cpu"], false),
+            (&["infer", "--device=cpu", "--device", "cuda"], true),
+            (&["infer", "--device", "cpu", "--device=auto"], true),
+            (&["infer", "--device=cuda", "--device", "cpu"], false),
+            (&["infer", "--device", "cpu"], false),
+            (&["workflow", "run", "--device=cpu"], false),
+            (&["infer", "--help"], false),
+            (&["serve", "-h"], false),
+            (&["workflow", "validate", "workflow.yaml"], false),
+            (&["info", "m"], false),
+            (&["plugins", "install", "p"], false),
+        ] {
+            let args: Vec<_> = args.iter().map(std::ffi::OsString::from).collect();
+            assert_eq!(super::uses_accelerator(&args, false), expected, "{args:?}");
+        }
+    }
+
+    #[test]
+    fn automatic_device_on_cpu_does_not_request_gpu_memory() {
+        for args in [
+            &["infer"][..],
+            &["serve", "m", "--device=auto"],
+            &["comfy", "run", "graph.json"],
+        ] {
+            let args: Vec<_> = args.iter().map(std::ffi::OsString::from).collect();
+            assert!(!super::uses_accelerator(&args, true), "{args:?}");
+        }
+    }
+
     #[test]
     fn classifies_mutations_with_binding_selectors_before_or_inside_commands() {
         for (args, expected) in [

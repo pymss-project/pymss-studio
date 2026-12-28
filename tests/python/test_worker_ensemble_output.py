@@ -20,8 +20,6 @@ class EnsembleOutputTests(unittest.TestCase):
         self.directory = tempfile.TemporaryDirectory()
         self.addCleanup(self.directory.cleanup)
         self.root = Path(self.directory.name)
-        self.workflow_file = self.root / "workflow.json"
-        self.workflow_file.write_text("{}", encoding="utf-8")
         self.payload = {
             "workflow": {"nodes": [], "extra": {"studioEnsemble": {"outputStem": "Vocals"}}},
             "outputFormat": "wav",
@@ -30,12 +28,11 @@ class EnsembleOutputTests(unittest.TestCase):
         self.graph = types.ModuleType("pymss.graph")
         self.graph.PROGRESS_EVENT_VERSION = 1
         self.graph.SeparatorCache = lambda **_kwargs: contextlib.nullcontext()
-        self.graph.load_comfy_file = mock.Mock(return_value=object())
+        self.graph.load_comfy_graph = mock.Mock(return_value=types.SimpleNamespace(nodes=[]))
         self.graph.run_dag = mock.Mock(side_effect=self.save_audio)
         package = types.ModuleType("pymss")
         package.graph = self.graph
         self.enterContext(mock.patch.dict(sys.modules, {"pymss": package, "pymss.graph": self.graph}))
-        self.enterContext(mock.patch.object(worker_workflows, "_write_workflow_file", return_value=(self.workflow_file, "comfy")))
 
     def save_audio(self, _dag, **kwargs):
         path = Path(kwargs["output_dir"]) / f"audio.{kwargs['output_format']}"
@@ -213,7 +210,10 @@ class EnsembleOutputTests(unittest.TestCase):
         result = self.run_workflow()
         target = self.root / "results" / "audio.wav"
         self.assertEqual(result["files"], [str(target)])
-        self.assertEqual(self.graph.run_dag.call_args.kwargs["output_dir"], target.parent)
+        staging = self.graph.run_dag.call_args.kwargs["output_dir"]
+        self.assertEqual(staging.parent, target.parent)
+        self.assertFalse(staging.exists())
+        self.assertEqual(target.read_bytes(), b"encoded")
 
     def test_reserved_and_path_characters_remain_inside_the_output_directory(self):
         self.payload["workflow"]["extra"]["studioEnsemble"]["outputStem"] = "CON"

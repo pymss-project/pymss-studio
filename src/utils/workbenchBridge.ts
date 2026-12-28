@@ -1,4 +1,4 @@
-import { watch } from 'vue'
+import { toRaw } from 'vue'
 import { emitTo, listen } from '@tauri-apps/api/event'
 import { getCurrentWindow } from '@tauri-apps/api/window'
 import { useTaskStore } from '@/stores/task'
@@ -22,11 +22,26 @@ export function initializeWorkbenchBridge() {
     label,
     transport: { listen: (name, handler) => listen(name, event => handler(event.payload)), emitTo },
     ...(isMainTaskOwner() ? { host: {
-      snapshot: (key: string, includeSession: boolean) => cloneWorkflow({
-        workflowKey: key,
-        jobs: tasks.allJobs.filter(job => job.primary.runConfig?.workbench && job.primary.runConfig.workflowId === key).map(compactWorkbenchJob),
-        ...(includeSession ? { session: workbench.session(key) } : {}),
-      }),
+      snapshot: (key, includeSession, changedIds) => {
+        const jobs = tasks.allJobs.filter(job => job.primary.runConfig?.workbench && job.primary.runConfig.workflowId === key)
+        if (changedIds) {
+          // Submitted configurations are immutable. The editor already has them
+          // from attach or the most recent list change.
+          const updates = jobs.flatMap(({ primary: _primary, tasks: items, ...summary }) => {
+            const changed = items.filter(item => changedIds.has(item.id)).map(item => {
+              const { runConfig: _config, ...fields } = toRaw(item)
+              return fields
+            })
+            return changed.length ? [{ ...summary, tasks: changed }] : []
+          })
+          return cloneWorkflow({ workflowKey: key, updates })
+        }
+        return cloneWorkflow({
+          workflowKey: key,
+          jobs: jobs.map(compactWorkbenchJob),
+          ...(includeSession ? { session: workbench.session(key) } : {}),
+        })
+      },
       remember: (key: string, session: WorkflowWorkbenchSession) => {
         if (session) workbench.sessions[key] = cloneWorkflow(session)
       },
@@ -52,7 +67,7 @@ export function initializeWorkbenchBridge() {
         const retry = await tasks.retryTask(action.taskId!)
         return { taskId: retry?.id, jobId: retry?.jobId || retry?.id }
       },
-      watchTasks: (notify: () => void) => watch(() => tasks.tasks, notify, { deep: true }),
+      watchTasks: tasks.watchWorkbenchTasks,
     } } : { applyState: state => workbench.applyRemoteState(state, label.startsWith('workflow-simple-editor-')), bindingFingerprint: (key: string) => JSON.stringify(workbench.session(key).bindings) }),
   }).catch(error => { bridge = undefined; throw error })
   return bridge

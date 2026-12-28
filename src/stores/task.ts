@@ -1,6 +1,6 @@
 import { createLogger } from '@/utils/logger'
 import { defineStore } from 'pinia'
-import { computed, nextTick, onScopeDispose, ref, watch } from 'vue'
+import { computed, nextTick, onScopeDispose, ref, toRaw, watch } from 'vue'
 import { invoke } from '@tauri-apps/api/core'
 import i18n from '@/i18n'
 import { isTauriRuntime, loadAppStore, saveAppStore } from '@/utils/appStore'
@@ -20,6 +20,7 @@ import {
 } from '@/workflows/runtimeDefinition'
 import {
   isTerminalTaskStatus,
+  jobProgress,
   resolveJobStatus,
   restoreTaskInterruption,
   selectQueuedJobGroups,
@@ -28,6 +29,7 @@ import {
   TERMINAL_TASK_STATUSES,
   type TaskStatus,
 } from '@/features/tasks/lifecycle'
+import { buildOutputNaming, normalizeStemOrder, parseModelInstruments } from '@/utils/stemOrder'
 import { normalizeStemOutputs, stemFromOutputPath, type StemOutput } from '@/utils/stemOutputs'
 import { normalizeConcurrentSeparations } from '@/features/tasks/concurrency'
 import { isMainTaskOwner } from '@/utils/taskOwner'
@@ -116,6 +118,7 @@ export type SeparationTask = {
   message: string
   createdAt: number
   updatedAt: number
+  batchStartedAt?: number
   startedAt?: number
   finishedAt?: number
   durationMs?: number
@@ -213,6 +216,7 @@ type ModelInferenceUiDefaults = {
 }
 
 const AUDIO_EXTENSIONS = ['wav', 'mp3', 'flac', 'm4a', 'aac', 'ogg', 'opus']
+const AUDIO_TRACK_PROBE_BATCH_SIZE = 64
 const VIDEO_EXTENSIONS = ['mp4', 'mkv', 'mov', 'avi', 'webm', 'flv']
 const CURRENT_INFERENCE_PARAMS_VERSION = 3
 const RESOLVED_INFERENCE_PARAMS_VERSION = 4
@@ -405,6 +409,11 @@ function markTaskStarted(task: SeparationTask, at = Date.now()) {
   if (!task.startedAt) task.startedAt = at
 }
 
+function workerEventTime(timestamp?: string) {
+  const time = timestamp ? Date.parse(timestamp) : NaN
+  return Number.isFinite(time) ? time : Date.now()
+}
+
 function resolveStageProgress(status: TaskStatus, current?: number, total?: number) {
   const meta = STAGE_META[status]
   if (status !== 'separating') return meta.progress
@@ -467,6 +476,7 @@ function normalizeTask(task: Partial<SeparationTask>, windows = /^[A-Za-z]:|^\\\
     message: interrupted ? i18n.global.t('tasks.interruptedMessage') : (task.message || meta.label),
     createdAt: task.createdAt || Date.now(),
     updatedAt: task.updatedAt || task.createdAt || Date.now(),
+    batchStartedAt: normalizeTimestamp(task.batchStartedAt),
     startedAt,
     finishedAt,
     durationMs,
@@ -637,6 +647,8 @@ function resolveTaskErrorMessage(code: unknown, message: unknown, input?: string
 export const useTaskStore = defineStore('task', () => {
   const initialized = ref(false)
   const tasks = ref<SeparationTask[]>([])
+  const preparingRerunJobs = ref(new Set<string>())
+  const tasksById = computed(() => new Map(tasks.value.map(task => [task.id, task])))
   const workflowMetadataWaits = new Set<string>()
   const activeTaskId = ref<string | null>(null)
   // Session-only queue visibility. Persisted task/result history remains the
@@ -652,12 +664,12 @@ export const useTaskStore = defineStore('task', () => {
   const audioTrackProbeState = ref<Record<string, 'loading' | 'failed'>>({})
   const audioTrackProbeErrors = ref<Record<string, string>>({})
   const audioTrackSelectionSupported = ref<boolean | null>(null)
-  const audioTrackProbeCurrentGeneration = ref<Record<string, number>>({})
+  const audioTrackProbeCurrentGeneration = new Map<string, number>()
   const retryableAudioTrackProbes = new Set<string>()
   let audioTrackProbeGeneration = 0
   let audioTrackRuntimeGeneration = 0
   let audioTrackProbeDrain: Promise<void> | null = null
-  let audioTrackProbeQueue: Array<{ path: string; generation: number }> = []
+  const audioTrackProbeQueue = new Map<string, number>()
   const separateRunMode = ref<'model' | 'workflow'>('model')
   const ensembleEnabled = ref(false)
   const ensembleModels = ref<string[]>([])
@@ -713,7 +725,7 @@ export const useTaskStore = defineStore('task', () => {
 
   const inputPath = computed(() => inputFiles.value[0] || '')
   const hasVideoInput = computed(() => inputFiles.value.some(path => VIDEO_EXTENSIONS.includes(path.split('.').pop()?.toLowerCase() || '')))
-  const activeTask = computed(() => tasks.value.find((task) => task.id === activeTaskId.value) || null)
+  const activeTask = computed(() => activeTaskId.value ? getTaskById(activeTaskId.value) : null)
   const completedTasks = computed(() => tasks.value.filter((task) => task.status === 'done'))
   const runningTasks = computed(() => tasks.value.filter((task) => !TERMINAL_STATUSES.includes(task.status)))
   const activeWorkerTasks = computed(() => tasks.value.filter((task) => !TERMINAL_STATUSES.includes(task.status) && task.status !== 'queued'))
@@ -723,13 +735,16 @@ export const useTaskStore = defineStore('task', () => {
   const resultTasks = computed(() => tasks.value.filter(hasResultPresence))
   const queuedTasks = computed(() => tasks.value.filter((task) => task.status === 'queued'))
   const failedTasks = computed(() => tasks.value.filter((task) => task.status === 'failed'))
-  const allJobs = computed(() => buildJobs(tasks.value))
+  const sessionTasks = computed(() => tasks.value.filter(task => sessionTaskIds.value.has(task.id)))
+  const jobsById = computed(() => indexJobs(tasks.value))
+  const allJobs = computed(() => Array.from(jobsById.value.values(), job => job.summary.value))
   const resultJobs = computed(() => buildJobs(resultTasks.value))
-  const sessionJobs = computed(() => buildJobs(tasks.value.filter(task => sessionTaskIds.value.has(task.id))))
+  const sessionJobs = computed(() => buildJobs(sessionTasks.value))
 
   let saveTimer: ReturnType<typeof setTimeout> | null = null
   let progressPersistTimer: ReturnType<typeof setTimeout> | null = null
   const ownsTaskHistory = isMainTaskOwner()
+  const pendingResultRemovals = new Set<Promise<number>>()
   let historyVersion = 0
   let savedHistoryVersion = 0
   let historySave: { version: number; promise: Promise<void> } | undefined
@@ -793,48 +808,63 @@ export const useTaskStore = defineStore('task', () => {
     return persistedSeparateModelState.value[String(modelName || '').trim()]
   }
 
-  function buildJobs(sourceTasks: SeparationTask[]): SeparationJob[] {
+  function groupTasks(sourceTasks: SeparationTask[]) {
     const groups = new Map<string, SeparationTask[]>()
     sourceTasks.forEach((task) => {
       const id = taskJobId(task)
-      groups.set(id, [...(groups.get(id) || []), task])
+      const group = groups.get(id)
+      if (group) group.push(task)
+      else groups.set(id, [task])
     })
-    return [...groups.entries()].map(([id, items]) => {
+    return groups
+  }
+
+  // Only membership and ordering invalidate the index. Progress updates refresh
+  // the selected job without sorting its files or aggregating unrelated history.
+  function indexJobs(sourceTasks: SeparationTask[]) {
+    const groups = groupTasks(sourceTasks)
+    return new Map(Array.from(groups, ([id, items]) => {
       const sorted = sortJobTasks(items)
-      const primary = sorted[0]
-      const output = primary.jobOutput || primary.output
-      const progressTotal = sorted.reduce((sum, item) => {
-        if (TERMINAL_STATUSES.includes(item.status)) return sum + 100
-        if (item.status === 'queued') return sum
-        return sum + Math.max(0, Math.min(99, Number(item.progress || 0)))
-      }, 0)
-      const status = resolveJobStatus(sorted)
-      const startedValues = sorted.map(item => item.startedAt || item.createdAt).filter((value): value is number => typeof value === 'number')
-      const finishedValues = sorted.map(item => item.finishedAt || item.updatedAt).filter((value): value is number => typeof value === 'number')
-      const startedAt = startedValues.length ? Math.min(...startedValues) : undefined
-      const finishedAt = TERMINAL_STATUSES.includes(status) && finishedValues.length ? Math.max(...finishedValues) : undefined
-      return {
-        id,
-        output,
-        tasks: sorted,
-        primary,
-        model: primary.model,
-        inputCount: sorted.length,
-        outputCount: sorted.reduce((sum, item) => sum + item.outputs.length, 0),
-        createdAt: Math.min(...sorted.map(item => item.createdAt)),
-        updatedAt: Math.max(...sorted.map(item => item.updatedAt)),
-        startedAt,
-        finishedAt,
-        durationMs: startedAt && finishedAt ? Math.max(0, finishedAt - startedAt) : undefined,
-        status,
-        progress: Math.round(progressTotal / sorted.length),
-      }
-    })
+      // Check unfinished files in history order, without building the display summary.
+      return [id, {
+        members: items,
+        summary: computed(() => summarizeJob(id, sorted)),
+      }] as const
+    }))
+  }
+
+  function buildJobs(sourceTasks: SeparationTask[]): SeparationJob[] {
+    return Array.from(groupTasks(sourceTasks), ([id, items]) => summarizeJob(id, sortJobTasks(items)))
+  }
+
+  function summarizeJob(id: string, sorted: SeparationTask[]): SeparationJob {
+    const primary = sorted[0]
+    const output = primary.jobOutput || primary.output
+    const status = resolveJobStatus(sorted)
+    const startedValues = sorted.map(item => item.batchStartedAt || item.startedAt || item.createdAt).filter((value): value is number => typeof value === 'number')
+    const finishedValues = sorted.map(item => item.finishedAt || item.updatedAt).filter((value): value is number => typeof value === 'number')
+    const startedAt = startedValues.length ? Math.min(...startedValues) : undefined
+    const finishedAt = TERMINAL_STATUSES.includes(status) && finishedValues.length ? Math.max(...finishedValues) : undefined
+    return {
+      id,
+      output,
+      tasks: sorted,
+      primary,
+      model: primary.model,
+      inputCount: sorted.length,
+      outputCount: sorted.reduce((sum, item) => sum + item.outputs.length, 0),
+      createdAt: Math.min(...sorted.map(item => item.createdAt)),
+      updatedAt: Math.max(...sorted.map(item => item.updatedAt)),
+      startedAt,
+      finishedAt,
+      durationMs: startedAt && finishedAt ? Math.max(0, finishedAt - startedAt) : undefined,
+      status,
+      progress: jobProgress(sorted),
+    }
   }
 
   function getJobById(id: string | null | undefined) {
-    if (!id) return null
-    return allJobs.value.find((job) => job.id === id) || null
+    return id ? jobsById.value.get(id)?.summary.value ?? null : null
   }
 
   function rememberSessionTasks(items: readonly Pick<SeparationTask, 'id'>[]) {
@@ -870,10 +900,19 @@ export const useTaskStore = defineStore('task', () => {
 
   async function persistTasks() {
     if (!ownsTaskHistory || !initialized.value || savedHistoryVersion === historyVersion) return
-    if (historySave?.version === historyVersion) return historySave.promise
+    if (historySave) {
+      if (historySave.version === historyVersion) return historySave.promise
+      // The original caller handles its write failure. Capture only the newest
+      // state after that write settles, including changes made while waiting.
+      await historySave.promise.catch(() => undefined)
+      return persistTasks()
+    }
     const version = historyVersion
+    // saveAppStore captures a synchronous JSON snapshot. Skip Vue proxy traversal
+    // for history, including tasks retained by a filtered array.
+    const history = compactWorkbenchTasks(toRaw(tasks.value).map(toRaw))
     const promise = saveAppStore('task-history', {
-      tasks: compactWorkbenchTasks(tasks.value).map(task => ({ ...task, logs: task.logs.slice(-120) })),
+      tasks: history.map(task => ({ ...task, logs: task.logs.slice(-120) })),
     } satisfies PersistedTaskState)
     historySave = { version, promise }
     try {
@@ -884,33 +923,41 @@ export const useTaskStore = defineStore('task', () => {
     }
   }
 
-  function queuePersist() {
-    if (!initialized.value) return
-    historyVersion++
+  function clearHistoryTimers() {
     if (saveTimer) clearTimeout(saveTimer)
-    saveTimer = setTimeout(() => {
-      saveTimer = null
-      void persistTasks().catch(error => studioLog.warn('Failed to persist task history', error))
-    }, 120)
+    if (progressPersistTimer) clearTimeout(progressPersistTimer)
+    saveTimer = progressPersistTimer = null
   }
 
-  function queueProgressPersist() {
-    if (!initialized.value) return
+  function savePendingHistory() {
+    clearHistoryTimers()
+    void persistTasks().catch(error => studioLog.warn('Failed to persist task history', error))
+  }
+
+  function queuePersist() {
+    if (!initialized.value || !ownsTaskHistory) return
     historyVersion++
-    if (progressPersistTimer) return
-    progressPersistTimer = setTimeout(() => {
-      progressPersistTimer = null
-      void persistTasks().catch(error => studioLog.warn('Failed to persist task history', error))
-    }, 800)
+    if (!saveTimer) saveTimer = setTimeout(savePendingHistory, 120)
+  }
+
+  // Running logs, progress and intermediate batch results share one snapshot.
+  // Submission, batch completion, cancellation and explicit edits save sooner.
+  function queueHistoryCheckpoint() {
+    if (!initialized.value || !ownsTaskHistory) return
+    historyVersion++
+    if (saveTimer || progressPersistTimer) return
+    progressPersistTimer = setTimeout(savePendingHistory, 3000)
   }
 
   if (ownsTaskHistory) {
+    onScopeDispose(clearHistoryTimers)
     // Cancellation and editor shutdown run first. Join an identical write or enqueue the newer snapshot.
     onScopeDispose(registerWindowCloseGuard(async () => {
       if (!initialized.value) return
-      if (saveTimer) clearTimeout(saveTimer)
-      if (progressPersistTimer) clearTimeout(progressPersistTimer)
-      saveTimer = progressPersistTimer = null
+      // A failed removal restores its records after the underlying write rejects.
+      // Finish that rollback before capturing the final snapshot.
+      if (pendingResultRemovals.size) await Promise.allSettled(pendingResultRemovals)
+      clearHistoryTimers()
       try {
         await persistTasks()
       } catch (error) {
@@ -1008,8 +1055,32 @@ export const useTaskStore = defineStore('task', () => {
     scheduleQueue()
   })
 
+  const workbenchTaskListeners = new Set<(task: SeparationTask) => void>()
+
+  function watchWorkbenchTasks(notify: (taskId?: string) => void, workflowId: string) {
+    const onUpdate = (task: SeparationTask) => {
+      if (task.runConfig?.workflowId === workflowId) notify(task.id)
+    }
+    workbenchTaskListeners.add(onUpdate)
+    // Only a change to the list needs a full snapshot. File updates are sent
+    // by touch(), without recursively observing logs, bindings or node data.
+    const stop = watch(
+      () => tasks.value.filter(task => task.runConfig?.workbench && task.runConfig.workflowId === workflowId),
+      (items, previous) => {
+        if (items.length !== previous.length || items.some((item, index) => item !== previous[index])) notify()
+      },
+    )
+    return () => {
+      stop()
+      workbenchTaskListeners.delete(onUpdate)
+    }
+  }
+
   function touch(task: SeparationTask) {
     task.updatedAt = Date.now()
+    if (task.runConfig?.workbench) {
+      for (const listener of workbenchTaskListeners) listener(task)
+    }
   }
 
   function applySelectedModelDefaults(
@@ -1145,7 +1216,10 @@ export const useTaskStore = defineStore('task', () => {
     catch (error) { legacyParameterChoices.value = previous; throw error }
   }
 
-  async function prepareInferenceSnapshot(name: string, context = cloneWorkflow(parameterContext.value)): Promise<ResolvedInferenceSnapshot> {
+  async function prepareInferenceEntry(
+    name: string,
+    context = cloneWorkflow(parameterContext.value),
+  ): Promise<{ info: ModelEntry; snapshot: ResolvedInferenceSnapshot }> {
     if (pendingLegacyParameters(name)) throw new Error(i18n.global.t('parameterEditor.migrationRequired'))
     const store = useModelStore()
     const revision = store.modelInferenceRevision
@@ -1160,7 +1234,11 @@ export const useTaskStore = defineStore('task', () => {
     if (resolved.issues.length) throw new Error(i18n.global.t(`parameterEditor.error.${resolved.issues[0]!.code}`, { field: resolved.issues[0]!.key }))
     const snapshot = createInferenceSnapshot(meta, resolved, mode, intent, tta ?? false)
     snapshot.sources.enable_tta = tta !== undefined ? 'custom' : 'runtime-default'
-    return snapshot
+    return { info, snapshot }
+  }
+
+  async function prepareInferenceSnapshot(name: string, context = cloneWorkflow(parameterContext.value)): Promise<ResolvedInferenceSnapshot> {
+    return (await prepareInferenceEntry(name, context)).snapshot
   }
 
   async function prepareInferenceSnapshots(names: string[]) {
@@ -1225,9 +1303,11 @@ export const useTaskStore = defineStore('task', () => {
       .filter(line => typeof line === 'string' || line.legacy || !task.logs.some(previous => typeof previous !== 'string' && previous.id === line.id))
     if (!normalized.length) return
     task.logs.push(...normalized)
-    task.logs = task.logs.slice(-getLogLimit(settings.developerMode))
+    const limit = getLogLimit(settings.developerMode)
+    if (task.logs.length > limit) task.logs.splice(0, task.logs.length - limit)
     touch(task)
-    queuePersist()
+    if (isTerminalTaskStatus(task.status)) queuePersist()
+    else queueHistoryCheckpoint()
   }
 
   function maxConcurrentSeparations() {
@@ -1235,7 +1315,7 @@ export const useTaskStore = defineStore('task', () => {
     return normalizeConcurrentSeparations(settings.maxConcurrentSeparations)
   }
 
-  function buildRunConfig(inferenceParams: Record<string, unknown>, modelType?: string | null, outputLayout: OutputLayout = 'folders', outputNaming?: OutputNamingConfig, snapshot?: ResolvedInferenceSnapshot): SeparationRunConfig {
+  function buildRunConfig(inferenceParams: Record<string, unknown>, modelType?: string | null, outputLayout: OutputLayout = 'folders', outputNaming?: OutputNamingConfig): SeparationRunConfig {
     const settings = useSettingsStore()
     const app = useAppStore()
     const runtimeDevice = settings.getRuntimeDeviceConfig(app.envInfo)
@@ -1251,13 +1331,19 @@ export const useTaskStore = defineStore('task', () => {
       deviceIds: runtimeDevice.deviceIds,
       outputFormat: settings.defaultFormat,
       selectedStems: [...selectedStems.value],
-      useTta: snapshot?.useTta ?? useTta.value,
+      useTta: useTta.value,
       debug: settings.developerMode,
       audioParams: settings.getAudioParams(),
-      inferenceParamsVersion: snapshot ? RESOLVED_INFERENCE_PARAMS_VERSION : CURRENT_INFERENCE_PARAMS_VERSION,
+      inferenceParamsVersion: CURRENT_INFERENCE_PARAMS_VERSION,
       inferenceParams: { ...inferenceParams },
-      ...(snapshot ? { resolvedInference: JSON.parse(JSON.stringify(snapshot)) } : {}),
     }
+  }
+
+  function applyInferenceSnapshot(config: SeparationRunConfig, snapshot: ResolvedInferenceSnapshot) {
+    config.inferenceParams = { ...snapshot.parameters }
+    config.inferenceParamsVersion = RESOLVED_INFERENCE_PARAMS_VERSION
+    config.resolvedInference = snapshot
+    config.useTta = snapshot.useTta
   }
 
   function workflowModelInferenceParams(definition: Record<string, unknown>) {
@@ -1392,15 +1478,15 @@ export const useTaskStore = defineStore('task', () => {
   function markTaskFinished(task: SeparationTask, at = Date.now()) {
     const firstCompletion = task.finishedAt == null
     task.finishedAt = at
-    task.durationMs = Math.max(0, at - (task.startedAt || task.createdAt))
+    const startedAt = task.startedAt ?? (task.batchStartedAt ? at : task.createdAt)
+    task.durationMs = Math.max(0, at - startedAt)
     if (!firstCompletion || !initialized.value || !isMainTaskOwner() || !isTauriRuntime()) return
 
     const settings = useSettingsStore()
     if (!settings.taskSystemNotifications || !settings.appPaths?.systemNotificationSupported) return
 
-    const jobId = taskJobId(task)
-    const batch = tasks.value.filter(item => taskJobId(item) === jobId)
-    if (batch.some(item => !isTerminalTaskStatus(item.status))) return
+    const batch = jobsById.value.get(taskJobId(task))?.members
+    if (!batch || batch.some(item => !isTerminalTaskStatus(item.status))) return
     const done = batch.filter(item => item.status === 'done').length
     const failed = batch.filter(item => item.status === 'failed').length
     if (!done && !failed) return
@@ -1452,10 +1538,6 @@ export const useTaskStore = defineStore('task', () => {
       logs: [localLogRecord('Queued', 'task.queued', 'info', { taskId: id })],
       runConfig: preparedConfig ? JSON.parse(JSON.stringify(preparedConfig)) : buildRunConfig(inferenceParams, modelType, outputLayout, outputNaming),
     }
-    tasks.value.unshift(task)
-    rememberSessionTasks([task])
-    activeTaskId.value = id
-    queuePersist()
     return task
   }
 
@@ -1484,21 +1566,28 @@ export const useTaskStore = defineStore('task', () => {
       logs: [localLogRecord(`Queued workflow: ${workflow.name}`, 'task.queued', 'info', { taskId: id })],
       runConfig: preparedConfig ? copyWorkflowRunConfig(preparedConfig) : buildWorkflowRunConfig(workflow, outputLayout, outputNaming),
     }
-    tasks.value.unshift(task)
-    rememberSessionTasks([task])
-    activeTaskId.value = id
-    queuePersist()
     return task
   }
 
+  function enqueueTasks(items: SeparationTask[]) {
+    if (!items.length) return
+    // History is newest first. Keep the caller's array in source order.
+    tasks.value.unshift(...[...items].reverse())
+    rememberSessionTasks(items)
+    activeTaskId.value = items[items.length - 1].id
+    queuePersist()
+    scheduleQueue()
+  }
+
   async function startQueuedTask(taskId: string) {
-    const task = tasks.value.find((item) => item.id === taskId)
+    const task = getTaskById(taskId)
     if (!task || task.status !== 'queued') return false
     rememberSessionTasks([task])
     const settings = useSettingsStore()
     const config = task.runConfig || buildRunConfig({})
     const { modelDir = settings.modelDir || null } = config
-    setTaskStatus(task.id, 'preparing', 'Preparing task')
+    setTaskStatus(task, 'preparing', 'Preparing task')
+    queuePersist()
     try {
       if ((config.inferenceParamsVersion || 0) > RESOLVED_INFERENCE_PARAMS_VERSION) throw new Error(i18n.global.t('parameterEditor.futureProtocol'))
       if (config.runMode === 'workflow') {
@@ -1506,7 +1595,7 @@ export const useTaskStore = defineStore('task', () => {
           workflowMetadataWaits.add(task.id)
           try { await useWorkflowNodeStore().load() }
           finally { workflowMetadataWaits.delete(task.id) }
-          if (tasks.value.find(item => item.id === task.id)?.status !== 'preparing') return false
+          if (getTaskById(task.id)?.status !== 'preparing') return false
         }
         validateWorkflowRunConfig(config)
         await invoke<{ taskId: string; started: boolean }>('start_workflow_inference', {
@@ -1576,16 +1665,23 @@ export const useTaskStore = defineStore('task', () => {
     }
   }
 
+  function prepareBatch(batchTasks: SeparationTask[], message: string) {
+    rememberSessionTasks(batchTasks)
+    const batchStartedAt = Date.now()
+    for (const task of batchTasks) {
+      task.batchStartedAt = batchStartedAt
+      setTaskStatus(task, 'preparing', message)
+    }
+    queuePersist()
+  }
+
   async function startBatchWorker(batchTasks: SeparationTask[]) {
     if (!batchTasks.length || batchTasks.some(task => task.status !== 'queued')) return false
-    rememberSessionTasks(batchTasks)
     const settings = useSettingsStore()
     const primary = batchTasks[0]
     const config = primary.runConfig || buildRunConfig({})
     const { modelDir = settings.modelDir || null } = config
-    batchTasks.forEach((task) => {
-      setTaskStatus(task.id, 'preparing', 'Preparing batch task')
-    })
+    prepareBatch(batchTasks, 'Preparing batch task')
     try {
       await invoke<{ taskId: string; started: boolean }>('start_separation', {
         payload: {
@@ -1638,14 +1734,11 @@ export const useTaskStore = defineStore('task', () => {
 
   async function startWorkflowBatchWorker(batchTasks: SeparationTask[]) {
     if (!batchTasks.length || batchTasks.some(task => task.status !== 'queued')) return false
-    rememberSessionTasks(batchTasks)
     const settings = useSettingsStore()
     const primary = batchTasks[0]
     const config = primary.runConfig || buildRunConfig({})
     const { modelDir = settings.modelDir || null } = config
-    batchTasks.forEach((task) => {
-      setTaskStatus(task.id, 'preparing', 'Preparing workflow batch task')
-    })
+    prepareBatch(batchTasks, 'Preparing workflow batch task')
     try {
       if (detectWorkflowFormat(config.workflowDefinition) === 'graph' && !countWorkflowSaveOutputs(config.workflowDefinition!)) {
         for (const task of batchTasks) workflowMetadataWaits.add(task.id)
@@ -1653,7 +1746,10 @@ export const useTaskStore = defineStore('task', () => {
         finally { for (const task of batchTasks) workflowMetadataWaits.delete(task.id) }
         if (batchTasks.some(task => task.status !== 'preparing')) {
           for (const task of batchTasks) {
-            if (task.status === 'preparing') setTaskStatus(task.id, 'queued', 'Queued')
+            if (task.status === 'preparing') {
+              task.batchStartedAt = undefined
+              setTaskStatus(task, 'queued', 'Queued')
+            }
           }
           queuePersist()
           scheduleQueue()
@@ -1744,13 +1840,11 @@ export const useTaskStore = defineStore('task', () => {
     }
   }
 
-  function setTaskStatus(id: string, status: TaskStatus, message?: string, progress?: number) {
+  function setTaskStatus(task: SeparationTask, status: TaskStatus, message?: string, progress?: number) {
     const settings = useSettingsStore()
-    const task = tasks.value.find((item) => item.id === id)
-    if (!task) return
     if (TERMINAL_STATUSES.includes(task.status) && !TERMINAL_STATUSES.includes(status)) return
     const meta = STAGE_META[status]
-    if (status !== 'queued') markTaskStarted(task)
+    if (status !== 'queued' && !task.batchStartedAt) markTaskStarted(task)
     task.status = status
     task.stageLabel = meta.label
     task.message = message || meta.label
@@ -1767,22 +1861,35 @@ export const useTaskStore = defineStore('task', () => {
         ? normalizedProgress
         : Math.max(task.progress || 0, normalizedProgress)
     task.logs.push(localLogRecord(task.message, `task.${status}`, status === 'failed' ? 'error' : 'info', { taskId: task.id }))
-    task.logs = task.logs.slice(-getLogLimit(settings.developerMode))
+    const limit = getLogLimit(settings.developerMode)
+    if (task.logs.length > limit) task.logs.splice(0, task.logs.length - limit)
     touch(task)
-    if (TERMINAL_STATUSES.includes(status)) markTaskFinished(task, task.updatedAt)
-    queuePersist()
+    if (isTerminalTaskStatus(status)) {
+      markTaskFinished(task, task.updatedAt)
+      queuePersist()
+    } else {
+      queueHistoryCheckpoint()
+    }
   }
 
   function handleWorkerEvent(event: any) {
     const taskId = event?.taskId
     if (!taskId) return
-    const task = tasks.value.find((item) => item.id === taskId)
+    const task = getTaskById(taskId)
     if (!task) return
     if (event.type === 'task_started') {
-      setTaskStatus(taskId, 'preparing', 'Task started', 6)
+      if (isTerminalTaskStatus(task.status)) return
+      // Workflow batches start each file separately. Model batches announce
+      // all inputs up front and only enter 'separating' when that file runs.
+      if (task.batchStartedAt && task.runConfig?.runMode === 'workflow') {
+        markTaskStarted(task, workerEventTime(event.timestamp))
+      }
+      setTaskStatus(task, 'preparing', 'Task started', 6)
     } else if (event.type === 'task_stage') {
+      if (isTerminalTaskStatus(task.status)) return
       const stage = normalizeStatus(event.payload?.stage)
-      setTaskStatus(taskId, stage, event.payload?.message || STAGE_META[stage].label, event.payload?.progress)
+      if (task.batchStartedAt && stage === 'separating') markTaskStarted(task, workerEventTime(event.timestamp))
+      setTaskStatus(task, stage, event.payload?.message || STAGE_META[stage].label, event.payload?.progress)
     } else if (event.type === 'workflow_node_parameters') {
       const actual = event.payload
       if (!actual || !Object.hasOwn(task.runConfig?.workflowParameters?.nodes || {}, actual.nodeId)
@@ -1791,7 +1898,8 @@ export const useTaskStore = defineStore('task', () => {
         [actual.nodeId]: { parameters: actual.parameters, sources: actual.sources, useTta: actual.useTta,
           ...(typeof actual.fingerprint === 'string' ? { fingerprint: actual.fingerprint } : {}),
           ...(actual.nativeExtras ? { nativeExtras: actual.nativeExtras } : {}) } }
-      queueProgressPersist()
+      touch(task)
+      queueHistoryCheckpoint()
     } else if (event.type === 'workflow_execution') {
       // Native graph execution supplies explicit lifecycle events. Do not infer
       // node completion from a progress fraction: output collection still runs
@@ -1810,7 +1918,7 @@ export const useTaskStore = defineStore('task', () => {
       const fraction = typeof payload.overallFraction === 'number' && Number.isFinite(payload.overallFraction)
         ? clamp(payload.overallFraction, 0, 1) : undefined
       task.status = 'separating'
-      markTaskStarted(task)
+      markTaskStarted(task, workerEventTime(event.timestamp))
       task.stageLabel = STAGE_META.separating.label
       task.message = message || STAGE_META.separating.label
       if (fraction !== undefined) task.progress = Math.max(task.progress || 0, Math.min(90, 35 + fraction * 55))
@@ -1858,7 +1966,7 @@ export const useTaskStore = defineStore('task', () => {
         }
       }
       touch(task)
-      queueProgressPersist()
+      queueHistoryCheckpoint()
     } else if (event.type === 'task_progress') {
       // Terminal states are monotonic. A worker may flush a progress line after
       // cancellation or failure has already been observed; never resurrect it.
@@ -1890,7 +1998,9 @@ export const useTaskStore = defineStore('task', () => {
         task.currentNodeId = complete ? undefined : nodeId
       }
       task.status = stage
-      if (stage !== 'queued') markTaskStarted(task)
+      if (stage !== 'queued' && (!task.batchStartedAt || stage === 'separating')) {
+        markTaskStarted(task, workerEventTime(event.timestamp))
+      }
       task.stageLabel = STAGE_META[stage].label
       task.message = detail || STAGE_META[stage].label
       task.progressCurrent = nextCurrent
@@ -1914,7 +2024,7 @@ export const useTaskStore = defineStore('task', () => {
         task.lastProgressAt = Date.now()
       }
       touch(task)
-      queueProgressPersist()
+      queueHistoryCheckpoint()
     } else if (event.type === 'task_log' || event.type === 'worker_log') {
       const record = workerLogRecord(event)
       if ((record.level === 'debug' || record.level === 'trace') && !useSettingsStore().developerMode) return
@@ -1958,12 +2068,13 @@ export const useTaskStore = defineStore('task', () => {
         task.stageLabel = STAGE_META.failed.label
         task.progress = 100
       }
-      if (!recoverable) markTaskFinished(task)
+      if (!recoverable) markTaskFinished(task, workerEventTime(event.timestamp))
       appendTaskLogs(task, errorRecord)
     } else if (event.type === 'task_done') {
       if (isTerminalTaskStatus(task.status)) return
       task.status = 'done'
-      markTaskStarted(task)
+      const finishedAt = workerEventTime(event.timestamp)
+      markTaskStarted(task, finishedAt)
       task.message = 'Done'
       task.stageLabel = STAGE_META.done.label
       task.progress = 100
@@ -1990,14 +2101,12 @@ export const useTaskStore = defineStore('task', () => {
         : outputsFromFiles(task.output, task.files, event.payload?.outputFormat || 'wav', task.outputPrefix, task.input, windowsPaths.value)
       task.error = undefined
       touch(task)
-      markTaskFinished(task, task.updatedAt)
-      queuePersist()
+      markTaskFinished(task, finishedAt)
     } else if (event.type === 'task_cancelled') {
       if (isTerminalTaskStatus(task.status)) return
       if (task.currentNodeId && task.nodeStates?.[task.currentNodeId]) task.nodeStates[task.currentNodeId].status = 'cancelled'
       appendWorkflowNodeLogs(task, task.currentNodeId, localLogRecord(event.payload?.message || 'Cancelled', 'task.cancelled', 'info', { taskId: task.id, nodeId: task.currentNodeId }))
       task.status = 'cancelled'
-      markTaskStarted(task)
       task.message = event.payload?.message || 'Cancelled'
       task.stageLabel = STAGE_META.cancelled.label
       task.progress = 100
@@ -2005,10 +2114,18 @@ export const useTaskStore = defineStore('task', () => {
       task.progressTotal = undefined
       task.progressDetail = undefined
       touch(task)
-      markTaskFinished(task, task.updatedAt)
+      markTaskFinished(task, workerEventTime(event.timestamp))
       queuePersist()
     }
-    if (TERMINAL_STATUSES.includes(task.status)) scheduleQueue()
+    if (!isTerminalTaskStatus(task.status)) return
+    // A failed or cancelled file also leaves the slot occupied until its batch finishes.
+    const batch = task.batchStartedAt ? jobsById.value.get(taskJobId(task))?.members : undefined
+    const stillRunning = batch?.some(item => !isTerminalTaskStatus(item.status))
+    if (event.type === 'task_done') {
+      if (stillRunning) queueHistoryCheckpoint()
+      else queuePersist()
+    }
+    if (!stillRunning) scheduleQueue()
   }
 
   function addInputFiles(paths: string[]) {
@@ -2024,65 +2141,67 @@ export const useTaskStore = defineStore('task', () => {
 
   function enqueueAudioTrackProbe(path: string) {
     retryableAudioTrackProbes.delete(path)
-    const errors = { ...audioTrackProbeErrors.value }
-    delete errors[path]
-    audioTrackProbeErrors.value = errors
+    delete audioTrackProbeErrors.value[path]
     const generation = ++audioTrackProbeGeneration
-    audioTrackProbeCurrentGeneration.value = { ...audioTrackProbeCurrentGeneration.value, [path]: generation }
-    audioTrackProbeState.value = { ...audioTrackProbeState.value, [path]: 'loading' }
-    audioTrackProbeQueue.push({ path, generation })
+    audioTrackProbeCurrentGeneration.set(path, generation)
+    audioTrackProbeState.value[path] = 'loading'
+    audioTrackProbeQueue.set(path, generation)
     void drainAudioTrackProbeQueue()
   }
 
   function drainAudioTrackProbeQueue() {
     if (audioTrackProbeDrain) return audioTrackProbeDrain
-    audioTrackProbeDrain = (async () => {
-      while (audioTrackProbeQueue.length) {
+    // Coalesce synchronous imports and retries before starting a Python worker.
+    audioTrackProbeDrain = Promise.resolve().then(async () => {
+      while (audioTrackProbeQueue.size) {
         const runtimeGeneration = audioTrackRuntimeGeneration
-        const batch = audioTrackProbeQueue.splice(0, 8)
-        const paths = batch.map(item => item.path)
+        const batch = new Map<string, number>()
+        for (const [path, generation] of audioTrackProbeQueue) {
+          batch.set(path, generation)
+          audioTrackProbeQueue.delete(path)
+          if (batch.size === AUDIO_TRACK_PROBE_BATCH_SIZE) break
+        }
+        const paths = [...batch.keys()]
         try {
           const metadata = await invoke<{ audioTracksByPath?: Record<string, AudioTrackInfo[]>; audioTrackErrorsByPath?: Record<string, string>; audioTrackSelectionSupported?: boolean }>('get_audio_metadata', { payload: { paths } })
           if (runtimeGeneration !== audioTrackRuntimeGeneration) continue
           const supported = metadata?.audioTrackSelectionSupported === true
           audioTrackSelectionSupported.value = supported
-          for (const { path, generation } of batch) {
-            const current = inputFiles.value.includes(path) && audioTrackProbeCurrentGeneration.value[path] === generation && audioTrackProbeState.value[path] === 'loading'
+          for (const [path, generation] of batch) {
+            const current = audioTrackProbeCurrentGeneration.get(path) === generation
             if (!current) continue
             const tracks = metadata?.audioTracksByPath?.[path] || []
             const error = metadata?.audioTrackErrorsByPath?.[path]
             retryableAudioTrackProbes.delete(path)
             if (error) {
-              audioTrackProbeState.value = { ...audioTrackProbeState.value, [path]: 'failed' }
-              audioTrackProbeErrors.value = { ...audioTrackProbeErrors.value, [path]: error }
+              audioTrackProbeState.value[path] = 'failed'
+              audioTrackProbeErrors.value[path] = error
               continue
             }
             const previousSelection = inputTrackSelection.value[path]
             if (supported && (tracks.length > 1 || previousSelection !== undefined && tracks.length > 0)) {
-              inputAudioTracks.value = { ...inputAudioTracks.value, [path]: tracks }
-              inputTrackSelection.value = { ...inputTrackSelection.value, [path]: tracks
+              inputAudioTracks.value[path] = tracks
+              inputTrackSelection.value[path] = tracks
                 .filter(track => previousSelection === undefined || previousSelection.includes(track.index))
-                .map(track => track.index) }
+                .map(track => track.index)
             }
-            const nextState = { ...audioTrackProbeState.value }
-            delete nextState[path]
-            audioTrackProbeState.value = nextState
+            delete audioTrackProbeState.value[path]
           }
         } catch (error) {
           if (runtimeGeneration !== audioTrackRuntimeGeneration) continue
           const detail = error instanceof Error ? error.message : typeof error === 'string' ? error : ''
-          for (const { path, generation } of batch) {
-            if (inputFiles.value.includes(path) && audioTrackProbeCurrentGeneration.value[path] === generation && audioTrackProbeState.value[path] === 'loading') {
+          for (const [path, generation] of batch) {
+            if (audioTrackProbeCurrentGeneration.get(path) === generation) {
               retryableAudioTrackProbes.add(path)
-              audioTrackProbeState.value = { ...audioTrackProbeState.value, [path]: 'failed' }
-              audioTrackProbeErrors.value = { ...audioTrackProbeErrors.value, [path]: detail || i18n.global.t('separate.audioTrackProbeFailed') }
+              audioTrackProbeState.value[path] = 'failed'
+              audioTrackProbeErrors.value[path] = detail || i18n.global.t('separate.audioTrackProbeFailed')
             }
           }
         }
       }
-    })().finally(() => {
+    }).finally(() => {
       audioTrackProbeDrain = null
-      if (audioTrackProbeQueue.length) void drainAudioTrackProbeQueue()
+      if (audioTrackProbeQueue.size) void drainAudioTrackProbeQueue()
     })
     return audioTrackProbeDrain
   }
@@ -2098,7 +2217,7 @@ export const useTaskStore = defineStore('task', () => {
   }
 
   function retryAudioTrackProbe(path: string) {
-    if (!inputFiles.value.includes(path) || audioTrackProbeState.value[path] !== 'failed') return false
+    if (audioTrackProbeState.value[path] !== 'failed') return false
     enqueueAudioTrackProbe(path)
     return true
   }
@@ -2118,12 +2237,12 @@ export const useTaskStore = defineStore('task', () => {
   }, () => {
     audioTrackRuntimeGeneration++
     audioTrackSelectionSupported.value = null
-    audioTrackProbeQueue = []
+    audioTrackProbeQueue.clear()
     retryableAudioTrackProbes.clear()
     inputAudioTracks.value = {}
     audioTrackProbeState.value = {}
     audioTrackProbeErrors.value = {}
-    audioTrackProbeCurrentGeneration.value = {}
+    audioTrackProbeCurrentGeneration.clear()
     // Keep explicit choices while new metadata is loading. Reconcile them
     // against the new tracks instead of silently selecting every track again.
     for (const path of inputFiles.value) {
@@ -2150,15 +2269,15 @@ export const useTaskStore = defineStore('task', () => {
   }
 
   function clearAudioTrackInputState(paths: string[]) {
-    if (!paths.length) return
-    const removed = new Set(paths)
-    for (const path of removed) retryableAudioTrackProbes.delete(path)
-    audioTrackProbeQueue = audioTrackProbeQueue.filter(item => !removed.has(item.path))
-    inputAudioTracks.value = Object.fromEntries(Object.entries(inputAudioTracks.value).filter(([path]) => !removed.has(path)))
-    inputTrackSelection.value = Object.fromEntries(Object.entries(inputTrackSelection.value).filter(([path]) => !removed.has(path)))
-    audioTrackProbeState.value = Object.fromEntries(Object.entries(audioTrackProbeState.value).filter(([path]) => !removed.has(path))) as Record<string, 'loading' | 'failed'>
-    audioTrackProbeErrors.value = Object.fromEntries(Object.entries(audioTrackProbeErrors.value).filter(([path]) => !removed.has(path)))
-    audioTrackProbeCurrentGeneration.value = Object.fromEntries(Object.entries(audioTrackProbeCurrentGeneration.value).filter(([path]) => !removed.has(path)))
+    for (const path of paths) {
+      retryableAudioTrackProbes.delete(path)
+      audioTrackProbeQueue.delete(path)
+      audioTrackProbeCurrentGeneration.delete(path)
+      delete inputAudioTracks.value[path]
+      delete inputTrackSelection.value[path]
+      delete audioTrackProbeState.value[path]
+      delete audioTrackProbeErrors.value[path]
+    }
   }
 
   function moveInputFile(fromIndex: number, toIndex: number) {
@@ -2299,7 +2418,7 @@ export const useTaskStore = defineStore('task', () => {
   }
 
   function getTaskById(id: string) {
-    return tasks.value.find((task) => task.id === id) || null
+    return tasksById.value.get(id) || null
   }
 
   function focusResultTask(id: string | null) {
@@ -2327,7 +2446,7 @@ export const useTaskStore = defineStore('task', () => {
   }
 
   function removeTask(id: string) {
-    const target = tasks.value.find((task) => task.id === id)
+    const target = getTaskById(id)
     if (!target) return
     // 任务页删除仅隐藏日志记录，不影响结果页与磁盘文件
     target.taskHidden = true
@@ -2375,7 +2494,13 @@ export const useTaskStore = defineStore('task', () => {
     return removeResults([id])
   }
 
-  async function removeResults(ids: string[]) {
+  function removeResults(ids: string[]) {
+    const removal = persistResultRemoval(ids)
+    pendingResultRemovals.add(removal)
+    return removal.finally(() => pendingResultRemovals.delete(removal))
+  }
+
+  async function persistResultRemoval(ids: string[]) {
     const related = getRemovalTasks(ids)
     if (!related.length) return 0
     const removedIds = new Set(related.map(task => task.id))
@@ -2465,7 +2590,7 @@ export const useTaskStore = defineStore('task', () => {
   }
 
   async function cancelTask(id: string) {
-    const task = tasks.value.find((item) => item.id === id)
+    const task = getTaskById(id)
     if (!task) return false
     if (cancelBeforeExecution(task)) {
       scheduleQueue()
@@ -2490,7 +2615,7 @@ export const useTaskStore = defineStore('task', () => {
   async function cancelWorkbenchJob(jobId: string) {
     const targets = tasks.value.filter(task => (task.jobId || task.id) === jobId && !isTerminalTaskStatus(task.status))
     // Remove the entire queued remainder before any cancellation can resume scheduling.
-    for (const target of targets.filter(task => task.status === 'queued')) setTaskStatus(target.id, 'cancelled', 'Cancelled')
+    for (const target of targets.filter(task => task.status === 'queued')) setTaskStatus(target, 'cancelled', 'Cancelled')
     for (const target of targets) {
       if (!isTerminalTaskStatus(target.status)) await cancelTask(target.id)
     }
@@ -2554,10 +2679,7 @@ export const useTaskStore = defineStore('task', () => {
     if (submittedRuntimeGeneration !== audioTrackRuntimeGeneration) {
       throw new Error(i18n.global.t('separate.audioTrackRuntimeChanged'))
     }
-    preparedConfig.inferenceParams = { ...snapshot.parameters }
-    preparedConfig.inferenceParamsVersion = RESOLVED_INFERENCE_PARAMS_VERSION
-    preparedConfig.resolvedInference = snapshot
-    preparedConfig.useTta = snapshot.useTta
+    applyInferenceSnapshot(preparedConfig, snapshot)
     const createdTasks = targets.map((input, batchIndex) => createQueuedTask(
       input,
       model,
@@ -2572,7 +2694,7 @@ export const useTaskStore = defineStore('task', () => {
       audioTracksByInput.get(input),
     ))
     modelStore.recordModelUse(model)
-    scheduleQueue()
+    enqueueTasks(createdTasks)
     return { succeeded: targets.length, failed: 0, total: targets.length, jobId, tasks: createdTasks }
   }
 
@@ -2630,7 +2752,7 @@ export const useTaskStore = defineStore('task', () => {
       batchIndex,
       config,
     ))
-    scheduleQueue()
+    enqueueTasks(createdTasks)
     return { succeeded: targets.length, failed: 0, total: targets.length, jobId, tasks: createdTasks }
   }
   async function startWorkbenchInference(workflow: WorkflowEntry, bindings: WorkflowRuntimeBindings) {
@@ -2658,13 +2780,12 @@ export const useTaskStore = defineStore('task', () => {
       }
       return created
     })
-    queuePersist()
-    scheduleQueue()
+    enqueueTasks(createdTasks)
     return { jobId, tasks: createdTasks, total: createdTasks.length }
   }
 
-  function enqueueRetryTask(taskId: string, group?: { jobId: string; batchIndex: number }) {
-    const existing = tasks.value.find((t) => t.id === taskId)
+  function createRetryTask(taskId: string, group?: { jobId: string; batchIndex: number }) {
+    const existing = getTaskById(taskId)
     if (!existing) return
     if (existing.runConfig?.workbench && existing.runConfig.workflowDefinition) {
       const config = { ...existing.runConfig }
@@ -2675,9 +2796,8 @@ export const useTaskStore = defineStore('task', () => {
         definition: snapshot.sourceDefinition, format: detectWorkflowFormat(snapshot.sourceDefinition),
         formatVersion: WORKFLOW_FORMAT_VERSION, createdAt: existing.createdAt, updatedAt: snapshot.sourceUpdatedAt,
       }, group?.jobId, existing.jobOutput || existing.output, config.outputLayout, config.outputNaming, group?.batchIndex, config)
-      const queued = tasks.value.find(task => task.id === created.id)!
-      queued.output = existing.output
-      queued.retryOf = existing.id
+      created.output = existing.output
+      created.retryOf = existing.id
       return created
     }
     const outputLayout = normalizeOutputLayout(existing.runConfig?.outputLayout)
@@ -2729,8 +2849,8 @@ export const useTaskStore = defineStore('task', () => {
   }
 
   async function retryTask(taskId: string) {
-    const task = enqueueRetryTask(taskId)
-    if (task) scheduleQueue()
+    const task = createRetryTask(taskId)
+    if (task) enqueueTasks([task])
     return task
   }
 
@@ -2746,54 +2866,102 @@ export const useTaskStore = defineStore('task', () => {
       const group = groups.get(key) || { jobId: createRunId('job'), batchIndex: 0 }
       groups.set(key, group)
       try {
-        const next = enqueueRetryTask(previous.id, group)
+        const next = createRetryTask(previous.id, group)
         if (next) { created.push(next); group.batchIndex++ }
       } catch (error) {
         errors.push({ taskId: previous.id, message: error instanceof Error ? error.message : String(error) })
       }
     }
     // Preserve complete retry groups before handing any of them to a Worker.
-    if (created.length) scheduleQueue()
+    enqueueTasks(created)
     return { tasks: created, errors }
   }
 
-  async function rerunTaskWithCurrentParameters(taskId: string, group?: { jobId: string; batchIndex: number }) {
-    const previous = tasks.value.find(item => item.id === taskId)
-    if (!previous || previous.runConfig?.runMode === 'workflow') return
-    const oldStems = [...(previous.runConfig?.selectedStems || [])]
-    const outputLayout = separateOutputLayout.value
+  async function rerunWithCurrentParameters(candidates: SeparationTask[]) {
+    const created: SeparationTask[] = []
+    const errors: { taskId: string; message: string }[] = []
+    const groups = new Map<string, { items: SeparationTask[]; config: SeparationRunConfig; selected: string[] }>()
+    const sourceJobs = new Set<string>()
     const outputRoot = separateOutputDir.value
-    const snapshot = await prepareInferenceSnapshot(previous.model)
-    const entry = useModelStore().models.find(item => item.name === previous.model)
-    const config = buildRunConfig(snapshot.parameters, entry?.modelType || previous.runConfig?.modelType, outputLayout, undefined, snapshot)
-    config.selectedStems = oldStems
-    const created = createQueuedTask(previous.input, previous.model, snapshot.parameters, config.modelType, group?.jobId, outputRoot, outputLayout, undefined, group?.batchIndex, config, previous.audioTracks)
-    created.retryOf = previous.id
-    if (!group) scheduleQueue()
-    return created
+    const outputLayout = separateOutputLayout.value
+    const namingTemplate = separateOutputNamingTemplate.value
+    const stemOrder = [...separateCustomStemOrder.value]
+    const context = cloneWorkflow(parameterContext.value)
+    const store = useModelStore()
+
+    // A worker uses the first file's config for the entire batch. Freeze output
+    // settings before requesting metadata and keep incompatible stems apart.
+    for (const item of candidates) {
+      const source = taskJobId(item)
+      if (item.runConfig?.runMode === 'workflow' || preparingRerunJobs.value.has(source)) continue
+      const selected = item.runConfig?.selectedStems || []
+      const key = JSON.stringify([source, item.model, selected])
+      let group = groups.get(key)
+      if (!group) {
+        const config = buildRunConfig({}, item.runConfig?.modelType, outputLayout)
+        config.selectedStems = [...selected]
+        group = { items: [], config, selected: [...selected] }
+        groups.set(key, group)
+        sourceJobs.add(source)
+      }
+      group.items.push(item)
+    }
+
+    const snapshots = new Map<string, Promise<{ info: ModelEntry; snapshot: ResolvedInferenceSnapshot }>>()
+    sourceJobs.forEach(id => preparingRerunJobs.value.add(id))
+    try {
+      for (const { items, config, selected } of groups.values()) {
+        const model = items[0].model
+        let info: ModelEntry
+        try {
+          const prepared = snapshots.get(model) || prepareInferenceEntry(model, context)
+          snapshots.set(model, prepared)
+          const resolved = await prepared
+          info = resolved.info
+          applyInferenceSnapshot(config, resolved.snapshot)
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error)
+          for (const item of items) errors.push({ taskId: item.id, message })
+          continue
+        }
+        const entry = store.models.find(item => item.name === model)
+        config.modelType = info.modelType || entry?.modelType || config.modelType
+        const stems = selected.length ? selected : parseModelInstruments(info.configInstruments || entry?.configInstruments)
+        config.outputNaming = normalizeOutputNaming(
+          buildOutputNaming(namingTemplate, stems.length ? normalizeStemOrder(stemOrder, stems) : stemOrder),
+        )
+        const jobId = createRunId('job')
+        items.forEach((item, index) => {
+          const next = createQueuedTask(item.input, model, config.inferenceParams, config.modelType,
+            jobId, outputRoot, config.outputLayout, config.outputNaming, index, config, item.audioTracks)
+          next.retryOf = item.id
+          created.push(next)
+        })
+      }
+      enqueueTasks(created)
+      return { tasks: created, errors }
+    } finally {
+      sourceJobs.forEach(id => preparingRerunJobs.value.delete(id))
+    }
+  }
+
+  async function rerunTaskWithCurrentParameters(taskId: string) {
+    const previous = getTaskById(taskId)
+    if (!previous) return
+    const result = await rerunWithCurrentParameters([previous])
+    if (result.errors.length) throw new Error(result.errors[0].message)
+    return result.tasks[0]
   }
 
   async function rerunFailedTasksWithCurrentParameters(taskIds: string[]) {
     const ids = new Set(taskIds)
     const candidates = failedTasksToRetry(tasks.value.filter(task => ids.has(task.id)), tasks.value)
-      .filter(task => task.runConfig?.runMode !== 'workflow')
-    const group = { jobId: createRunId('job'), batchIndex: 0 }
-    const created: SeparationTask[] = []
-    const errors: { taskId: string; message: string }[] = []
-    for (const previous of sortJobTasks(candidates)) {
-      try {
-        const next = await rerunTaskWithCurrentParameters(previous.id, group)
-        if (next) { created.push(next); group.batchIndex++ }
-      } catch (error) {
-        errors.push({ taskId: previous.id, message: error instanceof Error ? error.message : String(error) })
-      }
-    }
-    if (created.length) scheduleQueue()
-    return { tasks: created, errors }
+    return rerunWithCurrentParameters(sortJobTasks(candidates))
   }
 
   return {
     cancelWorkbenchJob,
+    watchWorkbenchTasks,
     startWorkbenchInference,
     initialized,
     tasks,
@@ -2806,6 +2974,7 @@ export const useTaskStore = defineStore('task', () => {
     resultTasks,
     allJobs,
     resultJobs,
+    sessionTasks,
     sessionJobs,
     queuedTasks,
     failedTasks,
@@ -2904,6 +3073,7 @@ export const useTaskStore = defineStore('task', () => {
     startWorkflowInference,
     retryTask,
     retryFailedTasks,
+    preparingRerunJobs,
     rerunTaskWithCurrentParameters,
     rerunFailedTasksWithCurrentParameters,
     scheduleQueue,

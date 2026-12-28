@@ -948,18 +948,27 @@ fn forward_python_terminal_log(app: &AppHandle, line: &str) -> bool {
     true
 }
 
+fn batch_stderr_record(task_ids: &[String], line: &str) -> LogRecord {
+    let mut record = legacy_stderr(line);
+    match task_ids {
+        [] => {}
+        [id] => record.task_id = Some(id.clone()),
+        ids => {
+            let count = ids.len().min(session_log::MAX_CONTEXT_ARRAY_ITEMS);
+            record.context.insert("taskIds".into(), serde_json::json!(&ids[..count]));
+            if count < ids.len() {
+                record.context.insert("taskIdsOmitted".into(), (ids.len() - count).into());
+            }
+        }
+    }
+    record
+}
+
 fn emit_batch_stderr(app: &AppHandle, task_ids: &[String], line: String) {
-    let mut record = legacy_stderr(&line);
-    if task_ids.len() == 1 {
-        record.task_id = task_ids.first().cloned();
-    }
-    if task_ids.len() > 1 {
-        record
-            .context
-            .insert("taskIds".into(), serde_json::json!(task_ids));
-    }
-    let record = session_log::append_record(app, record);
-    for task_id in task_ids {
+    // A shared stderr pipe (including tqdm) cannot identify the current file.
+    // Keep one session record. Per-file messages already arrive via the protocol.
+    let record = session_log::append_record(app, batch_stderr_record(task_ids, &line));
+    if let Some(task_id) = &record.task_id {
         let _ = app.emit(
             "pymss://worker-event",
             serde_json::json!({
@@ -2314,6 +2323,21 @@ mod tests {
         for code in [None, Some(0), Some(1), Some(-9)] {
             assert!(super::native_worker_failure(code, fault).is_none());
         }
+    }
+
+    #[test]
+    fn batch_stderr_is_session_scoped_and_single_file_diagnostics_keep_their_task() {
+        let ids: Vec<_> = (0..180).map(|i| format!("task-{i}")).collect();
+        for line in ["\rTotal progress: 100%|##########| 1/1", "decoder warning"] {
+            let shared = super::batch_stderr_record(&ids, line);
+            assert!(shared.task_id.is_none());
+            assert_eq!(shared.context["taskIds"].as_array().unwrap().len(), 32);
+            assert_eq!(shared.context["taskIdsOmitted"], 148);
+            let single = super::batch_stderr_record(&ids[..1], line);
+            assert_eq!(single.task_id.as_deref(), Some("task-0"));
+            assert!(!single.context.contains_key("taskIds"));
+        }
+        assert!(super::batch_stderr_record(&[], "idle").task_id.is_none());
     }
 
     #[test]

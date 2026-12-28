@@ -188,6 +188,12 @@ def run_command(command: str, payload: dict) -> int:
 CANCELLED_EXIT_CODE = 130
 
 
+def _cancelled_exit(cancelled: TaskCancelled | None = None) -> int:
+    if cancelled is None or not cancelled.device_work_finished:
+        finish_device_work()
+    return CANCELLED_EXIT_CODE
+
+
 def run_protocol_command(command: str, payload: dict) -> int:
     with protocol_logging(
         command,
@@ -227,10 +233,9 @@ def serve() -> int:
             watch_cancellation(payload)
             try:
                 code = run_protocol_command(command, payload)
-            except TaskCancelled:
+            except TaskCancelled as cancelled:
                 # Studio has already recorded the cancellation and does not reuse this process.
-                finish_device_work()
-                return CANCELLED_EXIT_CODE
+                return _cancelled_exit(cancelled)
             except RocmWorkerAbort as aborted:
                 code = emit_error(getattr(aborted.error, "code", "ROCM_CONTEXT_LOST"), str(aborted.error),
                                   task_id=payload.get("taskId"), extra={"workerRestartRequired": True})
@@ -241,8 +246,7 @@ def serve() -> int:
                 code = emit_error("UNKNOWN_ERROR", str(exc), traceback.format_exc(), task_id=payload.get("taskId"))
             if cancellation_requested():
                 # Cancelled after the last progress report, while outputs were being written.
-                finish_device_work()
-                return CANCELLED_EXIT_CODE
+                return _cancelled_exit()
             poisoned = rocm_worker_poisoned()
             emit("command_finished", {"code": (code or 1) if poisoned else code})
             if poisoned:
@@ -262,9 +266,8 @@ def main(argv: list[str]) -> int:
         code = run_protocol_command(args.command, payload)
         debug_log("worker.exit", command=args.command, code=code)
         return code
-    except TaskCancelled:
-        finish_device_work()
-        return CANCELLED_EXIT_CODE
+    except TaskCancelled as cancelled:
+        return _cancelled_exit(cancelled)
     except RocmWorkerAbort as aborted:
         return emit_error(getattr(aborted.error, "code", "ROCM_CONTEXT_LOST"), str(aborted.error),
                           task_id=payload.get("taskId"), extra={"workerRestartRequired": True})

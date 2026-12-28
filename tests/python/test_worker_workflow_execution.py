@@ -21,15 +21,12 @@ class WorkflowInvocationTests(unittest.TestCase):
     def run_graph(self, run_dag):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            definition = root / "workflow.json"
-            definition.write_text('{"nodes": []}', encoding="utf-8")
             graph = types.SimpleNamespace(
                 EXECUTION_EVENT_VERSION=1,
-                load_comfy_file=lambda _: types.SimpleNamespace(nodes=[]),
+                load_comfy_graph=lambda _: types.SimpleNamespace(nodes=[]),
                 run_dag=run_dag,
             )
             with patch.object(worker_workflows, "_workflow_graph", return_value=graph), \
-                 patch.object(worker_workflows, "_write_workflow_file", return_value=(definition, "comfy")), \
                  patch("worker_plugins.operation_runtime"), \
                  patch("worker_workflow_logs.workflow_logging", return_value=nullcontext(types.SimpleNamespace(logger=None))):
                 return worker_workflows._run_pymss(
@@ -124,6 +121,38 @@ class WorkflowProgressTests(unittest.TestCase):
 
 
 class WorkflowDeviceTests(unittest.TestCase):
+    def test_simple_workflow_replaces_compiler_gpu_zero_for_inherited_and_matching_devices(self):
+        for backend in ("cuda", "xpu"):
+            with self.subTest(backend=backend):
+                inherited = ["model", "auto", True, "modelscope", "0", False]
+                matching = ["model", "bs_roformer", backend, "0", False]
+                cpu = ["model", "cpu", True, "modelscope", "0", False]
+                dag = types.SimpleNamespace(nodes=[
+                    types.SimpleNamespace(type="mss_separate", data={"widgets_values": inherited}),
+                    types.SimpleNamespace(type="custom_mss_separate", data={"widgets_values": matching}),
+                    types.SimpleNamespace(type="vr_separate", data={"widgets_values": cpu}),
+                ])
+                worker_workflows._apply_runtime_device(dag, {"device": backend, "deviceIds": [1]}, simple=True)
+                self.assertEqual((inherited[1], inherited[4]), (backend, "1"))
+                self.assertEqual(matching[2:4], [backend, "1"])
+                self.assertEqual((cpu[1], cpu[4]), ("cpu", "0"))
+
+    def test_advanced_cuda_inherits_only_missing_ids_on_compatible_nodes(self):
+        for device, ids, expected in (
+            ("auto", "", ("cuda", "1")),
+            ("cuda", None, ("cuda", "1")),
+            ("cuda", "0", ("cuda", "0")),
+            ("auto", 0, ("auto", 0)),
+            ("xpu", "", ("xpu", "")),
+        ):
+            with self.subTest(device=device, ids=ids):
+                widgets = ["model", device, True, "modelscope", ids, False]
+                dag = types.SimpleNamespace(nodes=[types.SimpleNamespace(
+                    type="pymss_vr_separate_list", data={"widgets_values": widgets},
+                )])
+                worker_workflows._apply_runtime_device(dag, {"device": "cuda", "deviceIds": [1]}, simple=False)
+                self.assertEqual((widgets[1], widgets[4]), expected)
+
     def test_simple_auto_workflow_inherits_the_selected_gpu(self):
         widgets = ["model", "auto", True, "modelscope", "0", False]
         dag = types.SimpleNamespace(nodes=[types.SimpleNamespace(
@@ -134,14 +163,14 @@ class WorkflowDeviceTests(unittest.TestCase):
         self.assertEqual(widgets[4], "2")
 
     def test_advanced_auto_workflow_preserves_explicit_gpu_ids(self):
-        for ids in ("0", "1", "1,2", 0, [1, 2]):
+        for ids in ("0", "1", "1,2", 0):
             with self.subTest(ids=ids):
                 widgets = ["model", "auto", True, "modelscope", ids, False]
                 before = list(widgets)
                 dag = types.SimpleNamespace(nodes=[types.SimpleNamespace(
                     type="mss_separate", data={"widgets_values": widgets},
                 )])
-                with patch.object(worker_infer, "_resolve_separator_device", side_effect=AssertionError("Explicit IDs must not resolve the global GPU")):
+                with patch.object(worker_infer, "_normalize_device_ids", side_effect=AssertionError("Explicit IDs must not resolve the global GPU")):
                     worker_workflows._apply_runtime_device(dag, {"device": "auto", "deviceIds": [-1]}, simple=False)
                 self.assertEqual(widgets, before)
 
@@ -155,6 +184,73 @@ class WorkflowDeviceTests(unittest.TestCase):
                 )])
                 worker_workflows._apply_runtime_device(dag, {"device": "auto", "deviceIds": [2]}, simple=False)
                 self.assertEqual(widgets[3 if custom else 4], "2")
+
+    def test_device_matching_normalizes_case_and_inherits_gpu_ids_in_auto_mode(self):
+        upper_auto = ["model", " Auto ", True, "modelscope", "0", False]
+        upper_cuda = ["model", "bs_roformer", "CUDA", "0", False]
+        dag = types.SimpleNamespace(nodes=[
+            types.SimpleNamespace(type="mss_separate", data={"widgets_values": upper_auto}),
+            types.SimpleNamespace(type="custom_mss_separate", data={"widgets_values": upper_cuda}),
+        ])
+        worker_workflows._apply_runtime_device(dag, {"device": "cuda", "deviceIds": [1]}, simple=True)
+        self.assertEqual((upper_auto[1], upper_auto[4]), ("cuda", "1"))
+        self.assertEqual(upper_cuda[2:4], ["cuda", "1"])
+
+        simple_cuda = ["model", "CUDA", True, "modelscope", "0", False]
+        simple_cpu = ["model", "CPU", True, "modelscope", "0", False]
+        simple_mps = ["model", "mps", True, "modelscope", "0", False]
+        auto_dag = types.SimpleNamespace(nodes=[
+            types.SimpleNamespace(type="mss_separate", data={"widgets_values": simple_cuda}),
+            types.SimpleNamespace(type="vr_separate", data={"widgets_values": simple_cpu}),
+            types.SimpleNamespace(type="mss_separate", data={"widgets_values": simple_mps}),
+        ])
+        worker_workflows._apply_runtime_device(auto_dag, {"device": "auto", "deviceIds": [2]}, simple=True)
+        self.assertEqual((simple_cuda[1], simple_cuda[4]), ("cuda", "2"))
+        self.assertEqual((simple_cpu[1], simple_cpu[4]), ("cpu", "0"))
+        self.assertEqual((simple_mps[1], simple_mps[4]), ("mps", "0"))
+
+        adv_missing = ["model", "CUDA", True, "modelscope", "", False]
+        adv_explicit = ["model", "CUDA", True, "modelscope", "0", False]
+        adv_dag = types.SimpleNamespace(nodes=[
+            types.SimpleNamespace(type="pymss_mss_separate", data={"widgets_values": adv_missing}),
+            types.SimpleNamespace(type="pymss_mss_separate", data={"widgets_values": adv_explicit}),
+        ])
+        worker_workflows._apply_runtime_device(adv_dag, {"device": "auto", "deviceIds": [2]}, simple=False)
+        self.assertEqual((adv_missing[1], adv_missing[4]), ("cuda", "2"))
+        self.assertEqual((adv_explicit[1], adv_explicit[4]), ("cuda", "0"))
+
+    def test_explicit_adapter_lists_use_the_native_graph_format_without_changing_order(self):
+        for requested in (None, "cpu", "auto", "cuda", "mps", "mlx"):
+            with self.subTest(requested=requested):
+                widgets = ["model", "bs_roformer", " CUDA ", [2, 0]]
+                dag = types.SimpleNamespace(nodes=[types.SimpleNamespace(
+                    type="pymss_custom_mss_separate_list", data={"widgets_values": widgets},
+                )])
+                with patch.object(worker_infer, "_normalize_device_ids", side_effect=AssertionError("Unexpected inheritance")):
+                    worker_workflows._apply_runtime_device(dag, {"device": requested, "deviceIds": [1]}, simple=False)
+                self.assertEqual(widgets[2:4], ["cuda", "2,0"])
+
+    def test_imported_graph_devices_pass_the_pymss_parsers(self):
+        try:
+            import pymss.graph as graph
+            from pymss.graph.core import parse_device_ids
+        except ImportError as exc:
+            self.skipTest(f"Native pymss graph runtime is unavailable: {exc}")
+        for device, ids, expected_device, expected_ids in (
+            ("CPU", "0", "cpu", [0]),
+            (" CUDA ", "0", "cuda", [0]),
+            ("CUDA", [1, 2], "cuda", [1, 2]),
+            (" Auto ", [], "auto", [3]),
+        ):
+            with self.subTest(device=device, ids=ids):
+                dag = graph.load_comfy_graph({"nodes": [{
+                    "id": 1, "type": "pymss_mss_separate", "inputs": [],
+                    "widgets_values": ["model", device, False, "modelscope", ids, False],
+                }], "links": []})
+                worker_workflows._apply_runtime_device(dag, {"device": "auto", "deviceIds": [3]}, simple=False)
+                widgets = dag.nodes[0].data["widgets_values"]
+                self.assertEqual(widgets[1], expected_device)
+                self.assertEqual(parse_device_ids(widgets[4]), expected_ids)
 
 
 if __name__ == "__main__":

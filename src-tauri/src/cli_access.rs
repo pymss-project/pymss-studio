@@ -32,13 +32,29 @@ pub(crate) fn resource(root: &Path, name: &str, exclusive: bool) -> AppResult<Fi
 }
 
 pub(crate) const RUNTIME: &str = ".pymss-cli-runtime.lock";
-/// Written by the CLI while it waits for exclusive runtime access. Studio answers it by stopping
-/// an idle inference process, which keeps a shared runtime lease while its modules stay loaded.
+/// Studio holds this exclusively only while a model is parked. CLI inference
+/// readers share it, so an active Studio worker and concurrent CLIs can continue.
+pub(crate) const IDLE_MODEL: &str = ".pymss-cli-idle-model.lock";
+/// A CLI waiting for runtime maintenance or GPU memory asks Studio to retire its idle worker.
 pub(crate) const RUNTIME_RELEASE: &str = ".pymss-cli-runtime.release";
 /// A request older than this was left behind by a CLI process that no longer waits for it.
 // Read by Studio; the standalone CLI binary only writes requests.
 #[cfg_attr(feature = "studio-cli", allow(dead_code))]
 pub(crate) const RUNTIME_RELEASE_TTL: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// The selected interpreter already has a resolved parent directory. An
+/// venv named "cpu" outside Studio may still support accelerators, and
+/// macOS torch builds can use MPS even when marked as CPU builds.
+pub(crate) fn managed_cpu_runtime(python: &Path, root: &Path, bundled: Option<&Path>) -> bool {
+    let Some(env) = python.parent().and_then(Path::parent) else {
+        return false;
+    };
+    !cfg!(target_os = "macos")
+        && env.ends_with("cpu")
+        && std::iter::once(root)
+            .chain(bundled)
+            .any(|dir| dir.canonicalize().is_ok_and(|dir| env == dir.join("cpu")))
+}
 
 // Used by the CLI, which the Windows and macOS app binary does not include.
 #[cfg_attr(not(feature = "studio-cli"), allow(dead_code))]
@@ -46,20 +62,19 @@ fn is_busy(result: &AppResult<File>) -> bool {
     matches!(result, Err(AppError::Worker(message)) if message.starts_with("RUNTIME_BUSY:"))
 }
 
-/// Runtime lease for the CLI. An exclusive request first asks Studio to release its idle
-/// inference process and waits briefly before reporting that the runtime is busy.
+/// Only a contended lease needs to wake Studio's idle worker.
 #[cfg_attr(not(feature = "studio-cli"), allow(dead_code))]
-pub(crate) fn runtime(root: &Path, exclusive: bool) -> AppResult<File> {
-    let result = resource(root, RUNTIME, exclusive);
-    if !exclusive || !is_busy(&result) {
+fn after_idle_release(root: &Path, name: &str, exclusive: bool, timeout_secs: u64) -> AppResult<File> {
+    let result = resource(root, name, exclusive);
+    if !is_busy(&result) {
         return result;
     }
     let request = root.join(RUNTIME_RELEASE);
     let _ = File::create(&request);
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout_secs);
     let result = loop {
         std::thread::sleep(std::time::Duration::from_millis(250));
-        let result = resource(root, RUNTIME, true);
+        let result = resource(root, name, exclusive);
         if !is_busy(&result) || std::time::Instant::now() >= deadline {
             break result;
         }
@@ -68,7 +83,21 @@ pub(crate) fn runtime(root: &Path, exclusive: bool) -> AppResult<File> {
     result
 }
 
-/// Whether a CLI process is currently waiting for exclusive runtime access.
+#[cfg_attr(not(feature = "studio-cli"), allow(dead_code))]
+pub(crate) fn runtime(root: &Path, exclusive: bool) -> AppResult<File> {
+    if exclusive {
+        after_idle_release(root, RUNTIME, true, 15)
+    } else {
+        resource(root, RUNTIME, false)
+    }
+}
+
+#[cfg_attr(not(feature = "studio-cli"), allow(dead_code))]
+pub(crate) fn inference_lease(root: &Path) -> AppResult<File> {
+    after_idle_release(root, IDLE_MODEL, false, 2)
+}
+
+/// Whether a CLI process is waiting for an idle inference worker to stop.
 #[cfg_attr(feature = "studio-cli", allow(dead_code))]
 pub(crate) fn runtime_release_requested(root: &Path) -> bool {
     fs::metadata(root.join(RUNTIME_RELEASE))
@@ -155,6 +184,66 @@ pub(crate) fn application(root: &Path, exclusive: bool) -> AppResult<Option<File
         }
     }
     Ok(None)
+}
+
+#[cfg(test)]
+mod inference_tests {
+    use super::*;
+
+    #[test]
+    fn only_managed_cpu_environments_can_skip_auto_device_leases() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let bundled = root.join("bundled");
+        fs::create_dir(&bundled).unwrap();
+        for dir in [&root, &bundled] {
+            assert_eq!(
+                managed_cpu_runtime(&dir.join("cpu/bin/python"), &root, Some(&bundled)),
+                !cfg!(target_os = "macos")
+            );
+        }
+        for path in ["external/cpu/bin/python", "cuda/Scripts/python.exe", "python"] {
+            assert!(!managed_cpu_runtime(&root.join(path), &root, Some(&bundled)));
+        }
+    }
+
+    #[test]
+    fn inference_releases_an_idle_model_and_allows_parallel_cli_jobs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let _runtime = runtime(root, false).unwrap();
+        let parked = resource(root, IDLE_MODEL, true).unwrap();
+        std::thread::scope(|scope| {
+            let holder = scope.spawn(|| {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+                while !runtime_release_requested(root) {
+                    assert!(std::time::Instant::now() < deadline);
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                drop(parked);
+            });
+            let first = inference_lease(root).unwrap();
+            holder.join().unwrap();
+            assert!(!runtime_release_requested(root));
+            let second = inference_lease(root).unwrap();
+            assert!(resource(root, RUNTIME, false).is_ok());
+            assert!(resource(root, IDLE_MODEL, true).is_err());
+            drop(first);
+            assert!(resource(root, IDLE_MODEL, true).is_err());
+            drop(second);
+            assert!(resource(root, IDLE_MODEL, true).is_ok());
+        });
+    }
+
+    #[test]
+    fn active_worker_does_not_block_cli_or_get_a_release_request() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let _active = resource(root, RUNTIME, false).unwrap();
+        let _cli = inference_lease(root).unwrap();
+        assert!(!root.join(RUNTIME_RELEASE).exists());
+        assert!(resource(root, RUNTIME, true).is_err());
+    }
 }
 
 #[cfg(all(test, windows))]

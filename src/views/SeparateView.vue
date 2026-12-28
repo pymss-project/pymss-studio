@@ -35,7 +35,10 @@ import {
   InformationCircleOutline,
 } from '@vicons/ionicons5'
 import { useTaskStore, type ModelListSortMode, type OutputLayout, type SeparationJob, type SeparationTask, type StemOutput } from '@/stores/task'
-import { resolveJobStatus } from '@/features/tasks/lifecycle'
+import { formatTaskDuration } from '@/features/tasks/lifecycle'
+import {
+  activeSeparationTask, groupSeparationTasks, hasNoSeparationResult, newestRunningSeparationId,
+} from '@/features/tasks/separationQueue'
 import { useWorkflowStore, type WorkflowEntry } from '@/stores/workflow'
 import { useWorkflowNodeStore } from '@/stores/workflowNodes'
 import { WORKFLOW_FORMAT_VERSION } from '@/workflows/formats'
@@ -50,7 +53,7 @@ import { buildModelCategoryOptionsFromModels, getModelCategoryLabel, getModelCat
 import { compareModelDefaultOrder } from '@/utils/modelSort'
 import { matchesModelQuery } from '@/utils/modelSearch'
 import { getSeparateWorkflowInputIssue } from '@/utils/workflowInputs'
-import { sortStemOutputsByOrder } from '@/utils/stemOrder'
+import { buildOutputNaming, normalizeStemOrder, parseModelInstruments, sortStemOutputsByOrder } from '@/utils/stemOrder'
 import { retainAvailableModelNames } from '@/utils/modelSource'
 import { SEPARATE_MODEL_PAGE_SIZES } from '@/utils/pagination'
 import { audioTrackLanguageLabel } from '@/utils/audioTracks'
@@ -475,33 +478,6 @@ function openParameterHelp() {
   parameterHelpPage.value = 0
 }
 
-function parseModelInstruments(value?: unknown) {
-  const seen = new Set<string>()
-  const rawItems = Array.isArray(value)
-    ? value
-    : (() => {
-        const text = String(value || '').trim()
-        if (!text) return []
-        if (text.startsWith('[')) {
-          try {
-            const parsed = JSON.parse(text)
-            if (Array.isArray(parsed)) return parsed
-          } catch {
-            // Fall through to delimiter parsing for Python-style list strings.
-          }
-        }
-        return text.split(/[,，;；/|\n]+/)
-      })()
-  return rawItems
-    .map(item => String(item || '').trim().replace(/^[\s"'[\](){}]+|[\s"'[\](){}]+$/g, ''))
-    .filter((item) => {
-      if (!item) return false
-      const key = item.toLowerCase()
-      if (seen.has(key)) return false
-      seen.add(key)
-      return true
-    })
-}
 const availableStemNames = computed(() => parseModelInstruments(currentModelInfo.value?.configInstruments))
 const ensembleModelEntries = computed(() => ensembleModels.value
   .map(name => listedDownloadedModels.value.find(item => item.name === name))
@@ -605,32 +581,10 @@ const namingTokens = computed(() => [
   { value: '%ddmmss%', label: t('separate.namingTokenLegacyTime') },
 ])
 
-function normalizeStemOrder(order: string[], stems: string[]) {
-  const byKey = new Map(stems.map(stem => [stem.toLowerCase(), stem]))
-  const used = new Set<string>()
-  const next: string[] = []
-  order.forEach((stem) => {
-    const key = stem.toLowerCase()
-    const resolved = byKey.get(key)
-    if (!resolved || used.has(key)) return
-    used.add(key)
-    next.push(resolved)
-  })
-  stems.forEach((stem) => {
-    const key = stem.toLowerCase()
-    if (!used.has(key)) next.push(stem)
-  })
-  return next
-}
-
 const orderedOutputStems = computed(() => runMode.value === 'model' && ensembleEnabled.value
   ? [ensembleStem.value.trim()].filter(Boolean)
   : normalizeStemOrder(customStemOrder.value, checkedOutputStems.value))
-const outputNamingConfig = computed(() => ({
-  enabled: Boolean(outputNamingTemplate.value.trim()),
-  template: outputNamingTemplate.value.trim() || '%index%_%filename%_%stem%',
-  stemOrder: orderedOutputStems.value,
-}))
+const outputNamingConfig = computed(() => buildOutputNaming(outputNamingTemplate.value, orderedOutputStems.value))
 const outputNamingSummary = computed(() => outputNamingConfig.value.enabled
   ? outputNamingConfig.value.template
   : t('separate.namingDefaultSummary'))
@@ -1001,18 +955,21 @@ function isSeparationJob(job: SeparationJob) {
   return !job.primary.runConfig?.workbench
 }
 function isNoResultSeparationJob(job: SeparationJob) {
-  return isSeparationJob(job) && job.tasks.every(item => ['done', 'failed', 'cancelled'].includes(item.status))
-    && !job.tasks.some(item => item.status === 'done' && !item.resultHidden && (item.outputs.length || item.files.length))
+  return isSeparationJob(job) && hasNoSeparationResult(job.tasks)
 }
-const separationJobs = computed(() => task.allJobs.filter(isSeparationJob))
-const separationSessionJobs = computed(() => task.sessionJobs.filter(isSeparationJob))
-const noResultSeparationJobs = computed(() => separationJobs.value.filter(isNoResultSeparationJob)
-  .sort((left, right) => right.updatedAt - left.updatedAt))
-const newestRunningJob = computed(() => {
-  return [...separationJobs.value]
-    .filter(job => job.tasks.some(item => !['done', 'failed', 'cancelled'].includes(item.status)))
-    .sort((a, b) => b.createdAt - a.createdAt)[0] || null
+const separationGroups = computed(() => groupSeparationTasks(task.tasks))
+const sessionGroups = computed(() => groupSeparationTasks(task.sessionTasks))
+const hasNoResultHistory = computed(() => {
+  for (const items of separationGroups.value.values()) {
+    if (hasNoSeparationResult(items)) return true
+  }
+  return false
 })
+const separationSessionJobs = computed(() => task.sessionJobs.filter(isSeparationJob))
+const noResultSeparationJobs = computed(() => task.allJobs.filter(isNoResultSeparationJob)
+  .sort((left, right) => right.updatedAt - left.updatedAt))
+const newestRunningId = computed(() => newestRunningSeparationId(separationGroups.value))
+const newestRunningJob = computed(() => task.getJobById(newestRunningId.value))
 const backgroundRunningJobs = computed(() => separationSessionJobs.value
   .filter(job => !['queued', 'done', 'failed', 'cancelled'].includes(job.status))
   .sort((left, right) => right.updatedAt - left.updatedAt))
@@ -1035,29 +992,19 @@ const queueJobs = computed(() => [
   ...completedSessionJobs.value,
   ...cancelledSessionJobs.value,
 ])
-const focusedJob = computed(() => separationJobs.value.find(job => job.id === focusedSeparationJobId.value) || null)
-const currentJob = computed(() => composingNewJob.value ? null : (focusedJob.value || newestRunningJob.value))
-const focusedBatchTasks = computed(() => currentJob.value?.tasks || [])
-const activeFocusedBatchTask = computed(() => {
-  return [...focusedBatchTasks.value]
-    .filter(item => !['done', 'failed', 'cancelled'].includes(item.status))
-    .sort((a, b) => {
-      const aQueued = a.status === 'queued' ? 1 : 0
-      const bQueued = b.status === 'queued' ? 1 : 0
-      if (aQueued !== bQueued) return aQueued - bQueued
-      return a.createdAt - b.createdAt
-    })[0] || null
+const currentJob = computed(() => {
+  if (composingNewJob.value) return null
+  const focused = task.getJobById(focusedSeparationJobId.value)
+  return focused && isSeparationJob(focused) ? focused : newestRunningJob.value
 })
-const currentTask = computed(() => {
-  if (focusedBatchTasks.value.length) return activeFocusedBatchTask.value || focusedBatchTasks.value[0] || null
-  return null
-})
+const currentBatchTasks = computed(() => currentJob.value?.tasks || [])
+const currentTask = computed(() => activeSeparationTask(currentBatchTasks.value) || currentBatchTasks.value[0] || null)
+const preparingRerun = computed(() => Boolean(currentJob.value && task.preparingRerunJobs.has(currentJob.value.id)))
 const completedActionOptions = computed<DropdownOption[]>(() => [
-  { key: 'retry', label: t('separate.runAgain') },
-  ...(currentTask.value?.runConfig?.runMode !== 'workflow' ? [{ key: 'current-parameters', label: t('parameterEditor.rerunCurrent') }] : []),
+  { key: 'retry', label: t('separate.runAgain'), disabled: preparingRerun.value },
+  ...(currentTask.value?.runConfig?.runMode !== 'workflow' ? [{ key: 'current-parameters', label: t('parameterEditor.rerunCurrent'), disabled: preparingRerun.value }] : []),
   ...(currentTask.value?.logs.length ? [{ key: 'logs', label: t('tasks.logs') }] : []),
 ])
-const currentBatchTasks = computed(() => focusedBatchTasks.value.length ? focusedBatchTasks.value : currentTask.value ? [currentTask.value] : [])
 const currentBatchTotal = computed(() => currentBatchTasks.value.length)
 const currentBatchDoneCount = computed(() => currentBatchTasks.value.filter(item => item.status === 'done').length)
 const currentBatchFailedCount = computed(() => currentBatchTasks.value.filter(item => item.status === 'failed').length)
@@ -1069,9 +1016,8 @@ const currentBatchFinishedCount = computed(() => currentBatchDoneCount.value + c
 const currentBatchIsMulti = computed(() => currentBatchTotal.value > 1)
 const currentBatchIsQueued = computed(() => currentBatchTasks.value.length > 0 && currentBatchTasks.value.every(item => item.status === 'queued'))
 const taskPanelState = computed<'ready' | 'running' | 'done' | 'failed' | 'cancelled'>(() => {
-  const items = currentBatchTasks.value
-  if (!items.length) return 'ready'
-  const status = resolveJobStatus(items)
+  const status = currentJob.value?.status
+  if (!status) return 'ready'
   return ['done', 'failed', 'cancelled'].includes(status)
     ? status as 'done' | 'failed' | 'cancelled'
     : 'running'
@@ -1099,7 +1045,8 @@ const currentTaskOutputPath = computed(() => currentJob.value?.output || current
 const currentTaskOutputSummary = computed(() => shortenMiddle(currentTaskOutputPath.value, 72))
 const taskClockNow = ref(Date.now())
 let taskClockTimer: ReturnType<typeof setInterval> | null = null
-const currentTaskDuration = computed(() => currentTask.value ? taskDuration(currentTask.value, taskClockNow.value) : '')
+const currentTaskDuration = computed(() => currentTask.value ? formatTaskDuration(currentTask.value, taskClockNow.value) : '')
+const currentJobDuration = computed(() => currentJob.value ? formatTaskDuration(currentJob.value, taskClockNow.value) : '')
 const logProgressPercent = computed(() => {
   const item = currentTask.value
   if (item?.status === 'done') return 100
@@ -1155,7 +1102,7 @@ function configuredStemOrder(item: SeparationTask) {
   ]
 }
 
-const playableOutputGroups = computed(() => currentBatchTasks.value
+const playableOutputGroups = computed(() => taskPanelState.value !== 'done' ? [] : currentBatchTasks.value
   .filter(item => item.status === 'done')
   .map(item => ({
     taskId: item.id,
@@ -1167,16 +1114,7 @@ const playableOutputGroups = computed(() => currentBatchTasks.value
   }))
   .filter(group => group.outputs.length > 0))
 const playableOutputs = computed(() => playableOutputGroups.value.flatMap(group => group.outputs))
-const currentBatchProgress = computed(() => {
-  const items = currentBatchTasks.value
-  if (!items.length) return 0
-  const total = items.reduce((sum, item) => {
-    if (item.status === 'done' || item.status === 'failed' || item.status === 'cancelled') return sum + 100
-    if (item.status === 'queued') return sum
-    return sum + Math.max(0, Math.min(99, Number(item.progress || 0)))
-  }, 0)
-  return Math.round(total / items.length)
-})
+const currentBatchProgress = computed(() => currentJob.value?.progress ?? 0)
 const currentBatchActiveIndex = computed(() => {
   if (!currentBatchTotal.value) return 0
   if (taskPanelState.value !== 'running') return currentBatchFinishedCount.value
@@ -1724,20 +1662,6 @@ function taskSubMessage(item: SeparationTask) {
   return normalizeProgressMessage(item.progressDetail || item.message)
 }
 
-function taskDuration(item: SeparationTask, now: number) {
-  const terminal = ['done', 'failed', 'cancelled'].includes(item.status)
-  const startedAt = item.startedAt ?? item.createdAt
-  const durationMs = terminal
-    ? (typeof item.durationMs === 'number' && Number.isFinite(item.durationMs) && item.durationMs >= 0
-        ? item.durationMs : (item.finishedAt ?? item.updatedAt) - startedAt)
-    : item.status === 'queued' ? 0 : now - startedAt
-  const seconds = Math.max(0, Math.round(durationMs / 1000))
-  if (seconds < 60) return `${seconds}s`
-  const minutes = Math.floor(seconds / 60)
-  const rest = seconds % 60
-  return `${minutes}m ${rest}s`
-}
-
 function handleSelectModel(item: (typeof listedDownloadedModels.value)[number]) {
   if (ensembleEnabled.value) {
     const next = ensembleModels.value.includes(item.name)
@@ -2231,8 +2155,10 @@ function requestCancelQueueJob(job: SeparationJob) {
 /** The queue is reachable from every stage; only the visible stage renders it. */
 const queuePopover = computed(() => ({
   show: showQueuePopover.value,
-  jobs: queueJobs.value,
-  noResultJobs: noResultSeparationJobs.value,
+  sessionGroups: sessionGroups.value,
+  hasNoResultHistory: taskPanelState.value === 'ready' && !sessionGroups.value.size && hasNoResultHistory.value,
+  jobs: showQueuePopover.value ? queueJobs.value : [],
+  noResultJobs: showQueuePopover.value ? noResultSeparationJobs.value : [],
   cancellingId: cancellingQueueJobId.value,
   removingRecords: removingRunRecords.value,
   inputSummary: queueJobInputSummary,
@@ -2268,6 +2194,7 @@ function handleCompletedAction(key: string | number) {
 }
 
 async function rerunCurrentParameters() {
+  if (preparingRerun.value || retryingFailed.value) return
   if (taskPanelState.value === 'failed' && currentBatchIsMulti.value) {
     const result = await task.rerunFailedTasksWithCurrentParameters(retryableBatchTasks.value.map(item => item.id))
     if (result.tasks.length) {
@@ -2619,7 +2546,7 @@ async function retryFailedBatch() {
                   </div>
                   <p v-if="taskSubMessage(currentTask)" class="progress-submessage">{{ taskSubMessage(currentTask) }}</p>
                   <div class="progress-facts">
-                    <span><n-icon :component="TimeOutline" /> {{ currentTaskDuration }}</span>
+                    <span><n-icon :component="TimeOutline" /> {{ currentJobDuration }}</span>
                     <span :title="currentTaskOutputPath">{{ t('separate.outputTo') }} {{ currentTaskOutputSummary }}</span>
                   </div>
                 </div>
@@ -2750,15 +2677,15 @@ async function retryFailedBatch() {
               </template>
               <template v-else-if="taskPanelState === 'failed'">
                 <n-button v-if="currentBatchIsMulti" type="primary" size="large" :loading="retryingFailed"
-                  :disabled="!retryableBatchTasks.length" @click="retryFailedBatch">
+                  :disabled="preparingRerun || !retryableBatchTasks.length" @click="retryFailedBatch">
                   {{ t('taskRecovery.retryFailedItems', { count: retryableBatchTasks.length }) }}
                 </n-button>
                 <n-button secondary size="large" @click="beginNextSeparation">
                   {{ t('separate.newSeparation') }}
 </n-button>
                 <n-button v-if="currentTask?.runConfig?.runMode !== 'workflow'" secondary size="large" :title="t('parameterEditor.rerunCurrentHint')"
-                  :disabled="currentBatchIsMulti && !retryableBatchTasks.length" @click="rerunCurrentParameters">{{ t('parameterEditor.rerunCurrent') }}</n-button>
-                <n-button v-if="!currentBatchIsMulti" type="primary" size="large" class="stage-actions__primary" @click="retryCurrentTask">
+                  :loading="preparingRerun" :disabled="retryingFailed || (currentBatchIsMulti && !retryableBatchTasks.length)" @click="rerunCurrentParameters">{{ t('parameterEditor.rerunCurrent') }}</n-button>
+                <n-button v-if="!currentBatchIsMulti" type="primary" size="large" class="stage-actions__primary" :disabled="preparingRerun" @click="retryCurrentTask">
                   <template #icon><n-icon :component="PlayOutline" /></template>
                   {{ t('common.retry') }}
                 </n-button>

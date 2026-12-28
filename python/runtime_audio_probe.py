@@ -18,7 +18,7 @@ def verify_core_api() -> None:
         "pymss": ("MSSeparator", "get_separation_logger"),
         "pymss.config": ("load_config", "to_plain"),
         "pymss.model_registry": ("get_model_entry", "list_models", "model_root", "model_path_for", "config_path_for", "auxiliary_paths_for"),
-        "pymss.graph": ("compile_workflow_to_dag", "load_comfy_file", "run_dag", "SeparatorCache", "DAGNode", "DAGLink", "get_node_type", "register_node"),
+        "pymss.graph": ("compile_workflow_to_dag", "load_comfy_graph", "run_dag", "SeparatorCache", "DAGNode", "DAGLink", "get_node_type", "register_node"),
     }
     for module_name, names in contracts.items():
         module = importlib.import_module(module_name)

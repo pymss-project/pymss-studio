@@ -22,7 +22,6 @@ class WorkbenchNativeTests(unittest.TestCase):
 
     def run_graph(self, definition, targets):
         task_id = 'workbench-native'
-        self.addCleanup(worker_workflows._cleanup_workflow_file, task_id)
         with patch.object(worker_workflows, 'emit'):
             return worker_workflows._run_pymss(
                 {'workflow': definition, 'workbench': True, 'workbenchOutputs': targets, 'outputFormat': 'wav'},

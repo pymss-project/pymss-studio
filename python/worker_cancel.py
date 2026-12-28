@@ -20,6 +20,8 @@ class TaskCancelled(BaseException):
     reach the worker entry point.
     """
 
+    device_work_finished = False
+
 
 _request_path: str | None = None
 

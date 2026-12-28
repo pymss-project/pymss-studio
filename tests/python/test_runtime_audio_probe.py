@@ -29,7 +29,7 @@ class RuntimeAudioProbeTests(unittest.TestCase):
                 "pymss": SimpleNamespace(__file__=str(root / "__init__.py"), MSSeparator=type("Separator", (), {"process_folder": lambda *_args: None}), get_separation_logger=lambda: None),
                 "pymss.config": SimpleNamespace(load_config=lambda: None, to_plain=lambda: None),
                 "pymss.model_registry": SimpleNamespace(**{name: lambda: None for name in ("get_model_entry", "list_models", "model_root", "model_path_for", "config_path_for", "auxiliary_paths_for")}),
-                "pymss.graph": SimpleNamespace(**{name: lambda: None for name in ("compile_workflow_to_dag", "load_comfy_file", "run_dag", "SeparatorCache", "DAGNode", "DAGLink", "get_node_type", "register_node")}),
+                "pymss.graph": SimpleNamespace(**{name: lambda: None for name in ("compile_workflow_to_dag", "load_comfy_graph", "run_dag", "SeparatorCache", "DAGNode", "DAGLink", "get_node_type", "register_node")}),
             }
             with mock.patch.object(runtime_audio_probe.importlib, "import_module", side_effect=modules.__getitem__):
                 runtime_audio_probe.verify_core_api()

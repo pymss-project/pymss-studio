@@ -14,6 +14,7 @@ const SESSION_LOG_FILE_NAME: &str = "current-session.log";
 const PERSISTENT_LOG_FILE_NAME: &str = "pymss-studio.log";
 const DIAGNOSTIC_REPORT_FILE_NAME: &str = "latest-diagnostic-report.md";
 const MAX_LINE_CHARS: usize = 8 * 1024;
+pub(crate) const MAX_CONTEXT_ARRAY_ITEMS: usize = 32;
 const MAX_LOG_BYTES: u64 = 5 * 1024 * 1024;
 const MAX_PERSISTENT_LOG_BYTES: u64 = 10 * 1024 * 1024;
 const PERSISTENT_LOG_BACKUPS: usize = 5;
@@ -1223,7 +1224,7 @@ fn sanitize_context(
         Value::Array(values) => Value::Array(
             values
                 .into_iter()
-                .take(32)
+                .take(MAX_CONTEXT_ARRAY_ITEMS)
                 .map(|value| sanitize_context(value, key, depth + 1, max_depth, budget))
                 .collect(),
         ),

@@ -11,12 +11,15 @@ import {
   SyncOutline,
   TimeOutline,
 } from '@vicons/ionicons5'
-import type { SeparationJob } from '@/stores/task'
+import type { SeparationJob, SeparationTask } from '@/stores/task'
+import { runningSeparationProgress } from '@/features/tasks/separationQueue'
 
 defineOptions({ inheritAttrs: false })
 
 const props = defineProps<{
   show: boolean
+  sessionGroups: Map<string, SeparationTask[]>
+  hasNoResultHistory: boolean
   jobs: SeparationJob[]
   noResultJobs: SeparationJob[]
   /** Renders the trigger as a text link with the job count in parentheses. */
@@ -45,7 +48,7 @@ const showingNoResults = ref(false)
 const visibleJobs = computed(() => showingNoResults.value ? props.noResultJobs : props.jobs)
 const noResultIds = computed(() => new Set(props.noResultJobs.map(job => job.id)))
 const hasFinishedJobs = computed(() => props.jobs.some(isFinished))
-const runningJob = computed(() => props.jobs.find(isRunning))
+const runningProgress = computed(() => runningSeparationProgress(props.sessionGroups))
 
 function isFinished(job: SeparationJob) {
   return job.status === 'done' || job.status === 'failed' || job.status === 'cancelled'
@@ -119,11 +122,11 @@ watch(() => visibleJobs.value.length, () => {
           @click="emit('update:show', !show)"
         >
           <template v-if="!text" #icon><n-icon :component="ListOutline" /></template>
-          {{ t('separate.batchQueue') }}<template v-if="text"> ({{ jobs.length }})</template>
-          <span v-else class="queue-trigger__count" :class="{ 'queue-trigger__count--active': jobs.length || noResultJobs.length }">{{ jobs.length }}</span>
+          {{ t('separate.batchQueue') }}<template v-if="text"> ({{ sessionGroups.size }})</template>
+          <span v-else class="queue-trigger__count" :class="{ 'queue-trigger__count--active': sessionGroups.size || hasNoResultHistory }">{{ sessionGroups.size }}</span>
         </n-button>
-        <span v-if="!text && runningJob" class="queue-trigger__progress" aria-hidden="true">
-          <span :style="{ width: `${runningJob.progress}%` }" />
+        <span v-if="!text && runningProgress !== null" class="queue-trigger__progress" aria-hidden="true">
+          <span :style="{ width: `${runningProgress}%` }" />
         </span>
       </span>
     </template>

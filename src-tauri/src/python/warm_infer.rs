@@ -62,7 +62,7 @@ struct WarmSession {
     child: SharedChild,
     stdin: ChildStdin,
     lines: Receiver<String>,
-    stderr_task_ids: Arc<Mutex<Vec<String>>>,
+    stderr_task_ids: Arc<Mutex<Arc<[String]>>>,
     stderr_fault: Arc<AtomicI32>,
     stderr_drained: Receiver<()>,
     /// Shared runtime lease kept while the process sits idle with the runtime's modules loaded,
@@ -74,8 +74,8 @@ static IDLE_SESSION: Mutex<Option<WarmSession>> = Mutex::new(None);
 /// Identifies the session currently parked in the idle slot for its release watcher.
 static IDLE_GENERATION: AtomicU64 = AtomicU64::new(0);
 
-/// Stops the parked process when the CLI asks for exclusive runtime access. The watcher ends as
-/// soon as the slot is emptied or refilled by a later job.
+/// Stop only the parked process when the CLI requests maintenance or GPU memory.
+/// A new or resumed job invalidates this watcher.
 fn watch_idle_release(root: PathBuf, generation: u64) {
     std::thread::spawn(move || loop {
         std::thread::sleep(Duration::from_millis(500));
@@ -112,8 +112,7 @@ impl WarmSession {
 
     fn set_stderr_tasks(&self, task_ids: &[String]) {
         if let Ok(mut current) = self.stderr_task_ids.lock() {
-            current.clear();
-            current.extend_from_slice(task_ids);
+            *current = Arc::from(task_ids);
         }
     }
 }
@@ -131,6 +130,48 @@ pub(super) fn retire_idle_session() -> AppResult<()> {
     Ok(())
 }
 
+fn needs_idle_accelerator_lease(device: Option<&str>, managed_cpu: impl FnOnce() -> bool) -> bool {
+    let normalized = device.map(|value| value.trim().to_ascii_lowercase());
+    match normalized.as_deref() {
+        Some("cpu") => false,
+        None | Some("" | "auto") => !managed_cpu(),
+        Some(_) => true,
+    }
+}
+
+fn park_idle_session(app: &AppHandle, mut session: WarmSession, device: Option<&str>) {
+    let Ok(root) = crate::storage::runtime_envs_dir(app) else {
+        return;
+    };
+    let mut idle = IDLE_SESSION.lock().unwrap_or_else(|err| err.into_inner());
+    if idle.is_some() || !RUNTIME_ACCESS.lock().is_ok_and(|access| access.users == 1) {
+        return;
+    }
+    // CLI inference shares this lock for its lifetime. If it is running,
+    // release the completed model instead of competing for accelerator memory.
+    let bundled = session
+        .identity
+        .env
+        .get(std::ffi::OsStr::new("PYMSS_STUDIO_BUNDLED_RUNTIME_ENVS_DIR"))
+        .and_then(Option::as_deref)
+        .map(std::path::Path::new);
+    if needs_idle_accelerator_lease(device, || {
+        crate::cli_access::managed_cpu_runtime(
+            std::path::Path::new(&session.identity.program),
+            &root,
+            bundled,
+        )
+    }) {
+        let Ok(lease) = crate::cli_access::resource(&root, crate::cli_access::IDLE_MODEL, true) else {
+            return;
+        };
+        session.idle_lease.push(Arc::new(lease));
+    }
+    *idle = Some(session);
+    let generation = IDLE_GENERATION.fetch_add(1, Ordering::AcqRel) + 1;
+    watch_idle_release(root, generation);
+}
+
 fn take_idle_session() -> AppResult<Option<WarmSession>> {
     Ok(IDLE_SESSION
         .lock()
@@ -141,8 +182,10 @@ fn take_idle_session() -> AppResult<Option<WarmSession>> {
 fn open_session(app: &AppHandle, operation_id: &str) -> AppResult<WarmSession> {
     let mut cmd = build_worker_command(app, "serve", None, None, operation_id)?;
     let identity = WorkerIdentity::from_command(&cmd);
-    if let Some(session) = take_idle_session()? {
+    if let Some(mut session) = take_idle_session()? {
         if session.identity == identity && !session.exited()? {
+            // The active job already holds its own runtime lease.
+            session.idle_lease.clear();
             return Ok(session);
         }
         session.stop()?;
@@ -159,10 +202,10 @@ fn open_session(app: &AppHandle, operation_id: &str) -> AppResult<WarmSession> {
         let _ = terminate_worker(&mut child);
         return Err(AppError::Worker("missing inference worker pipes".into()));
     };
-    let stderr_task_ids = Arc::new(Mutex::new(Vec::new()));
+    let stderr_task_ids = Arc::new(Mutex::new(Arc::<[String]>::default()));
     let stderr_fault = Arc::new(AtomicI32::new(0));
     let (stderr_done, stderr_drained) = mpsc::channel();
-    let ids_for_thread: Arc<Mutex<Vec<String>>> = Arc::clone(&stderr_task_ids);
+    let ids_for_thread = Arc::clone(&stderr_task_ids);
     let fault_for_thread = Arc::clone(&stderr_fault);
     let stderr_app = app.clone();
     std::thread::spawn(move || {
@@ -264,23 +307,11 @@ pub(super) fn spawn_background(
             && session.stderr_fault.load(Ordering::Acquire) == 0;
         if reusable {
             session.set_stderr_tasks(&[]);
-            // Retain one idle model only when no other runtime job is still running.
-            // Runtime maintenance can retire it once this job releases its lease.
-            let mut idle = IDLE_SESSION.lock().unwrap_or_else(|err| err.into_inner());
-            if RUNTIME_ACCESS.lock().is_ok_and(|access| access.users == 1) && idle.is_none() {
-                #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
-                if let Some(access) = runtime_access.as_ref() {
-                    session.idle_lease = access.external.clone();
-                }
-                *idle = Some(session);
-                let generation = IDLE_GENERATION.fetch_add(1, Ordering::AcqRel) + 1;
-                if let Ok(root) = crate::storage::runtime_envs_dir(&app) {
-                    watch_idle_release(root, generation);
-                }
-            } else {
-                drop(idle);
-                drop(session);
+            #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+            if let Some(access) = runtime_access.as_ref() {
+                session.idle_lease = access.external.clone();
             }
+            park_idle_session(&app, session, payload.get("device").and_then(Value::as_str));
         } else {
             let status = session.stop().ok();
             let _ = session.stderr_drained.recv_timeout(Duration::from_secs(1));
@@ -490,7 +521,10 @@ fn collect_job(
 
 #[cfg(test)]
 mod tests {
-    use super::{reserve_job, unregister_job, validate_request_event, AppState, WorkerIdentity};
+    use super::{
+        needs_idle_accelerator_lease, reserve_job, unregister_job, validate_request_event,
+        AppState, WorkerIdentity,
+    };
     use crate::python::worker::background_inference_launch;
     use serde_json::json;
     use std::process::Command;
@@ -551,5 +585,23 @@ mod tests {
         assert!(member_launch.try_lock().is_ok());
         unregister_job(&state, &ids);
         assert!(background_inference_launch(&ids[1]).is_none());
+    }
+
+    #[test]
+    fn idle_accelerator_lease_normalizes_device_names() {
+        for device in ["cpu", "CPU", "  Cpu  "] {
+            assert!(!needs_idle_accelerator_lease(Some(device), || {
+                panic!("explicit cpu must not probe managed runtime")
+            }));
+        }
+        for device in [None, Some(""), Some("   "), Some("auto"), Some(" AUTO ")] {
+            assert!(!needs_idle_accelerator_lease(device, || true));
+            assert!(needs_idle_accelerator_lease(device, || false));
+        }
+        for device in ["cuda", "CUDA", " xpu "] {
+            assert!(needs_idle_accelerator_lease(Some(device), || {
+                panic!("explicit accelerator must not probe managed cpu runtime")
+            }));
+        }
     }
 }

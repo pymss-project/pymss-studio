@@ -1,11 +1,17 @@
-import type { SeparationJob } from '../stores/task.ts'
+import type { SeparationJob, SeparationTask } from '../stores/task.ts'
 import type { WorkflowEntry } from '../stores/workflow.ts'
 import type { WorkflowWorkbenchSession } from '../stores/workbench.ts'
 import type { WorkflowRuntimeBindings } from './workbench.ts'
 
 export const WORKBENCH_REQUEST = 'pymss://workflow-workbench-request'
 export const WORKBENCH_STATE = 'pymss://workflow-workbench-state'
-export type WorkbenchState = { workflowKey: string; jobs: SeparationJob[]; session?: WorkflowWorkbenchSession }
+type WorkbenchJobUpdate = Omit<SeparationJob, 'primary' | 'tasks'> & {
+  tasks: Omit<SeparationTask, 'runConfig'>[]
+}
+export type WorkbenchState = { workflowKey: string; session?: WorkflowWorkbenchSession } & (
+  | { jobs: SeparationJob[] }
+  | { updates: WorkbenchJobUpdate[] }
+)
 export type WorkbenchAction = {
   action: 'attach' | 'run' | 'cancel' | 'retry' | 'remove-run' | 'remember' | 'detach'
   workflowKey: string
@@ -36,10 +42,10 @@ type Transport = {
   emitTo: (label: string, event: string, payload: unknown) => Promise<void>
 }
 type Host = {
-  snapshot: (key: string, includeSession: boolean) => WorkbenchState
+  snapshot: (key: string, includeSession: boolean, changedIds?: ReadonlySet<string>) => WorkbenchState
   remember: (key: string, session: WorkflowWorkbenchSession) => void
   perform: (action: WorkbenchAction) => Promise<WorkbenchActionResult>
-  watchTasks: (notify: () => void) => () => void
+  watchTasks: (notify: (taskId?: string) => void, workflowKey: string) => () => void
 }
 
 /** The main window owns tasks; editor windows receive read-only job mirrors. */
@@ -52,24 +58,47 @@ export async function createWorkbenchBridge(options: {
   timeoutMs?: number
 }) {
   const { label, transport, host } = options
-  const subscribers = new Map<string, string>()
+  const subscribers = new Map<string, { key: string; stop: () => void }>()
   const removers: (() => void)[] = []
   const pending = new Map<string, { resolve: (result: WorkbenchActionResult) => void; reject: (error: Error) => void; timer: ReturnType<typeof setTimeout>; bindingFingerprint?: string }>()
   let activeKey = ''
   let disposed = false
   let sequence = 0
   const clientId = globalThis.crypto?.randomUUID?.() || `${Date.now()}-${Math.random()}`
-  let broadcastTimer: ReturnType<typeof setTimeout> | undefined
+  function unsubscribe(target: string) {
+    subscribers.get(target)?.stop()
+    subscribers.delete(target)
+  }
   async function send(windowLabel: string, response: Response) {
     try { await transport.emitTo(windowLabel, WORKBENCH_STATE, response) }
-    catch { subscribers.delete(windowLabel) }
+    catch { unsubscribe(windowLabel) }
   }
   try {
     if (host) {
       // Each editor serializes submissions. Keep only its latest receipt, never a job snapshot.
       const runs = new Map<string, RunReceipt>()
+      const subscribe = (target: string, key: string) => {
+        if (subscribers.get(target)?.key === key) return
+        unsubscribe(target)
+        let timer: ReturnType<typeof setTimeout> | undefined
+        const changedIds = new Set<string>()
+        let refreshList = false
+        const stop = host.watchTasks(taskId => {
+          if (taskId) changedIds.add(taskId)
+          else refreshList = true
+          if (timer) return
+          timer = setTimeout(() => {
+            timer = undefined
+            const state = host.snapshot(key, false, refreshList ? undefined : changedIds)
+            changedIds.clear()
+            refreshList = false
+            void send(target, { state })
+          }, 100)
+        }, key)
+        subscribers.set(target, { key, stop: () => { stop(); clearTimeout(timer) } })
+      }
       function detach(target: string) {
-        subscribers.delete(target)
+        unsubscribe(target)
         runs.delete(target)
       }
       const sendReceipt = async (target: string, receipt: RunReceipt) => {
@@ -90,7 +119,7 @@ export async function createWorkbenchBridge(options: {
           if (!requestId) return
           const previous = runs.get(windowLabel)
           if (previous?.requestId === requestId && previous.workflowKey === workflowKey) {
-            if (!subscribers.has(windowLabel)) subscribers.set(windowLabel, workflowKey)
+            if (!subscribers.has(windowLabel)) subscribe(windowLabel, workflowKey)
             return sendReceipt(windowLabel, previous)
           }
           if (request.action === 'check-run') {
@@ -112,7 +141,7 @@ export async function createWorkbenchBridge(options: {
         }
         try {
           const result = request.action === 'attach' ? {} : await host.perform(request)
-          if (request.action === 'attach') subscribers.set(request.windowLabel, request.workflowKey)
+          if (request.action === 'attach') subscribe(request.windowLabel, request.workflowKey)
           await send(request.windowLabel, { requestId: request.requestId, result, state: host.snapshot(request.workflowKey, request.action === 'attach') })
         } catch (error) {
           await send(request.windowLabel, { requestId: request.requestId, error: error instanceof Error ? error.message : String(error) })
@@ -123,13 +152,6 @@ export async function createWorkbenchBridge(options: {
           if (payload.label) detach(payload.label)
         }))
       }
-      removers.push(host.watchTasks(() => {
-        if (broadcastTimer || disposed) return
-        broadcastTimer = setTimeout(() => {
-          broadcastTimer = undefined
-          for (const [target, key] of subscribers) void send(target, { state: host.snapshot(key, false) })
-        }, 100)
-      }))
     } else {
       removers.push(await transport.listen(WORKBENCH_STATE, (response: Response) => {
         if (disposed) return
@@ -194,7 +216,7 @@ export async function createWorkbenchBridge(options: {
   async function dispose() {
     if (disposed) return
     disposed = true
-    if (broadcastTimer) clearTimeout(broadcastTimer)
+    for (const target of subscribers.keys()) unsubscribe(target)
     removers.splice(0).forEach(remove => remove())
     for (const waiting of pending.values()) { clearTimeout(waiting.timer); waiting.reject(new Error('workbench.hostUnavailable')) }
     pending.clear()

@@ -47,7 +47,6 @@ class CommandFileTests(unittest.TestCase):
                              params={"type": "object", "properties": {}}, outputs={"document": {"type": "file"}})
         register_operation_node(spec=spec, run=run, node_type=node_type, source="plugin:studio.command")
         self.addCleanup(get_registry().nodes.pop, node_type, None)
-        self.addCleanup(worker_workflows._cleanup_workflow_file, "file-contract")
         with tempfile.TemporaryDirectory() as temporary, patch("worker_nodes.collect_plugin_nodes", return_value=[]), \
                 patch.object(worker_workflows, "emit"):
             result = worker_workflows._run_pymss({
