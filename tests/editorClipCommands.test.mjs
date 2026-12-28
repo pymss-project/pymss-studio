@@ -1583,3 +1583,43 @@ test('keeps an edit between fade adjustments as its own undo step', t => {
   editor.undo()
   assert.equal(editor.canUndo, false)
 })
+
+test('reimporting a source that is removed while metadata is pending creates a fresh source in session', async t => {
+  const { editor } = environment(t)
+  const source = editor.session.sources[0]
+  source.role = 'reference'
+  const invoke = window.__TAURI_INTERNALS__.invoke
+  const pending = Promise.withResolvers()
+  window.__TAURI_INTERNALS__.invoke = async (command, args) => {
+    if (command === 'get_audio_metadata') return pending.promise
+    return invoke(command, args)
+  }
+  const importPromise = editor.ensureSourceByPath(source.path)
+  editor.removeSource(source.id)
+  pending.resolve({ name: 'Keys', duration: 12, sampleRate: 48000, channels: 1 })
+  const imported = await importPromise
+  assert.ok(editor.session.sources.includes(imported))
+})
+
+test('adding a recording clip during an active slider interaction keeps separate undo steps and survives cancel', async t => {
+  const { editor } = environment(t)
+  const track = editor.session.tracks[0]
+  const originalVolume = track.volume
+  editor.beginInteraction()
+  editor.setTrackVolume(track.id, 0.4)
+  const { source } = await editor.addRecordingClip(track.id, {
+    path: 'recordings/take-1.wav',
+    name: 'take-1.wav',
+    duration: 2,
+    sampleRate: 48000,
+    channels: 1,
+  }, 1)
+  assert.ok(editor.session.tracks[0].clips.some(clip => clip.assetId === source.id))
+  // Cancelling the drag restores pre-drag volume without discarding the recording take.
+  editor.commitInteraction(true)
+  assert.equal(editor.session.tracks[0].volume, originalVolume)
+  assert.ok(editor.session.tracks[0].clips.some(clip => clip.assetId === source.id))
+  // Undoing once reverts the recording take cleanly.
+  editor.undo()
+  assert.equal(editor.session.tracks[0].clips.some(clip => clip.assetId === source.id), false)
+})

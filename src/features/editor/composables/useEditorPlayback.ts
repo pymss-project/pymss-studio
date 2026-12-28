@@ -1301,6 +1301,10 @@ export function useEditorPlayback(options: PlaybackOptions) {
     [trackSignature, () => editor.duration, hasMissingSourcesInUse],
     ([signature, duration, missing], [previousSignature, , previouslyMissing]) => {
       if (usesNativePlayback()) return
+      if (scrubbing) {
+        if (!duration && intent.value === 'play') requestPause(true)
+        return
+      }
       if (intent.value === 'play') {
         if (!duration) {
           requestPause(true)

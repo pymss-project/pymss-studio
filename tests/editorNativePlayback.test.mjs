@@ -260,7 +260,13 @@ test('bulk relinking uses a search location without assigning the chosen file to
   window.__TAURI_INTERNALS__.invoke = async (command, args) => {
     if (command === 'get_audio_metadata') return { duration: 2, channels: 1, sampleRate: 48000 }
     if (command === 'relink_editor_sources') {
-      assert.deepEqual(args.payload, { projectId: 'project', sourceId: 'missing', pickedPath: 'other.wav', matchByName: byName })
+      assert.deepEqual(args.payload, {
+        projectId: 'project',
+        sourceId: 'missing',
+        pickedPath: 'other.wav',
+        matchByName: byName,
+        missingSourceIds: byName ? ['missing', 'second'] : ['missing'],
+      })
       return { project: editor.session, relinked: 0, unresolved: editor.session.sources.map(item => item.id) }
     }
     if (command === 'save_editor_project') return args.project

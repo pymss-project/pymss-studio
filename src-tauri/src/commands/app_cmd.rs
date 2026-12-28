@@ -2462,10 +2462,37 @@ pub async fn relink_editor_sources(
         .get_mut("sources")
         .and_then(Value::as_array_mut)
         .ok_or_else(|| AppError::Worker("editor project has no sources".into()))?;
+    let missing_source_ids: std::collections::HashSet<&str> = payload
+        .get("missingSourceIds")
+        .and_then(Value::as_array)
+        .map(|items| items.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    apply_live_missing_source_ids(sources, &missing_source_ids);
     let match_by_name = payload.get("matchByName").and_then(Value::as_bool).unwrap_or(false);
     let (relinked, unresolved) = relink_missing_sources(sources, source_id, picked_path, match_by_name)?;
     // The live editor verifies metadata and saves the accepted paths and clips together.
     Ok(RelinkEditorSourcesResult { project, relinked, unresolved })
+}
+
+fn apply_live_missing_source_ids(
+    sources: &mut [Value],
+    missing_source_ids: &std::collections::HashSet<&str>,
+) {
+    if missing_source_ids.is_empty() {
+        return;
+    }
+    for source in sources.iter_mut() {
+        let Some(source_object) = source.as_object_mut() else {
+            continue;
+        };
+        if source_object
+            .get("id")
+            .and_then(Value::as_str)
+            .is_some_and(|id| missing_source_ids.contains(id))
+        {
+            source_object.insert("missing".into(), Value::Bool(true));
+        }
+    }
 }
 
 fn relink_missing_sources(
@@ -3727,12 +3754,23 @@ pub async fn discard_editor_recording(
     recording_id: String,
 ) -> AppResult<()> {
     let recording_id = validate_recording_id(&recording_id)?;
-    let output_path = editor_recordings_dir(&app, &project_id)?
-        .join(format!("{recording_id}.wav"));
-    match std::fs::remove_file(output_path) {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error.into()),
+    let directory = editor_recordings_dir(&app, &project_id)?;
+    remove_recording_files(&directory, recording_id)
+}
+
+fn remove_recording_files(directory: &Path, recording_id: &str) -> AppResult<()> {
+    let mut first_error = None;
+    for suffix in [".wav", ".pcm.partial", ".wav.partial"] {
+        let path = directory.join(format!("{recording_id}{suffix}"));
+        if let Err(error) = std::fs::remove_file(path) {
+            if error.kind() != std::io::ErrorKind::NotFound && first_error.is_none() {
+                first_error = Some(error);
+            }
+        }
+    }
+    match first_error {
+        Some(error) => Err(error.into()),
+        None => Ok(()),
     }
 }
 
@@ -4691,6 +4729,52 @@ mod tests {
             Some(&tracker),
         );
         assert_eq!(remaining, vec!["still-running".to_string()]);
+    }
+
+    #[test]
+    fn bulk_relink_restores_live_missing_flag_for_existing_unreadable_sources() {
+        let folder = tempfile::tempdir().unwrap();
+        let broken_dir = folder.path().join("broken");
+        let replacement_dir = folder.path().join("good");
+        fs::create_dir_all(&broken_dir).unwrap();
+        fs::create_dir_all(&replacement_dir).unwrap();
+        let broken_a = broken_dir.join("vocals.wav");
+        let broken_b = broken_dir.join("drums.wav");
+        let good_a = replacement_dir.join("vocals.wav");
+        let good_b = replacement_dir.join("drums.wav");
+        fs::write(&broken_a, b"corrupt").unwrap();
+        fs::write(&broken_b, b"corrupt").unwrap();
+        fs::write(&good_a, b"good-vocals").unwrap();
+        fs::write(&good_b, b"good-drums").unwrap();
+        let mut project = serde_json::json!({ "sources": [
+            {"id": "a", "path": broken_a, "relativePath": "vocals.wav", "missing": true},
+            {"id": "b", "path": broken_b, "relativePath": "drums.wav", "missing": true}
+        ] });
+        enrich_editor_project_sources(&mut project);
+        let sources = project["sources"].as_array_mut().unwrap();
+        let live_missing: std::collections::HashSet<&str> = ["a", "b"].into_iter().collect();
+        apply_live_missing_source_ids(sources, &live_missing);
+        let (relinked, unresolved) =
+            relink_missing_sources(sources, "a", good_a.to_str().unwrap(), true).unwrap();
+        assert_eq!(relinked, 2);
+        assert!(unresolved.is_empty());
+        assert_eq!(sources[0]["path"], path_to_string(&good_a));
+        assert_eq!(sources[1]["path"], path_to_string(&good_b));
+    }
+
+    #[test]
+    fn discard_recording_files_removes_wav_and_partial_artifacts() {
+        let dir = tempfile::tempdir().unwrap();
+        for suffix in [".wav", ".pcm.partial", ".wav.partial"] {
+            fs::write(dir.path().join(format!("rec_1{suffix}")), b"data").unwrap();
+        }
+        let other = dir.path().join("rec_2.pcm.partial");
+        fs::write(&other, b"keep").unwrap();
+        remove_recording_files(dir.path(), "rec_1").unwrap();
+        for suffix in [".wav", ".pcm.partial", ".wav.partial"] {
+            assert!(!dir.path().join(format!("rec_1{suffix}")).exists());
+        }
+        assert!(other.exists());
     }
 
     #[test]

@@ -1642,10 +1642,10 @@ export const useEditorStore = defineStore('editor', () => {
     if (!session.value) throw new Error('Editor session is not loaded')
     const targetSession = session.value
     const normalized = normalizePathKey(path)
-    const existing = session.value.sources.find((source) => normalizePathKey(source.path) === normalized)
     const metadata = await getMetadata(path)
     if (session.value !== targetSession) throw new Error('Editor project changed during asset import')
     if (!hasUsableAudioMetadata(metadata)) throw new Error(String(i18n.global.t('editor.assetMetadataInvalid')))
+    const existing = targetSession.sources.find((source) => normalizePathKey(source.path) === normalized)
     if (existing) {
       // The file at this path may have been replaced since the asset was first imported.
       const current = currentWaveform(existing, metadata)
@@ -1659,7 +1659,6 @@ export const useEditorStore = defineStore('editor', () => {
       // Durations stored by older projects can differ from a fresh probe by less than a sample.
       const durationChanged = Math.abs(existing.duration - duration) * Math.max(sampleRate, 1) >= 0.5
       if (durationChanged || existing.sampleRate !== sampleRate || existing.channels !== channels) {
-        pushHistory()
         existing.duration = duration
         existing.sampleRate = sampleRate
         existing.channels = channels
@@ -1671,8 +1670,6 @@ export const useEditorStore = defineStore('editor', () => {
       else ensurePeaksInBackground(existing.id, { refresh: true })
       return existing
     }
-    const concurrentSource = targetSession.sources.find((source) => normalizePathKey(source.path) === normalized)
-    if (concurrentSource) return concurrentSource
     const source: EditorSource = {
       id: referenceIdForImport(normalized, metadata.duration),
       role: 'reference',
@@ -1852,23 +1849,51 @@ export const useEditorStore = defineStore('editor', () => {
     }, source)
     const target = session.value.tracks.find(item => item.id === trackId)
     const lockedOverlap = hasLockedClipInRange(target?.clips || [], clip.start, clip.duration)
-    pushHistory()
+    const activeInteraction = interactionStart
+    if (activeInteraction) recordHistory(activeInteraction)
+    else pushHistory()
+    const createdTrack = !target || lockedOverlap
     let track = target
-    if (!track || lockedOverlap) {
+    if (createdTrack) {
       track = newRecordingTrack(session.value.tracks)
       session.value.tracks.push(track)
     }
     session.value.sources.push(source)
-    track.role = 'recording'
-    track.type = 'recording'
-    track.sourceId = source.id
-    const currentClips = track.clips || []
-    track.clips = [
+    track!.role = 'recording'
+    track!.type = 'recording'
+    track!.sourceId = source.id
+    const currentClips = track!.clips || []
+    track!.clips = [
       ...overwriteClipsInRange(currentClips, clip.start, clip.duration, () => makeId('clip')),
       clip,
     ].sort((left, right) => left.start - right.start)
-    syncSingleClipFadeCompatibility(track)
-    selectClip(track.id, clip.id)
+    syncSingleClipFadeCompatibility(track!)
+    if (activeInteraction) {
+      // Keep the recording take in its own undo step and include it in the active drag's baseline
+      // so committing or cancelling the drag never merges or drops the recorded clip.
+      const nextBaselineTracks = createdTrack
+        ? [...activeInteraction.tracks, cloneTrack(track!)]
+        : activeInteraction.tracks.map(baseline => {
+          if (baseline.id !== track!.id) return baseline
+          const updated = cloneTrack(baseline)
+          updated.role = 'recording'
+          updated.type = 'recording'
+          updated.sourceId = source.id
+          updated.clips = [
+            ...overwriteClipsInRange(updated.clips || [], clip.start, clip.duration, () => makeId('clip')),
+            { ...clip },
+          ].sort((left, right) => left.start - right.start)
+          syncSingleClipFadeCompatibility(updated)
+          return updated
+        })
+      interactionStart = {
+        ...activeInteraction,
+        tracks: nextBaselineTracks,
+        selectedTrackId: track!.id,
+        selectedClipId: clip.id,
+      }
+    }
+    selectClip(track!.id, clip.id)
     scheduleSave()
     ensurePeaksInBackground(source.id)
     return { source, lockedOverlap }
@@ -2004,6 +2029,7 @@ export const useEditorStore = defineStore('editor', () => {
         sourceId,
         pickedPath: resolvedPath,
         matchByName,
+        missingSourceIds: offline.map(({ item }) => item.id),
       },
     })
     if (session.value !== project) return null
