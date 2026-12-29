@@ -1,6 +1,6 @@
 import { createLogger } from '@/utils/logger'
 import { defineStore } from 'pinia'
-import { computed, markRaw, nextTick, onScopeDispose, ref, toRaw, watch } from 'vue'
+import { computed, markRaw, nextTick, onScopeDispose, ref, shallowRef, toRaw, watch } from 'vue'
 import { invoke } from '@tauri-apps/api/core'
 import i18n from '@/i18n'
 import { isTauriRuntime, loadAppStore, saveAppStore, supportsTaskHistoryPatches } from '@/utils/appStore'
@@ -9,6 +9,7 @@ import { useModelStore, type ModelDefaultInferenceParams, type ModelEntry } from
 import { useAppStore } from '@/stores/app'
 import type { WorkflowEntry } from '@/stores/workflow'
 import { useWorkflowNodeStore } from '@/stores/workflowNodes'
+import { collectInputs, entryFiles, isVideoInput, subtractInputs, type InputEntry, type MediaScan } from '@/features/tasks/inputSources'
 import { appendWorkflowNodeLogs, type WorkflowNodeLogs } from '@/workflows/nodeLogs'
 import { normalizeLogRecord, workerLogRecord, localLogRecord, type LogEntry, type LogRecord } from '@/utils/logRecord'
 import { detectWorkflowFormat, normalizeGraphWorkflowDefinition, WORKFLOW_FORMAT_VERSION } from '@/workflows/formats'
@@ -88,11 +89,6 @@ export type SeparationRunConfig = {
   workflowParameters?: WorkflowParameterPlan
 }
 
-
-type ScanMediaPathsResult = {
-  files: string[]
-  warnings: string[]
-}
 
 export type AudioTrackInfo = {
   index: number
@@ -218,7 +214,6 @@ type ModelInferenceUiDefaults = {
 
 const AUDIO_EXTENSIONS = ['wav', 'mp3', 'flac', 'm4a', 'aac', 'ogg', 'opus']
 const AUDIO_TRACK_PROBE_BATCH_SIZE = 64
-const VIDEO_EXTENSIONS = ['mp4', 'mkv', 'mov', 'avi', 'webm', 'flv']
 const CURRENT_INFERENCE_PARAMS_VERSION = 3
 const RESOLVED_INFERENCE_PARAMS_VERSION = 4
 const TERMINAL_STATUSES: TaskStatus[] = [...TERMINAL_TASK_STATUSES]
@@ -241,7 +236,7 @@ const STAGE_META: Record<TaskStatus, { progress: number; label: string }> = {
 
 function isSupportedInputPath(path: string) {
   const ext = path.split('.').pop()?.toLowerCase() || ''
-  return AUDIO_EXTENSIONS.includes(ext) || VIDEO_EXTENSIONS.includes(ext)
+  return AUDIO_EXTENSIONS.includes(ext) || isVideoInput(path)
 }
 
 function normalizeStatus(status: unknown): TaskStatus {
@@ -681,7 +676,9 @@ export const useTaskStore = defineStore('task', () => {
   const sessionTaskIds = ref<Set<string>>(new Set())
   const focusedResultTaskId = ref<string | null>(null)
   const focusedTaskId = ref<string | null>(null)
-  const inputFiles = ref<string[]>([])
+  // Selection snapshots are replaced on edit. Task creation still consumes ordinary file paths.
+  const inputEntries = shallowRef<InputEntry[]>([])
+  const inputFiles = computed(() => inputEntries.value.flatMap(entryFiles))
   let nextScanId = 0
   const activeScanId = ref<number | null>(null)
   const scanningInput = computed(() => activeScanId.value !== null)
@@ -754,7 +751,7 @@ export const useTaskStore = defineStore('task', () => {
   const persistedSeparateModelState = ref<Record<string, PersistedSeparateModelState>>({})
 
   const inputPath = computed(() => inputFiles.value[0] || '')
-  const hasVideoInput = computed(() => inputFiles.value.some(path => VIDEO_EXTENSIONS.includes(path.split('.').pop()?.toLowerCase() || '')))
+  const hasVideoInput = computed(() => inputFiles.value.some(isVideoInput))
   const activeTask = computed(() => activeTaskId.value ? getTaskById(activeTaskId.value) : null)
   const completedTasks = computed(() => tasks.value.filter((task) => task.status === 'done'))
   const runningTasks = computed(() => tasks.value.filter((task) => !TERMINAL_STATUSES.includes(task.status)))
@@ -2242,25 +2239,35 @@ export const useTaskStore = defineStore('task', () => {
     scheduleQueue()
   }
 
-  function addInputFiles(paths: string[]) {
-    if (scanningInput.value) return 0
-    return appendInputFiles(paths)
+  function inputPathKey(path: string) {
+    return windowsPaths.value ? pathKey(path, true) : path
   }
 
-  function appendInputFiles(paths: string[]) {
-    const valid = paths.filter((p) => p?.trim() && isSupportedInputPath(p))
-    if (!valid.length) return 0
-    const existing = new Set(inputFiles.value)
-    const additions = valid.filter((p) => !existing.has(p))
-    if (additions.length) inputFiles.value = [...inputFiles.value, ...additions]
-    probeMissingVideos(additions)
-    return additions.length
+  function appendInputs(input: string[] | MediaScan, focusPath?: string) {
+    const selection = Array.isArray(input) ? input.filter(path => path?.trim() && isSupportedInputPath(path)) : input
+    const { entries, duplicates, skippedDirectory, emptyFolders } = collectInputs(
+      selection, inputFiles.value, inputPathKey, focusPath !== undefined,
+    )
+    const additions = entries.flatMap(entryFiles)
+    if (additions.length) {
+      inputEntries.value = [...inputEntries.value, ...entries]
+      probeMissingVideos(additions)
+    }
+    return {
+      added: additions.length, duplicates, skippedDirectory, emptyFolders, focusPath,
+      warnings: Array.isArray(input) ? [] : input.warnings,
+    }
+  }
+
+  function addInputFiles(paths: string[]) {
+    if (scanningInput.value) return 0
+    return appendInputs(paths).added
   }
 
   function probeMissingVideos(paths: string[]) {
     if (!usesInputTracks.value) return
     for (const path of paths) {
-      if (VIDEO_EXTENSIONS.includes(path.split('.').pop()?.toLowerCase() || '') && !audioTrackProbeCurrentGeneration.has(path)) {
+      if (isVideoInput(path) && !audioTrackProbeCurrentGeneration.has(path)) {
         enqueueAudioTrackProbe(path)
       }
     }
@@ -2396,15 +2403,30 @@ export const useTaskStore = defineStore('task', () => {
 
   function removeInputFile(path: string) {
     if (scanningInput.value) return
-    inputFiles.value = inputFiles.value.filter((p) => p !== path)
-    clearAudioTrackInputState([path])
+    clearInputFiles([path])
+  }
+
+  function removeInputEntry(path: string) {
+    if (scanningInput.value) return
+    const key = inputPathKey(path)
+    const entry = inputEntries.value.find(item => inputPathKey(item.path) === key)
+    if (!entry) return
+    inputEntries.value = inputEntries.value.filter(item => item !== entry)
+    clearAudioTrackInputState(entryFiles(entry))
   }
 
   function clearInputFiles(paths?: string[]) {
-    if (!paths) cancelInputScan()
-    const submitted = paths ? new Set(paths) : null
-    const removed = submitted ? inputFiles.value.filter(path => submitted.has(path)) : [...inputFiles.value]
-    inputFiles.value = submitted ? inputFiles.value.filter(path => !submitted.has(path)) : []
+    if (!paths) {
+      cancelInputScan()
+      const removed = inputFiles.value
+      inputEntries.value = []
+      clearAudioTrackInputState(removed)
+      return
+    }
+    if (!paths.length) return
+    const { kept, removed } = subtractInputs(inputEntries.value, paths, inputPathKey)
+    if (!removed.length) return
+    inputEntries.value = kept
     clearAudioTrackInputState(removed)
   }
 
@@ -2420,15 +2442,14 @@ export const useTaskStore = defineStore('task', () => {
     }
   }
 
-  function moveInputFile(fromIndex: number, toIndex: number) {
+  function moveInputEntry(fromIndex: number, toIndex: number) {
     if (scanningInput.value) return false
-    const from = Math.trunc(Number(fromIndex))
-    const to = Math.trunc(Number(toIndex))
-    if (from === to || from < 0 || to < 0 || from >= inputFiles.value.length || to >= inputFiles.value.length) return false
-    const next = [...inputFiles.value]
-    const [item] = next.splice(from, 1)
-    next.splice(to, 0, item)
-    inputFiles.value = next
+    const count = inputEntries.value.length
+    if (fromIndex === toIndex || ![fromIndex, toIndex].every(i => Number.isInteger(i) && i >= 0 && i < count)) return false
+    const next = [...inputEntries.value]
+    const [item] = next.splice(fromIndex, 1)
+    next.splice(toIndex, 0, item)
+    inputEntries.value = next
     return true
   }
 
@@ -2444,7 +2465,7 @@ export const useTaskStore = defineStore('task', () => {
       if (source === 'files') {
         const files = await invoke<string[]>('pick_media_files')
         if (activeScanId.value !== id || !files?.length) return null
-        return { added: appendInputFiles(files), warnings: [] as string[] }
+        return appendInputs(files)
       }
       let paths: string[]
       if (source === 'folder') {
@@ -2453,9 +2474,20 @@ export const useTaskStore = defineStore('task', () => {
         paths = [folder]
       } else paths = source
       if (!paths.length) return null
-      const result = await invoke<ScanMediaPathsResult>('scan_media_paths', { paths })
+      const folders = new Map(inputEntries.value
+        .filter(entry => entry.kind === 'directory')
+        .map(entry => [inputPathKey(entry.path), entry.path]))
+      let focusPath: string | undefined
+      paths = paths.filter(path => {
+        const existing = folders.get(inputPathKey(path))
+        if (!existing) return true
+        focusPath ??= existing
+        return false
+      })
+      if (!paths.length) return appendInputs([], focusPath)
+      const result = await invoke<MediaScan>('scan_media_paths', { paths, includeSources: true })
       if (activeScanId.value !== id) return null
-      return { added: appendInputFiles(result.files), warnings: result.warnings }
+      return appendInputs(result, focusPath)
     } catch (error) {
       if (activeScanId.value !== id) return null
       throw error
@@ -2809,7 +2841,7 @@ export const useTaskStore = defineStore('task', () => {
       if (retryableAudioTrackProbes.has(path)) retryAudioTrackProbe(path)
     }
     await waitForAudioTrackProbes(targets)
-    if (!usesInputTracks.value && targets.some(path => VIDEO_EXTENSIONS.includes(path.split('.').pop()?.toLowerCase() || ''))) {
+    if (!usesInputTracks.value && targets.some(isVideoInput)) {
       throw new Error(i18n.global.t('separate.audioTrackModeChanged'))
     }
     if (submittedRuntimeGeneration !== audioTrackRuntimeGeneration) {
@@ -3150,6 +3182,7 @@ export const useTaskStore = defineStore('task', () => {
     failedTasks,
     focusedResultTaskId,
     focusedTaskId,
+    inputEntries,
     inputFiles,
     scanningInput,
     submittingJob,
@@ -3215,7 +3248,8 @@ export const useTaskStore = defineStore('task', () => {
     pickInputFolder,
     addPaths,
     addInputFiles,
-    moveInputFile,
+    moveInputEntry,
+    removeInputEntry,
     removeInputFile,
     clearInputFiles,
     revealPath,

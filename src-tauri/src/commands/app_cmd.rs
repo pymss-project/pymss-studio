@@ -3403,31 +3403,37 @@ fn is_media_file(path: &Path) -> bool {
 
 const MAX_SCAN_DIR_DEPTH: usize = 64;
 
+/// Returns whether any previously visited directory was skipped in this subtree.
 fn collect_matching_files<F>(
     dir: &Path,
     matcher: &F,
-    results: &mut Vec<String>,
+    on_file: &mut dyn FnMut(String),
     warnings: &mut Vec<String>,
     visited: &mut std::collections::HashSet<PathBuf>,
     depth: usize,
-) where
+) -> bool
+where
     F: Fn(&Path) -> bool,
 {
     if depth >= MAX_SCAN_DIR_DEPTH {
-        warnings.push(format!("{}: maximum directory depth exceeded", dir.display()));
-        return;
+        warnings.push(format!(
+            "{}: maximum directory depth exceeded",
+            dir.display()
+        ));
+        return false;
     }
     let visit_key = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
     if !visited.insert(visit_key) {
-        return;
+        return true;
     }
     let entries = match std::fs::read_dir(dir) {
         Ok(entries) => entries,
         Err(error) => {
             warnings.push(format!("{}: {}", dir.display(), error));
-            return;
+            return false;
         }
     };
+    let mut skipped_duplicate_dir = false;
     for entry in entries {
         match entry {
             Ok(entry) => {
@@ -3438,19 +3444,34 @@ fn collect_matching_files<F>(
                     Err(_) => path.is_dir(),
                 };
                 if is_dir {
-                    collect_matching_files(&path, matcher, results, warnings, visited, depth + 1);
+                    skipped_duplicate_dir |= collect_matching_files(
+                        &path,
+                        matcher,
+                        on_file,
+                        warnings,
+                        visited,
+                        depth + 1,
+                    );
                 } else if matcher(&path) && path.is_file() {
-                    results.push(path.to_string_lossy().to_string());
+                    on_file(path_to_string(&path));
                 }
             }
             Err(error) => warnings.push(format!("{}: {}", dir.display(), error)),
         }
     }
+    skipped_duplicate_dir
 }
 
 fn collect_audio_files(dir: &Path, results: &mut Vec<String>, warnings: &mut Vec<String>) {
     let mut visited = std::collections::HashSet::new();
-    collect_matching_files(dir, &is_audio_file, results, warnings, &mut visited, 0);
+    collect_matching_files(
+        dir,
+        &is_audio_file,
+        &mut |file| results.push(file),
+        warnings,
+        &mut visited,
+        0,
+    );
 }
 
 fn collect_audio_files_shallow(dir: &Path, results: &mut Vec<String>, warnings: &mut Vec<String>) {
@@ -3503,7 +3524,14 @@ fn scan_audio_paths_sync(
             }
         } else if target.is_dir() {
             if recursive {
-                collect_matching_files(target, &is_audio_file, &mut files, &mut warnings, &mut visited, 0);
+                collect_matching_files(
+                    target,
+                    &is_audio_file,
+                    &mut |file| files.push(file),
+                    &mut warnings,
+                    &mut visited,
+                    0,
+                );
             } else {
                 collect_audio_files_shallow(target, &mut files, &mut warnings);
             }
@@ -3520,27 +3548,104 @@ fn scan_audio_paths_sync(
     ScanAudioPathsResult { files, warnings }
 }
 
-fn scan_media_paths_sync(paths: Vec<String>) -> ScanAudioPathsResult {
-    let mut files = Vec::new();
+#[derive(Debug, Serialize)]
+pub struct ScanMediaPathsResult {
+    files: Vec<String>,
+    warnings: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sources: Option<Vec<MediaScanSource>>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct MediaScanSource {
+    path: String,
+    kind: MediaSourceKind,
+    file_indices: Vec<usize>,
+    warning_indices: Vec<usize>,
+    skipped_duplicate_dir: bool,
+    skipped_duplicates: usize,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum MediaSourceKind {
+    File,
+    Directory,
+    Unknown,
+}
+
+fn scan_media_paths_sync(paths: Vec<String>, include_sources: bool) -> ScanMediaPathsResult {
+    use std::collections::btree_map::Entry;
+
+    // Keep the first owner of each exact path. Ordered iteration gives final file indices.
+    let mut owners = std::collections::BTreeMap::new();
+    let mut sources = include_sources.then(|| Vec::with_capacity(paths.len()));
     let mut warnings = Vec::new();
     let mut visited = std::collections::HashSet::new();
-    for raw in paths {
+    for (index, raw) in paths.into_iter().enumerate() {
         let target = Path::new(&raw);
-        if target.is_file() {
-            if is_media_file(target) {
-                files.push(target.to_string_lossy().to_string());
-            } else {
-                warnings.push(format!("unsupported file: {}", target.display()));
+        let warning_start = warnings.len();
+        let mut skipped_duplicate_dir = false;
+        let mut skipped_duplicates = 0;
+        let mut add_file = |path: String| match owners.entry(path) {
+            Entry::Vacant(entry) => {
+                entry.insert(index);
             }
-        } else if target.is_dir() {
-            collect_matching_files(target, &is_media_file, &mut files, &mut warnings, &mut visited, 0);
-        } else {
-            warnings.push(format!("path not found: {}", raw));
+            Entry::Occupied(_) => skipped_duplicates += 1,
+        };
+        let kind = match target.metadata() {
+            Ok(metadata) if metadata.is_file() => {
+                if is_media_file(target) {
+                    add_file(raw.clone());
+                } else {
+                    warnings.push(format!("unsupported file: {raw}"));
+                }
+                MediaSourceKind::File
+            }
+            Ok(metadata) if metadata.is_dir() => {
+                skipped_duplicate_dir = collect_matching_files(
+                    target,
+                    &is_media_file,
+                    &mut add_file,
+                    &mut warnings,
+                    &mut visited,
+                    0,
+                );
+                MediaSourceKind::Directory
+            }
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                warnings.push(format!("{raw}: {error}"));
+                MediaSourceKind::Unknown
+            }
+            _ => {
+                warnings.push(format!("path not found: {raw}"));
+                MediaSourceKind::Unknown
+            }
+        };
+        if let Some(sources) = &mut sources {
+            sources.push(MediaScanSource {
+                path: raw,
+                kind,
+                file_indices: Vec::new(),
+                warning_indices: (warning_start..warnings.len()).collect(),
+                skipped_duplicate_dir,
+                skipped_duplicates,
+            });
         }
     }
-    files.sort();
-    files.dedup();
-    ScanAudioPathsResult { files, warnings }
+    let mut files = Vec::with_capacity(owners.len());
+    for (path, owner) in owners {
+        if let Some(sources) = &mut sources {
+            sources[owner].file_indices.push(files.len());
+        }
+        files.push(path);
+    }
+    ScanMediaPathsResult {
+        files,
+        warnings,
+        sources,
+    }
 }
 
 #[tauri::command]
@@ -3564,10 +3669,15 @@ pub async fn scan_audio_paths_with_options(
 }
 
 #[tauri::command]
-pub async fn scan_media_paths(paths: Vec<String>) -> AppResult<ScanAudioPathsResult> {
-    tauri::async_runtime::spawn_blocking(move || scan_media_paths_sync(paths))
-        .await
-        .map_err(|error| AppError::Worker(format!("Failed to scan media paths: {error}")))
+pub async fn scan_media_paths(
+    paths: Vec<String>,
+    include_sources: Option<bool>,
+) -> AppResult<ScanMediaPathsResult> {
+    tauri::async_runtime::spawn_blocking(move || {
+        scan_media_paths_sync(paths, include_sources.unwrap_or(false))
+    })
+    .await
+    .map_err(|error| AppError::Worker(format!("Failed to scan media paths: {error}")))
 }
 
 #[tauri::command]
@@ -4889,7 +4999,7 @@ mod tests {
             fs::write(path, b"").unwrap();
         }
         let paths = vec![path_to_string(root.path())];
-        let media = scan_media_paths_sync(paths.clone());
+        let media = scan_media_paths_sync(paths.clone(), false);
         assert_eq!(
             media.files,
             [path_to_string(&video), path_to_string(&audio)]
@@ -4897,6 +5007,134 @@ mod tests {
         assert!(media.warnings.is_empty());
         let shallow = scan_audio_paths_sync(paths, false, true);
         assert_eq!(shallow.files, [path_to_string(&audio)]);
+    }
+
+    #[test]
+    fn media_scan_preserves_first_owner_after_sorting() {
+        let root = tempfile::tempdir().unwrap();
+        let a = root.path().join("A");
+        let b = root.path().join("B");
+        fs::create_dir(&a).unwrap();
+        fs::create_dir(&b).unwrap();
+        let first = a.join("1.wav");
+        let second = a.join("2.mkv");
+        let last = b.join("1.wav");
+        for file in [&first, &second, &last] {
+            fs::write(file, b"").unwrap();
+        }
+        let paths = [&last, &first, &a, &last].map(|path| path_to_string(path));
+        let result = scan_media_paths_sync(paths.to_vec(), true);
+        assert_eq!(
+            result.files,
+            [&first, &second, &last].map(|path| path_to_string(path))
+        );
+        let sources = result.sources.unwrap();
+        assert_eq!(sources[0].file_indices, [2]);
+        assert_eq!(sources[1].file_indices, [0]);
+        assert_eq!(
+            serde_json::to_value(&sources[2]).unwrap(),
+            serde_json::json!({
+                "path": a, "kind": "directory", "fileIndices": [1], "warningIndices": [],
+                "skippedDuplicateDir": false, "skippedDuplicates": 1
+            })
+        );
+        assert!(sources[3].file_indices.is_empty());
+        assert_eq!(sources[3].skipped_duplicates, 1);
+
+        let reversed =
+            scan_media_paths_sync(vec![path_to_string(&a), path_to_string(&first)], true);
+        let sources = reversed.sources.unwrap();
+        assert_eq!(sources[0].file_indices, [0, 1]);
+        assert!(sources[1].file_indices.is_empty());
+        assert_eq!(sources[1].skipped_duplicates, 1);
+    }
+
+    #[test]
+    fn media_scan_distinguishes_empty_unsupported_and_missing_sources() {
+        let root = tempfile::tempdir().unwrap();
+        let unsupported = root.path().join("notes.txt");
+        fs::write(&unsupported, b"").unwrap();
+        let missing = root.path().join("missing.wav");
+        let paths = vec![
+            path_to_string(&unsupported),
+            path_to_string(root.path()),
+            path_to_string(&missing),
+        ];
+        let legacy = tauri::async_runtime::block_on(scan_media_paths(paths.clone(), None)).unwrap();
+        let result = scan_media_paths_sync(paths.clone(), true);
+        assert_eq!(
+            serde_json::to_value(legacy).unwrap(),
+            serde_json::json!({
+                "files": [], "warnings": result.warnings
+            })
+        );
+        assert_eq!(
+            result.warnings,
+            [
+                format!("unsupported file: {}", paths[0]),
+                format!("path not found: {}", paths[2])
+            ]
+        );
+        let sources = serde_json::to_value(result.sources.unwrap()).unwrap();
+        assert_eq!(sources[0]["kind"], "file");
+        assert_eq!(sources[0]["warningIndices"], serde_json::json!([0]));
+        assert_eq!(
+            sources[1],
+            serde_json::json!({
+                "path": paths[1], "kind": "directory", "fileIndices": [], "warningIndices": [],
+                "skippedDuplicateDir": false, "skippedDuplicates": 0
+            })
+        );
+        assert_eq!(sources[2]["kind"], "unknown");
+        assert_eq!(sources[2]["warningIndices"], serde_json::json!([1]));
+    }
+
+    #[test]
+    fn media_scan_keeps_readable_members_alongside_depth_warnings() {
+        let root = tempfile::tempdir().unwrap();
+        fs::write(root.path().join("track.wav"), b"").unwrap();
+        let mut nested = root.path().to_path_buf();
+        for _ in 0..MAX_SCAN_DIR_DEPTH {
+            nested.push("d");
+        }
+        fs::create_dir_all(nested).unwrap();
+        let result = scan_media_paths_sync(vec![path_to_string(root.path())], true);
+        assert_eq!(result.warnings.len(), 1);
+        assert!(result.warnings[0].contains("maximum directory depth exceeded"));
+        let sources = result.sources.unwrap();
+        assert_eq!(sources[0].file_indices, [0]);
+        assert_eq!(sources[0].warning_indices, [0]);
+        assert!(!sources[0].skipped_duplicate_dir);
+    }
+
+    #[test]
+    fn media_scan_preserves_first_directory_alias_without_rescanning() {
+        let root = tempfile::tempdir().unwrap();
+        let target = root.path().join("target");
+        let parent = root.path().join("parent");
+        let link = parent.join("link");
+        fs::create_dir(&target).unwrap();
+        fs::create_dir(&parent).unwrap();
+        fs::write(target.join("track.wav"), b"").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            let output = std::process::Command::new("cmd.exe")
+                .current_dir(root.path())
+                .raw_arg(r"/c mklink /J parent\link target")
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+        }
+        let result =
+            scan_media_paths_sync(vec![path_to_string(&parent), path_to_string(&target)], true);
+        assert_eq!(result.files, [path_to_string(&link.join("track.wav"))]);
+        let sources = result.sources.unwrap();
+        assert_eq!(sources[0].file_indices, [0]);
+        assert!(sources[1].skipped_duplicate_dir);
+        assert_eq!(sources[1].skipped_duplicates, 0);
     }
 
     #[test]
@@ -4912,22 +5150,60 @@ mod tests {
         let mut visited = std::collections::HashSet::new();
         // Pre-seeding canonical root simulates a symlink cycle pointing back to an ancestor.
         visited.insert(fs::canonicalize(root.path()).unwrap());
-        collect_matching_files(root.path(), &is_media_file, &mut files, &mut warnings, &mut visited, 0);
+        collect_matching_files(
+            root.path(),
+            &is_media_file,
+            &mut |file| files.push(file),
+            &mut warnings,
+            &mut visited,
+            0,
+        );
         assert!(files.is_empty());
         assert!(warnings.is_empty());
 
         // Starting at MAX_SCAN_DIR_DEPTH stops recursion cleanly with a warning.
         visited.clear();
-        collect_matching_files(root.path(), &is_media_file, &mut files, &mut warnings, &mut visited, MAX_SCAN_DIR_DEPTH);
+        collect_matching_files(
+            root.path(),
+            &is_media_file,
+            &mut |file| files.push(file),
+            &mut warnings,
+            &mut visited,
+            MAX_SCAN_DIR_DEPTH,
+        );
         assert!(files.is_empty());
-        assert!(warnings.iter().any(|w| w.contains("maximum directory depth exceeded")));
+        assert!(warnings
+            .iter()
+            .any(|w| w.contains("maximum directory depth exceeded")));
 
-        // Normal scan finds the file once even if the same directory is passed twice.
-        let result = scan_media_paths_sync(vec![
-            root.path().to_string_lossy().into_owned(),
-            nested.to_string_lossy().into_owned(),
-        ]);
-        assert_eq!(result.files.len(), 1);
-        assert!(result.files[0].ends_with("track.wav"));
+        let sibling = root.path().join("a.wav");
+        fs::write(&sibling, b"").unwrap();
+        let parent = path_to_string(root.path());
+        let child = path_to_string(&nested);
+        let result =
+            scan_media_paths_sync(vec![parent.clone(), child.clone(), parent.clone()], true);
+        assert_eq!(result.files.len(), 2);
+        let sources = result.sources.unwrap();
+        assert_eq!(sources[0].file_indices, [0, 1]);
+        for source in &sources[1..] {
+            assert!(matches!(source.kind, MediaSourceKind::Directory));
+            assert!(source.skipped_duplicate_dir);
+            assert_eq!(source.skipped_duplicates, 0);
+            assert!(source.file_indices.is_empty());
+        }
+
+        let reversed = scan_media_paths_sync(vec![child, parent], true);
+        assert_eq!(reversed.files, result.files);
+        let sources = reversed.sources.unwrap();
+        assert_eq!(
+            reversed.files[sources[0].file_indices[0]],
+            path_to_string(&song)
+        );
+        assert_eq!(
+            reversed.files[sources[1].file_indices[0]],
+            path_to_string(&sibling)
+        );
+        assert!(sources[1].skipped_duplicate_dir);
+        assert_eq!(sources[1].skipped_duplicates, 0);
     }
 }

@@ -481,23 +481,84 @@ with sync_playwright() as playwright:
             import('/src/stores/task.ts'),import('/src/stores/settings.ts'),import('/src/stores/beginnerGuide.ts')])
           const settings=useSettingsStore();settings.startupOnboardingSeen=true;settings.locale='zh-CN';settings.animationsEnabled=false
           useBeginnerGuideStore().end('skipped')
-          const task=useTaskStore();task.inputFiles=[['C:','音频','one.wav'].join(String.fromCharCode(92)),'C:/two.wav','C:/three.wav']
+          const task = useTaskStore()
+          task.clearInputFiles()
+          task.addInputFiles([['C:','音频','one.wav'].join(String.fromCharCode(92)),'C:/two.wav','C:/three.wav'])
           window.inputTask=task
         }""")
         expect(page.locator('.file-chip')).to_have_count(3)
         expect(page.locator('.file-order-controls')).to_have_count(0)
-        first = page.locator('.file-chip').first
-        last = page.locator('.file-chip').last
-        handle = first.locator('.file-chip__handle').bounding_box()
-        target = last.bounding_box()
-        page.mouse.move(handle['x'] + handle['width'] / 2, handle['y'] + handle['height'] / 2)
-        page.mouse.down()
-        page.mouse.move(target['x'] + 30, target['y'] + target['height'] * 0.8, steps=8)
-        page.mouse.up()
+
+        def drag_first_input_to_third():
+            rows = page.locator('.file-chip')
+            handle = rows.first.locator('.file-chip__handle').bounding_box()
+            target = rows.nth(2).bounding_box()
+            page.mouse.move(handle['x'] + handle['width'] / 2, handle['y'] + handle['height'] / 2)
+            page.mouse.down()
+            page.mouse.move(target['x'] + 30, target['y'] + target['height'] * 0.8, steps=8)
+            page.mouse.up()
+            expect(page.locator('.file-chip--dragging')).to_have_count(0)
+
+        drag_first_input_to_third()
         assert page.evaluate('inputTask.inputFiles') == ['C:/two.wav', 'C:/three.wav', r'C:\音频\one.wav']
-        expect(page.locator('.file-chip--dragging')).to_have_count(0)
         page.screenshot(path=str(output / 'input-list.png'), full_page=True)
         checks.append('main input list has no added order controls and preserves pointer drag ordering')
+
+        original = page.evaluate('inputTask.inputFiles')
+        paths = [f'C:/source/{i}.wav' for i in range(55)]
+        page.evaluate('paths => { inputTask.clearInputFiles(); inputTask.addInputFiles(paths) }', paths)
+        rows = page.locator('.file-chip')
+        expect(rows).to_have_count(25)
+        page.locator('.source-pages .n-pagination-item--button').last.click()
+        expect(rows.first).to_have_attribute('data-source-index', '25')
+        drag_first_input_to_third()
+        paths.insert(27, paths.pop(25))
+        assert page.evaluate('inputTask.inputFiles') == paths
+        rows.first.locator('.file-chip__handle').press('Enter')
+        move = page.locator('.input-position-modal')
+        move.locator('input').fill('54')
+        move.locator('button[type=submit]').press('Enter')
+        expect(rows.first).to_have_attribute('data-source-index', '50')
+        paths.insert(53, paths.pop(25))
+        assert page.evaluate('inputTask.inputFiles') == paths
+        checks.append('second-page dragging and keyboard moves across pages use absolute source positions')
+
+        page.evaluate('''() => {
+          inputTask.clearInputFiles()
+          const path = 'C:/session'
+          const files = Array.from({ length: 2000 }, (_, i) => `${path}/sub/${String(i).padStart(4, '0')}.wav`)
+          const previous = window.__TAURI_INTERNALS__
+          window.__TAURI_INTERNALS__ = { async invoke(command, args) {
+            if (command !== 'scan_media_paths' || !args.includeSources) throw Error(command)
+            await new Promise(resolve => { window.finishScan = resolve })
+            return { files, warnings: [], sources: [{ path, kind: 'directory', fileIndices: files.map((_, i) => i),
+              warningIndices: [], skippedDuplicates: 0, skippedDuplicateDir: false }] }
+          } }
+          try { window.pendingScan = inputTask.addPaths([path]) }
+          finally {
+            if (previous) window.__TAURI_INTERNALS__ = previous
+            else delete window.__TAURI_INTERNALS__
+          }
+        }''')
+        page.evaluate("location.hash = '#/results'")
+        expect(page.locator('.results-page')).to_be_visible()
+        page.evaluate("location.hash = '#/'")
+        expect(page.locator('.dropzone .n-spin')).to_be_visible()
+        page.evaluate('async () => { finishScan(); await pendingScan }')
+        checks.append('an in-progress directory scan survives leaving and reopening the separation page')
+        expect(rows).to_have_count(1)
+        members = page.locator('.folder-file')
+        expect(members).to_have_count(0)
+        page.locator('.folder-toggle').press('Enter')
+        expect(members).to_have_count(25)
+        page.locator('.folder-filters input').fill('sub/1999')
+        expect(members).to_have_count(1)
+        assert page.evaluate('inputTask.inputFiles.length') == 2000
+        members.locator('.file-chip__remove').click()
+        expect(members).to_have_count(0)
+        assert page.evaluate('inputTask.inputFiles.at(-1)') == 'C:/session/sub/1998.wav'
+        page.evaluate('paths => { inputTask.clearInputFiles(); inputTask.addInputFiles(paths) }', original)
+        checks.append('large folders open one page at a time and filtering preserves the full selection until removal')
 
         page.evaluate('''async entry => {
           const { useModelStore } = await import('/src/stores/model.ts')

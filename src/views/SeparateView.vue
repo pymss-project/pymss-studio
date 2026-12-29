@@ -2,7 +2,7 @@
 import { vSliderA11y } from '@/directives/sliderAccessibility'
 import { createLogger } from '@/utils/logger'
 
-import { computed, nextTick, onMounted, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, h, nextTick, onMounted, onBeforeUnmount, ref, watch } from 'vue'
 import { storeToRefs } from 'pinia'
 import { useI18n } from 'vue-i18n'
 import { useNumberInputAccessibility } from '@/composables/useNumberInputAccessibility'
@@ -58,7 +58,7 @@ import { retainAvailableModelNames } from '@/utils/modelSource'
 import { SEPARATE_MODEL_PAGE_SIZES } from '@/utils/pagination'
 import { audioTrackLanguageLabel } from '@/utils/audioTracks'
 import AppBrandMark from '@/components/AppBrandMark.vue'
-import AudioTrackPicker from '@/components/AudioTrackPicker.vue'
+import SeparationInputList from '@/components/SeparationInputList.vue'
 import SeparationQueuePopover from '@/components/SeparationQueuePopover.vue'
 import ModelCategorySelect from '@/components/ModelCategorySelect.vue'
 import ModelPreparationPanel from '@/components/ModelPreparationPanel.vue'
@@ -103,10 +103,6 @@ const {
   submittingJob,
   usesInputTracks,
   hasVideoInput,
-  inputAudioTracks,
-  inputTrackSelection,
-  audioTrackProbeState,
-  audioTrackProbeErrors,
   audioTrackSelectionSupported,
   audioTrackLanguages,
   separateRunMode: runMode,
@@ -324,8 +320,7 @@ const audioAccessOrder: string[] = []
 const playingOutputPath = ref('')
 let previewPlayGeneration = 0
 const outputPlayback = ref<Record<string, { currentTime: number; duration: number }>>({})
-const draggedInputIndex = ref<number | null>(null)
-const inputDragPointerId = ref<number | null>(null)
+const inputList = ref<InstanceType<typeof SeparationInputList> | null>(null)
 const draggedStemIndex = ref<number | null>(null)
 const stemDragPointerId = ref<number | null>(null)
 const namingTemplateInputRef = ref<any>(null)
@@ -350,12 +345,6 @@ const formatOptions = [
   { label: 'MP3', value: 'mp3' },
   { label: 'M4A', value: 'm4a' },
 ]
-
-function getFileKindLabel(path: string) {
-  const ext = path.split('.').pop()?.toLowerCase() || ''
-  if (['mp4', 'mkv', 'mov', 'avi', 'webm', 'flv'].includes(ext)) return t('separate.videoFile')
-  return t('separate.audioFile')
-}
 
 const wavBitDepthOptions = computed(() => [
   { label: t('audio.pcm16'), value: 'PCM_16' },
@@ -1458,35 +1447,6 @@ function moveStem(fromIndex: number, toIndex: number) {
   customStemOrder.value = moveItem(orderedOutputStems.value, fromIndex, toIndex)
 }
 
-function onInputPointerDown(event: PointerEvent, index: number) {
-  if (inputLocked.value) return
-  const target = event.target as HTMLElement | null
-  if (target?.closest('.file-chip__remove')) return
-  draggedInputIndex.value = index
-  inputDragPointerId.value = event.pointerId
-  ;(event.currentTarget as HTMLElement | null)?.setPointerCapture?.(event.pointerId)
-}
-
-function onInputPointerMove(event: PointerEvent) {
-  if (inputDragPointerId.value !== event.pointerId || draggedInputIndex.value === null) return
-  const list = (event.currentTarget as HTMLElement).parentElement
-  const rows = Array.from(list?.querySelectorAll<HTMLElement>('.file-chip') || [])
-  if (!rows.length) return
-  const targetIndex = rows.findIndex(row => event.clientY < row.getBoundingClientRect().top + row.getBoundingClientRect().height / 2)
-  const nextIndex = targetIndex === -1 ? rows.length - 1 : targetIndex
-  if (nextIndex === draggedInputIndex.value) return
-  task.moveInputFile(draggedInputIndex.value, nextIndex)
-  draggedInputIndex.value = nextIndex
-}
-
-function finishInputPointerDrag(event?: PointerEvent) {
-  if (event && inputDragPointerId.value === event.pointerId) {
-    ;(event.currentTarget as HTMLElement | null)?.releasePointerCapture?.(event.pointerId)
-  }
-  inputDragPointerId.value = null
-  draggedInputIndex.value = null
-}
-
 function onStemPointerDown(event: PointerEvent, index: number) {
   const target = event.target as HTMLElement | null
   if (target?.closest('.stem-order-row__actions')) return
@@ -1892,7 +1852,6 @@ onMounted(async () => {
 onBeforeUnmount(() => {
   stopTaskClock()
   if (unlistenDragDrop) unlistenDragDrop()
-  finishInputPointerDrag()
   finishStemPointerDrag()
   stopAllPreviewAudio()
 })
@@ -1902,9 +1861,27 @@ async function handleInputs(source: 'files' | 'folder' | string[]) {
   try {
     const result = await (source === 'files' ? task.pickFiles() : source === 'folder' ? task.pickInputFolder() : task.addPaths(source))
     if (!result) return
-    if (result.added) message.success(t('separate.addedFiles', { count: result.added }))
-    else if (!result.warnings.length) message.warning(t(source === 'folder' ? 'separate.folderEmpty' : 'separate.noAudioAdded'))
-    if (result.warnings.length) message.warning(t('separate.scanWarnings', { count: result.warnings.length }))
+    const notices = []
+    if (result.added) notices.push(t('separate.addedFiles', { count: result.added }))
+    if (result.duplicates) notices.push(t('separate.skippedFiles', { count: result.duplicates }))
+    if (result.skippedDirectory || result.focusPath) notices.push(t('separate.skippedFolder'))
+    if (result.emptyFolders) notices.push(t('separate.emptyFolders', { count: result.emptyFolders }))
+    if (notices.length) {
+      const summary = notices.join(' · ')
+      if (result.added) message.success(summary)
+      else message.info(summary)
+    } else if (!result.warnings.length) message.warning(t('separate.noAudioAdded'))
+    if (result.warnings.length) {
+      dialog.warning({
+        title: t('separate.scanWarnings', { count: result.warnings.length }),
+        content: () => h('pre', { style: 'white-space: pre-wrap; overflow-wrap: anywhere; max-height: 40vh; overflow: auto;' }, result.warnings.join('\n')),
+        positiveText: t('common.close'),
+      })
+    }
+    if (result.focusPath) {
+      await nextTick()
+      void inputList.value?.locate(result.focusPath)
+    }
   } catch (error) {
     message.error(error instanceof Error ? error.message : String(error))
   }
@@ -2383,58 +2360,18 @@ async function retryFailedBatch() {
             <div
               class="dropzone"
               :class="{ 'dropzone--dragging': isDragging, 'dropzone--filled': inputFiles.length, 'dropzone--clickable': !inputFiles.length && !inputLocked }"
-              @click="(!inputFiles.length && !inputLocked) ? handleInputs('files') : undefined"
             >
               <div v-if="scanningInput" class="dropzone__empty" role="status">
                 <n-spin size="small" />
                 <strong>{{ t('separate.inputScanning') }}</strong>
                 <n-button size="small" @click.stop="task.cancelInputScan()">{{ t('separate.cancelScan') }}</n-button>
               </div>
-              <div v-else-if="inputFiles.length" class="file-list" role="list" :aria-label="t('workbench.selectedFiles')">
-                <div
-                  v-for="(path, index) in inputFiles"
-                  :key="path"
-                  class="file-chip" role="listitem" :aria-posinset="index + 1" :aria-setsize="inputFiles.length"
-                  :class="{ 'file-chip--dragging': draggedInputIndex === index }"
-                  @pointerdown="onInputPointerDown($event, index)"
-                  @pointermove="onInputPointerMove"
-                  @pointerup="finishInputPointerDrag"
-                  @pointercancel="finishInputPointerDrag"
-                >
-                  <span class="file-chip__handle" :title="t('separate.dragToReorder')"><n-icon :component="ReorderFourOutline" /></span>
-                  <span class="file-chip__glyph"><n-icon :component="MusicalNotesOutline" /></span>
-                  <div class="file-chip__main">
-                    <strong :title="getFileName(path)">{{ getFileName(path) }}</strong>
-                    <div class="file-chip__sub">
-                      <span class="file-chip__kind">{{ getFileKindLabel(path) }}</span>
-                      <code :title="path">{{ shortenMiddle(path, 60) }}</code>
-                    </div>
-                    <AudioTrackPicker
-                      v-if="inputAudioTracks[path] && runMode === 'model' && !ensembleEnabled"
-                      :model-value="inputTrackSelection[path] || []"
-                      :tracks="inputAudioTracks[path]"
-                      :file-name="getFileName(path)"
-                      :batch="inputFiles.length > 1"
-                      :disabled="isRunModeLocked"
-                      @update:model-value="inputTrackSelection[path] = $event"
-                    />
-                    <small v-if="usesInputTracks && audioTrackProbeState[path] === 'loading'" class="file-chip__tracks-label">{{ t('separate.audioTracksLoading') }}</small>
-                    <div v-else-if="usesInputTracks && audioTrackProbeState[path] === 'failed'" class="file-chip__track-issue" @pointerdown.stop @click.stop>
-                      <small class="file-chip__tracks-label file-chip__tracks-error" :title="audioTrackProbeErrors[path]">{{ t('separate.audioTrackProbeFailed') }}</small>
-                      <n-button text type="primary" size="tiny" :disabled="isRunModeLocked" :aria-label="t('separate.retryAudioTrackProbe', { name: getFileName(path) })" @click="task.retryAudioTrackProbe(path)">
-                        {{ t('common.retry') }}
-                      </n-button>
-                    </div>
-                  </div>
-                  <n-button :aria-label="t('separate.remove') + ' ' + getFileName(path)" quaternary circle size="tiny" class="file-chip__remove" :title="t('separate.remove')" :disabled="isRunModeLocked" @click.stop="task.removeInputFile(path)">
-                    <template #icon><n-icon :component="CloseOutline" /></template>
-                  </n-button>
-                </div>
-              </div>
-              <div v-else class="dropzone__empty">
-                <div class="dropzone__glyph"><n-icon :component="CloudUploadOutline" /></div>
+              <SeparationInputList v-if="inputFiles.length" v-show="!scanningInput" ref="inputList" :disabled="inputLocked" />
+              <button v-else-if="!scanningInput" class="dropzone__empty" type="button"
+                :disabled="inputLocked" @click="handleInputs('files')">
+                <span class="dropzone__glyph"><n-icon :component="CloudUploadOutline" /></span>
                 <strong>{{ isDragging ? t('separate.dropHere') : t('separate.candidateEmpty') }}</strong>
-              </div>
+              </button>
             </div>
           </div>
         </section>
@@ -3668,103 +3605,6 @@ async function retryFailedBatch() {
   background: color-mix(in srgb, var(--primary-soft) 46%, var(--surface-2));
 }
 
-.file-list {
-  height: 100%;
-  min-height: 0;
-  overflow-y: auto;
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  padding: 8px;
-}
-
-.file-chip {
-  display: flex;
-  flex-shrink: 0;
-  align-items: flex-start;
-  gap: 9px;
-  padding: 7px 8px 7px 9px;
-  border-radius: 10px;
-  background: color-mix(in srgb, var(--surface-2) 50%, transparent);
-  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--outline) 76%, transparent);
-  cursor: grab;
-  user-select: none;
-  touch-action: none;
-}
-
-.file-chip--dragging {
-  opacity: 0.55;
-}
-
-.file-chip__handle {
-  flex: 0 0 auto;
-  display: grid;
-  place-items: center;
-  width: 16px;
-  margin-top: 7px;
-  color: var(--on-surface-muted);
-}
-
-.file-chip:active { cursor: grabbing; }
-
-.file-chip__glyph {
-  flex: 0 0 auto;
-  width: 28px;
-  height: 28px;
-  display: grid;
-  place-items: center;
-  border-radius: 8px;
-  font-size: 14px;
-  color: var(--primary-strong);
-  background: var(--primary-soft);
-}
-
-.file-chip__main {
-  min-width: 0;
-  flex: 1;
-  display: grid;
-  gap: 3px;
-}
-
-.file-chip__main strong {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  font-size: 12.5px;
-  font-weight: 600;
-}
-
-.file-chip__sub {
-  min-width: 0;
-  display: flex;
-  align-items: center;
-  gap: 7px;
-}
-
-.file-chip__sub code {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  font-size: 10.5px;
-  color: var(--on-surface-muted);
-}
-
-.file-chip__kind {
-  flex: 0 0 auto;
-  padding: 2px 8px;
-  border-radius: 999px;
-  font-size: 10px;
-  color: color-mix(in srgb, var(--primary-strong) 76%, var(--on-surface-muted));
-  background: color-mix(in srgb, var(--primary-soft) 30%, var(--surface-2));
-}
-
-.file-chip__remove { flex: 0 0 auto; color: var(--on-surface-muted); }
-
-.file-chip__tracks-label { color: var(--on-surface-muted); }
-.file-chip__tracks-error { color: var(--danger); }
-.file-chip__track-issue { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .track-probe-note { margin: 0; font-size: 11px; color: var(--on-surface-muted); }
 
 .track-batch {
@@ -3781,6 +3621,7 @@ async function retryFailedBatch() {
 .track-batch__label { color: var(--on-surface-muted); }
 
 .dropzone__empty {
+  width: 100%;
   height: 100%;
   display: flex;
   flex-direction: column;
@@ -3789,6 +3630,14 @@ async function retryFailedBatch() {
   gap: 6px;
   padding: 18px;
   text-align: center;
+}
+
+button.dropzone__empty {
+  border: 0;
+  font: inherit;
+  color: inherit;
+  background: transparent;
+  cursor: inherit;
 }
 
 .dropzone__glyph {
@@ -4383,40 +4232,40 @@ async function retryFailedBatch() {
   gap: 5px;
 }
 
-:is(.file-list, .target-list) {
+.target-list {
   scrollbar-width: thin;
   scrollbar-color: color-mix(in srgb, var(--on-surface-muted) 44%, transparent) transparent;
 }
 
 @supports selector(::-webkit-scrollbar) {
-  :is(.file-list, .target-list) {
+  .target-list {
     scrollbar-width: auto;
     scrollbar-color: auto;
   }
 }
 
-:is(.file-list, .target-list)::-webkit-scrollbar {
+.target-list::-webkit-scrollbar {
   width: 9px;
 }
 
-:is(.file-list, .target-list)::-webkit-scrollbar-track {
+.target-list::-webkit-scrollbar-track {
   border-radius: 999px;
   background: transparent;
 }
 
-:is(.file-list, .target-list)::-webkit-scrollbar-thumb {
+.target-list::-webkit-scrollbar-thumb {
   min-height: 28px;
   border: 2px solid transparent;
   border-radius: 999px;
   background: color-mix(in srgb, var(--on-surface-muted) 44%, transparent) padding-box;
 }
 
-:is(.file-list, .target-list)::-webkit-scrollbar-thumb:hover {
+.target-list::-webkit-scrollbar-thumb:hover {
   background: color-mix(in srgb, var(--primary) 64%, transparent) padding-box;
 }
 
-:is(.file-list, .target-list)::-webkit-scrollbar-button,
-:is(.file-list, .target-list)::-webkit-scrollbar-corner {
+.target-list::-webkit-scrollbar-button,
+.target-list::-webkit-scrollbar-corner {
   display: none;
   width: 0;
   height: 0;

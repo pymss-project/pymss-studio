@@ -94,7 +94,7 @@ async function navigateToStep() {
     if (id !== 'modelManage') document.querySelector<HTMLElement>('.n-drawer-header__close')?.click()
     if (id !== 'modelBatch') document.querySelector<HTMLElement>('[data-guide-action="batch-exit"]')?.click()
     if (id !== 'resultManage') document.querySelector<HTMLElement>('[data-guide-action="result-exit"]')?.click()
-    if (['run','queue'].includes(id) && frameTask && !frameTask.inputFiles.length) frameTask.inputFiles = [runtime.input]
+    if (['run','queue'].includes(id) && frameTask && !frameTask.inputFiles.length) frameTask.addInputFiles([runtime.input])
     const popup = id.startsWith('editor') ? (route.path === '/editor' ? route.fullPath : '/editor?projectId=edit_sample-separation')
       : ['workflowEditor','workflowOutput'].includes(id) ? (route.path.startsWith('/workflow-') ? route.fullPath : '/workflow-simple-editor?workflowId=sample-workflow') : null
     const destination = popup || (current.value.section ? { path: current.value.route, query: { section: current.value.section } } : current.value.route)

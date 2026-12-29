@@ -9,6 +9,19 @@ import { BEGINNER_GUIDE_STEPS, normalizeBeginnerGuideProgress } from '../src/fea
 
 const config = { locale: 'en', themeMode: 'dark', themeAccent: 'blue', platform: 'win32', progress: { step: 0, stepId: 'workspace' } }
 
+test('tutorial scans expose sample ownership only for the separation input list', async t => {
+  const runtime = createDemoRuntime(config)
+  t.after(() => runtime.dispose())
+  const folder = await runtime.invoke('pick_input_folder')
+  const paths = [folder]
+  assert.deepEqual(await runtime.invoke('scan_media_paths', { paths }), { files: [runtime.input], warnings: [] })
+  const scan = await runtime.invoke('scan_media_paths', { paths, includeSources: true })
+  assert.deepEqual(scan.files, [runtime.input])
+  assert.deepEqual(scan.sources, [{
+    path: folder, kind: 'directory', fileIndices: [0], warningIndices: [], skippedDuplicates: 0, skippedDuplicateDir: false,
+  }])
+})
+
 test('current progress resumes by step ID without migrating obsolete formats', () => {
   for (const stepId of ['modelManage', 'inference', 'resultEditor', 'workflowOutput', 'runtime', 'help']) {
     const progress = normalizeBeginnerGuideProgress({ status: 'active', stepId, step: 0 })

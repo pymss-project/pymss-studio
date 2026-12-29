@@ -351,7 +351,8 @@ test('focused progress keeps batch order stable and ignores unrelated history', 
   storage()
   const task = await newStore()
   const previous = await task.startSeparation()
-  task.inputFiles = ['D:/Audio/first.wav', 'D:/Audio/second.wav']
+  task.clearInputFiles()
+  task.addInputFiles(['D:/Audio/first.wav', 'D:/Audio/second.wav'])
   const current = await task.startSeparation()
   const old = task.tasks.find(item => item.jobId === previous.jobId)
   old.status = 'done'
@@ -659,7 +660,8 @@ test('a 180-file rerun prepares one model once, preserves input order and freeze
   storage()
   const task = await newStore()
   const model = useModelStore()
-  task.inputFiles = Array.from({ length: 180 }, (_, index) => 'D:/Audio/' + index + '.wav')
+  task.clearInputFiles()
+  task.addInputFiles(Array.from({ length: 180 }, (_, index) => 'D:/Audio/' + index + '.wav'))
   task.selectedStems = ['vocals', 'instrumental']
   const { tasks: original } = await task.startSeparation({
     outputNaming: { enabled: true, template: 'old_%stem%', stemOrder: ['vocals', 'instrumental'] },
@@ -709,7 +711,8 @@ test('failed rerun preparation reports each affected file once and permits anoth
   storage()
   const task = await newStore()
   const model = useModelStore()
-  task.inputFiles = ['D:/a.wav', 'D:/b.wav', 'D:/c.wav']
+  task.clearInputFiles()
+  task.addInputFiles(['D:/a.wav', 'D:/b.wav', 'D:/c.wav'])
   const { tasks: original } = await task.startSeparation()
   for (const item of original) item.status = 'failed'
   const ids = original.map(item => item.id)
@@ -778,6 +781,170 @@ test('audio track choices are frozen on submission and retained by retry and a n
   assert.deepEqual(fresh.audioTracks, [2])
 })
 
+function scanSource(path, kind, fileIndices, extra = {}) {
+  return { path, kind, fileIndices, skippedDuplicates: 0, skippedDuplicateDir: false, warningIndices: [], ...extra }
+}
+
+test('mixed drops keep first ownership, reorder whole folders and submit real file paths exactly once', async () => {
+  storage()
+  const task = await newStore()
+  task.clearInputFiles()
+  const roots = ['D:/B/1.wav', 'D:/A/1.wav', 'D:/A', 'D:/A/sub']
+  const files = [roots[1], 'D:/A/link/3.wav', 'D:/A/sub/2.wav', 'D:/A/sub/bad.mkv', roots[0]]
+  const started = []
+  window.__TAURI_INTERNALS__ = {
+    metadata: { currentWindow: { label: 'main' } },
+    async invoke(command, args) {
+      if (command === 'scan_media_paths') {
+        assert.deepEqual(args, { paths: roots, includeSources: true })
+        return { files, warnings: ['access denied'], sources: [
+          scanSource(roots[0], 'file', [4]),
+          scanSource(roots[1], 'file', [0]),
+          scanSource(roots[2], 'directory', [1, 2, 3], { skippedDuplicates: 1, warningIndices: [0] }),
+          scanSource(roots[3], 'directory', [], { skippedDuplicateDir: true }),
+        ] }
+      }
+      if (command === 'get_audio_metadata') return { audioTrackSelectionSupported: true, audioTrackErrorsByPath: { [files[3]]: 'bad media' } }
+      if (command === 'start_separation') started.push(args.payload)
+      return true
+    },
+  }
+  const result = await task.addPaths(roots)
+  assert.equal(result.added, 5)
+  assert.equal(result.duplicates, 1)
+  assert.equal(result.skippedDirectory, true)
+  assert.deepEqual(task.inputEntries.map(entry => entry.path), roots.slice(0, 3))
+  assert.deepEqual(task.inputEntries[2].warnings, ['access denied'])
+  assert.deepEqual(task.inputFiles, [roots[0], roots[1], ...files.slice(1, 4)])
+  await assert.rejects(task.startSeparation(), /audioTrackProbeFailedForFile/)
+  task.removeInputFile('d:\\a\\1.WAV')
+  task.removeInputFile(files[3])
+  assert.deepEqual(task.audioTrackProbeErrors, {})
+  assert.equal(task.moveInputEntry(1, 0), true)
+  const expected = [files[1], files[2], roots[0]]
+  assert.deepEqual(task.inputFiles, expected)
+  const run = await task.startSeparation()
+  assert.equal(started.length, 1)
+  assert.deepEqual(started[0].tasks.map(t => [t.input, t.inputIndex]), expected.map((path, i) => [path, i + 1]))
+  task.clearInputFiles([files[1], roots[0]])
+  assert.deepEqual(task.inputEntries[0].files, [files[2]])
+  task.addInputFiles(['D:/late.wav'])
+  task.clearInputFiles(run.tasks.map(t => t.input))
+  assert.deepEqual(task.inputFiles, ['D:/late.wav'])
+})
+
+test('duplicate folder roots are skipped before scanning and pure file drops keep scanner sort order', async () => {
+  storage()
+  const task = await newStore()
+  task.clearInputFiles()
+  const calls = []
+  window.__TAURI_INTERNALS__ = {
+    metadata: { currentWindow: { label: 'main' } },
+    async invoke(command, args) {
+      if (command === 'pick_input_folder') return 'D:/Mix'
+      if (command === 'pick_media_files') return ['D:/y.wav', 'D:/b.wav']
+      if (command !== 'scan_media_paths') return
+      calls.push(args.paths)
+      if (args.paths.length === 1) return {
+        files: ['D:/Mix/intro.wav'], warnings: [], sources: [scanSource('D:/Mix', 'directory', [0])],
+      }
+      const [last, first] = args.paths
+      return { files: [first, last], warnings: [], sources: [scanSource(last, 'file', [1]), scanSource(first, 'file', [0])] }
+    },
+  }
+  assert.equal((await task.pickInputFolder()).added, 1)
+  const duplicate = await task.addPaths(['d:\\mix\\'])
+  assert.equal(duplicate.added, 0)
+  assert.equal(duplicate.focusPath, 'D:/Mix')
+  await task.addPaths(['D:/z.wav', 'D:/Mix', 'D:/Mix/new.wav'])
+  await task.addPaths(['D:/x.wav', 'D:/a.wav'])
+  await task.pickFiles()
+  assert.deepEqual(calls, [['D:/Mix'], ['D:/z.wav', 'D:/Mix/new.wav'], ['D:/x.wav', 'D:/a.wav']])
+  const additions = ['D:/z.wav', 'D:/Mix/new.wav', 'D:/a.wav', 'D:/x.wav', 'D:/y.wav', 'D:/b.wav']
+  assert.deepEqual(task.inputFiles, ['D:/Mix/intro.wav', ...additions])
+  task.removeInputEntry('D:/Mix')
+  assert.deepEqual(task.inputFiles, additions)
+})
+
+test('input identity folds Windows variants while preserving original paths and POSIX spelling', async () => {
+  storage()
+  const win = await newStore()
+  win.clearInputFiles()
+  const drive = '\\\\?\\D:\\Mix\\.\\A\\..\\Song.wav'
+  const unc = '\\\\?\\UNC\\Host\\Share\\音频\\Ä.wav'
+  assert.equal(win.addInputFiles([drive, 'd:/mix/song.wav', unc, '//host/share/音频/ä.wav', 'D:/Mix/A/1.wav', 'D:/Mix/AB/1.wav']), 4)
+  assert.equal(win.addInputFiles(['D:/Mix/Song.wav']), 0)
+  assert.deepEqual(win.inputFiles, [drive, unc, 'D:/Mix/A/1.wav', 'D:/Mix/AB/1.wav'])
+  win.clearInputFiles(['d:/mix/song.wav', '//host/share/../音频/ä.wav'])
+  assert.deepEqual(win.inputFiles, ['D:/Mix/A/1.wav', 'D:/Mix/AB/1.wav'])
+  const posix = await newStore('linux')
+  posix.clearInputFiles()
+  const paths = ['/mix/A.wav', '/mix/a.wav', '/mix/a\\b.wav', '/mix/a/b.wav', '/link/../mix/A.wav']
+  assert.equal(posix.addInputFiles(paths), 5)
+  assert.deepEqual(posix.inputFiles, paths)
+})
+
+test('a folder remains a fixed selection for workflow runs, partial clears and explicit re-selection', async () => {
+  storage()
+  const task = await newStore()
+  task.clearInputFiles()
+  task.separateRunMode = 'workflow'
+  let scans = 0
+  const folder = 'D:/takes'
+  const files = ['D:/takes/001.wav', 'D:/takes/002.wav', 'D:/takes/003.wav']
+  const submitted = []
+  window.__TAURI_INTERNALS__ = {
+    metadata: { currentWindow: { label: 'main' } },
+    async invoke(command, args) {
+      if (command === 'scan_media_paths') {
+        scans++
+        return { files: files.slice(), warnings: [], sources: [scanSource(folder, 'directory', files.map((_, i) => i))] }
+      }
+      if (command === 'start_workflow_inference') submitted.push(args.payload)
+      return true
+    },
+  }
+  await task.addPaths([folder])
+  task.removeInputFile(files[1])
+  files.push('D:/takes/new.wav')
+  const run = await task.startWorkflowInference(workflow)
+  assert.equal(scans, 1)
+  assert.deepEqual(run.tasks.map(item => item.input), [files[0], files[2]])
+  assert.equal(submitted.length, 1)
+  assert.deepEqual(submitted[0].tasks.map(item => item.input), [files[0], files[2]])
+  task.clearInputFiles([files[0]])
+  assert.deepEqual(task.inputFiles, [files[2]])
+  task.removeInputFile(files[2])
+  assert.deepEqual(task.inputEntries, [])
+  assert.equal((await task.addPaths([folder])).added, 4)
+  assert.deepEqual(task.inputFiles, files)
+})
+
+test('empty folders, inaccessible paths and all-duplicate folders produce different feedback with no empty rows', async () => {
+  storage()
+  const task = await newStore()
+  window.__TAURI_INTERNALS__ = {
+    metadata: { currentWindow: { label: 'main' } },
+    async invoke(command) {
+      if (command !== 'scan_media_paths') return
+      return {
+        files: ['D:/Audio/song.wav'], warnings: ['access denied'],
+        sources: [
+          scanSource('D:/empty', 'directory', []),
+          scanSource('D:/blocked', 'unknown', [], { warningIndices: [0] }),
+          scanSource('D:/Audio', 'directory', [0]),
+        ],
+      }
+    },
+  }
+  const result = await task.addPaths(['D:/empty', 'D:/blocked', 'D:/Audio'])
+  assert.equal(result.added, 0)
+  assert.equal(result.emptyFolders, 1)
+  assert.equal(result.duplicates, 1)
+  assert.deepEqual(result.warnings, ['access denied'])
+  assert.deepEqual(task.inputEntries, [{ kind: 'file', path: 'D:/Audio/song.wav' }])
+})
+
 test('cancelled pickers and superseded scans cannot change a newer selection or release its lock', async () => {
   storage()
   const task = await newStore()
@@ -808,12 +975,12 @@ test('cancelled pickers and superseded scans cannot change a newer selection or 
   assert.equal(task.scanningInput, true)
   assert.deepEqual(task.inputFiles, [])
   assert.deepEqual(task.audioTrackProbeState, {})
-  scans[1].resolve({ files: ['D:/next/ok.wav'], warnings: [] })
+  scans[1].resolve({ files: ['D:/next/ok.wav'], warnings: [], sources: [scanSource('D:/next', 'directory', [0])] })
   assert.equal((await next).added, 1)
   const failed = task.addPaths(['D:/unreadable'])
   task.cancelInputScan()
   const last = task.addPaths(['D:/last'])
-  scans[3].resolve({ files: ['D:/last/ok.wav'], warnings: [] })
+  scans[3].resolve({ files: ['D:/last/ok.wav'], warnings: [], sources: [scanSource('D:/last', 'directory', [0])] })
   await last
   scans[2].reject(new Error('late error'))
   assert.equal(await failed, null)
@@ -1686,7 +1853,8 @@ for (const mode of ['model', 'workflow']) {
     test(`${mode} keeps the default model directory for ${count} restored queued file(s)`, async () => {
       storage()
       const task = await newStore()
-      task.inputFiles = Array.from({ length: count }, (_, index) => `D:/Audio/input-${index}.wav`)
+      task.clearInputFiles()
+      task.addInputFiles(Array.from({ length: count }, (_, index) => `D:/Audio/input-${index}.wav`))
       const { tasks } = mode === 'model' ? await task.startSeparation() : await task.startWorkflowInference(workflow)
       assert.equal(tasks.length, count)
       assert.ok(tasks.every(item => item.runConfig.modelDir === null))
@@ -1808,7 +1976,8 @@ test('large model batches submit once in input order and keep the newest task se
     },
   }
   const files = Array.from({ length: 180 }, (_, i) => `D:/Audio/clip-${i}.wav`)
-  task.inputFiles = files
+  task.clearInputFiles()
+  task.addInputFiles(files)
   const submitted = await task.startSeparation()
   assert.equal(calls.length, 1)
   assert.deepEqual(calls[0].tasks.map(item => item.input), files)

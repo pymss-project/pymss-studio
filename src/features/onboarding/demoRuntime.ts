@@ -166,8 +166,15 @@ export function createDemoRuntime(config: DemoConfig) {
     if (command === 'get_managed_update_state') return { restartRequired: false }
     if (['pick_media_files', 'pick_audio_files'].includes(command)) return [input]
     if (['pick_single_audio_file'].includes(command)) return input
-    if (command === 'scan_media_paths') return { files: [input], warnings: [] }
-    if (['pick_input_folder', 'pick_output_folder', 'pick_output_dir', 'pick_model_dir'].includes(command)) return output
+    if (command === 'scan_media_paths') {
+      if (!args.includeSources) return { files: [input], warnings: [] }
+      return { files: [input], warnings: [], sources: [{
+        path: args.paths[0], kind: args.paths[0] === input ? 'file' : 'directory', fileIndices: [0],
+        warningIndices: [], skippedDuplicates: 0, skippedDuplicateDir: false,
+      }] }
+    }
+    if (command === 'pick_input_folder') return prefix
+    if (['pick_output_folder', 'pick_output_dir', 'pick_model_dir'].includes(command)) return output
     if (command === 'start_separation' || command === 'start_workflow_inference') return startTask(payload)
     if (command === 'cancel_task') { cancelled.add(args.taskId); worker('task_cancelled', args.taskId, {}); return true }
     if (command === 'move_paths_to_trash') {
