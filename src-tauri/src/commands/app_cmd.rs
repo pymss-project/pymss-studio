@@ -2273,7 +2273,11 @@ pub async fn import_editor_assets(
 
 #[tauri::command]
 pub async fn get_audio_metadata(app: AppHandle, payload: Value) -> AppResult<Value> {
-    run_worker_with_payload(&app, "audio_metadata", Some(payload))
+    tauri::async_runtime::spawn_blocking(move || {
+        run_worker_with_payload(&app, "audio_metadata", Some(payload))
+    })
+    .await
+    .map_err(|error| AppError::Worker(format!("Failed to get audio metadata: {error}")))?
 }
 
 const EDITOR_PREVIEW_CHUNK_SECONDS: u64 = 4;
@@ -3435,7 +3439,7 @@ fn collect_matching_files<F>(
                 };
                 if is_dir {
                     collect_matching_files(&path, matcher, results, warnings, visited, depth + 1);
-                } else if path.is_file() && matcher(&path) {
+                } else if matcher(&path) && path.is_file() {
                     results.push(path.to_string_lossy().to_string());
                 }
             }
@@ -3461,7 +3465,7 @@ fn collect_audio_files_shallow(dir: &Path, results: &mut Vec<String>, warnings: 
         match entry {
             Ok(entry) => {
                 let path = entry.path();
-                if path.is_file() && is_audio_file(&path) {
+                if is_audio_file(&path) && path.is_file() {
                     results.push(path.to_string_lossy().to_string());
                 }
             }
@@ -4872,6 +4876,27 @@ mod tests {
             assert!(!dir.path().join(format!("rec_1{suffix}")).exists());
         }
         assert!(other.exists());
+    }
+
+    #[test]
+    fn media_scan_filters_files_without_pruning_directories() {
+        let root = tempfile::tempdir().unwrap();
+        let nested = root.path().join("album.txt");
+        fs::create_dir(&nested).unwrap();
+        let video = nested.join("video.MKV");
+        let audio = root.path().join("track.WAV");
+        for path in [&video, &audio, &root.path().join("notes.txt")] {
+            fs::write(path, b"").unwrap();
+        }
+        let paths = vec![path_to_string(root.path())];
+        let media = scan_media_paths_sync(paths.clone());
+        assert_eq!(
+            media.files,
+            [path_to_string(&video), path_to_string(&audio)]
+        );
+        assert!(media.warnings.is_empty());
+        let shallow = scan_audio_paths_sync(paths, false, true);
+        assert_eq!(shallow.files, [path_to_string(&audio)]);
     }
 
     #[test]

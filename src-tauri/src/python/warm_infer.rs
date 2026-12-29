@@ -273,7 +273,7 @@ pub(super) fn spawn_background(
         .as_ref()
         .and_then(|_| runtime_release_event(&command_name, &payload));
     let scratch = worker_scratch(&command_name, &payload)?;
-    let registered_ids = registered_task_ids(&task_id, &payload);
+    let (registered_ids, members) = registered_task_ids(&task_id, &payload);
     let launch = Arc::new(tauri::async_runtime::Mutex::new(()));
     let launching = launch.try_lock().expect("new inference launch lock");
     let terminal_state = Arc::new(BackgroundTerminalState::default());
@@ -317,6 +317,7 @@ pub(super) fn spawn_background(
             &payload,
             scratch.as_ref().map(|dir| dir.path()),
             &registered_ids,
+            &members,
             &mut terminal,
             &terminal_state,
             &mut last_event,
@@ -484,6 +485,7 @@ fn collect_job(
     payload: &Value,
     scratch_dir: Option<&Path>,
     registered_ids: &[String],
+    members: &HashSet<String>,
     terminal: &mut HashSet<String>,
     terminal_state: &BackgroundTerminalState,
     last_event: &mut Option<WorkerEnvelope>,
@@ -560,7 +562,7 @@ fn collect_job(
             if let Some(id) = envelope
                 .task_id
                 .as_ref()
-                .filter(|id| registered_ids.contains(id))
+                .filter(|id| members.contains(*id))
             {
                 terminal.insert(id.clone());
                 terminal_state.mark_terminal(id);
@@ -630,10 +632,17 @@ mod tests {
     #[test]
     fn warm_launch_reserves_batch_ids_before_a_process_exists() {
         let state = AppState::new();
-        let ids = [
-            "warm-launch-root".to_owned(),
-            "warm-launch-member".to_owned(),
-        ];
+        let (ids, members) = super::registered_task_ids(
+            "warm-launch-root",
+            &json!({ "tasks": [
+                { "taskId": "warm-launch-member" },
+                { "taskId": "warm-launch-root" },
+                { "taskId": "warm-launch-member" }
+            ] }),
+        );
+        assert_eq!(ids, ["warm-launch-root", "warm-launch-member"]);
+        assert_eq!(members.len(), 2);
+        assert!(members.contains("warm-launch-member"));
         let launch = Arc::new(tauri::async_runtime::Mutex::new(()));
         let starting = launch.try_lock().unwrap();
         reserve_job(

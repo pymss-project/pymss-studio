@@ -99,6 +99,9 @@ const beginnerGuide = useBeginnerGuideStore()
 
 const {
   inputFiles,
+  scanningInput,
+  submittingJob,
+  usesInputTracks,
   hasVideoInput,
   inputAudioTracks,
   inputTrackSelection,
@@ -311,10 +314,9 @@ const workflowMetaClosing = ref(false)
 let workflowDescriptionFocusRequested = false
 let pendingWorkflowDescriptionEdit = ''
 let pendingWorkflowNameSave: Promise<boolean> | null = null
-if (route.query.mode === 'workflow') runMode.value = 'workflow'
+if (route.query.mode === 'workflow' && !submittingJob.value) runMode.value = 'workflow'
 const focusedSeparationJobId = ref<string | null>(null)
 const composingNewJob = ref(false)
-const submittingJob = ref(false)
 const cancellingTaskId = ref<string | null>(null)
 const cancellingQueueJobId = ref<string | null>(null)
 const audioElements = new Map<string, HTMLAudioElement>()
@@ -338,6 +340,8 @@ const WINDOWS_RESERVED_FILENAMES = new Set([
 ])
 const MAX_FILENAME_PART_BYTES = 200
 const PREVIEW_AUDIO_CACHE_LIMIT = 8
+const PREVIEW_PAGE_SIZE = 10
+const previewPage = ref(1)
 let unlistenDragDrop: UnlistenFn | null = null
 
 const formatOptions = [
@@ -817,6 +821,7 @@ function workflowValidationError() {
 }
 const workflowStructureInvalid = computed(() => runMode.value === 'workflow' && Boolean(workflowValidationError()))
 const startStatusText = computed(() => {
+  if (scanningInput.value) return t('separate.inputScanning')
   const validationError = workflowValidationError()
   if (validationError) return validationError
   if (runMode.value === 'workflow' && workflows.value.length && !runnableWorkflows.value.length) {
@@ -943,6 +948,7 @@ const outputNamingPreviewParts = computed(() => {
 const outputSummaryPath = computed(() => runMode.value === 'workflow' ? normalizedOutputDir.value : outputPreview.value)
 const canStart = computed(() => (
   !submittingJob.value
+  && !scanningInput.value
   && !workflowStructureInvalid.value
   && !outputDirectoryError.value
   && (runMode.value === 'workflow'
@@ -1025,6 +1031,8 @@ const taskPanelState = computed<'ready' | 'running' | 'done' | 'failed' | 'cance
 const isConfigCompact = computed(() => taskPanelState.value !== 'ready')
 const isTerminalState = computed(() => ['done', 'failed', 'cancelled'].includes(taskPanelState.value))
 const isRunModeLocked = computed(() => submittingJob.value || taskPanelState.value === 'running')
+const inputLocked = computed(() => isRunModeLocked.value || scanningInput.value)
+watch(inputLocked, locked => { if (locked) isDragging.value = false })
 const inputCompactLine = computed(() => {
   if (currentBatchIsMulti.value && currentBatchTotal.value) return t('separate.batchInputCompact', { count: currentBatchTotal.value })
   if (currentTask.value) return getFileName(currentTask.value.input)
@@ -1102,9 +1110,24 @@ function configuredStemOrder(item: SeparationTask) {
   ]
 }
 
-const playableOutputGroups = computed(() => taskPanelState.value !== 'done' ? [] : currentBatchTasks.value
-  .filter(item => item.status === 'done')
-  .map(item => ({
+const previewJobId = computed(() => currentJob.value?.id)
+const previewFiles = computed(() => taskPanelState.value === 'done'
+  ? currentBatchTasks.value.filter(item => item.status === 'done' && item.outputs.some(output => output.path))
+  : [])
+const previewTrackCount = computed(() => {
+  let total = 0
+  for (const file of previewFiles.value) {
+    for (const output of file.outputs) if (output.path) total++
+  }
+  return total
+})
+watch([previewJobId, () => previewFiles.value.length], ([id, count], [previous]) => {
+  const last = Math.max(1, Math.ceil(count / PREVIEW_PAGE_SIZE))
+  previewPage.value = id === previous ? Math.min(previewPage.value, last) : 1
+})
+const playableOutputGroups = computed(() => {
+  const start = (previewPage.value - 1) * PREVIEW_PAGE_SIZE
+  return previewFiles.value.slice(start, start + PREVIEW_PAGE_SIZE).map(item => ({
     taskId: item.id,
     input: item.input,
     outputs: sortStemOutputsByOrder(
@@ -1112,7 +1135,7 @@ const playableOutputGroups = computed(() => taskPanelState.value !== 'done' ? []
       configuredStemOrder(item),
     ),
   }))
-  .filter(group => group.outputs.length > 0))
+})
 const playableOutputs = computed(() => playableOutputGroups.value.flatMap(group => group.outputs))
 const currentBatchProgress = computed(() => currentJob.value?.progress ?? 0)
 const currentBatchActiveIndex = computed(() => {
@@ -1246,6 +1269,7 @@ function syncOutputPreviewAudio(outputs: StemOutput[]) {
   })
 }
 
+watch(previewJobId, stopAllPreviewAudio)
 watch(playableOutputs, syncOutputPreviewAudio, { immediate: true })
 
 async function toggleOutputPlayback(output: StemOutput) {
@@ -1435,7 +1459,7 @@ function moveStem(fromIndex: number, toIndex: number) {
 }
 
 function onInputPointerDown(event: PointerEvent, index: number) {
-  if (isRunModeLocked.value) return
+  if (inputLocked.value) return
   const target = event.target as HTMLElement | null
   if (target?.closest('.file-chip__remove')) return
   draggedInputIndex.value = index
@@ -1848,16 +1872,14 @@ onMounted(async () => {
   }
   try {
     unlistenDragDrop = await getCurrentWebview().onDragDropEvent(async (event) => {
-      if (beginnerGuide.demoActive) { isDragging.value = false; return }
+      if (beginnerGuide.demoActive || inputLocked.value) { isDragging.value = false; return }
       const type = event.payload.type
       if (type === 'over' || type === 'enter') {
         isDragging.value = true
       } else if (type === 'drop') {
         isDragging.value = false
         const paths = (event.payload as { paths?: string[] }).paths || []
-        const added = await task.addPaths(paths)
-        if (added > 0) message.success(t('separate.addedFiles', { count: added }))
-        else message.warning(t('separate.noAudioAdded'))
+        await handleInputs(paths)
       } else {
         isDragging.value = false
       }
@@ -1875,17 +1897,17 @@ onBeforeUnmount(() => {
   stopAllPreviewAudio()
 })
 
-async function handlePickFiles() {
-  const before = inputFiles.value.length
-  await task.pickFiles()
-  const added = inputFiles.value.length - before
-  if (added > 0) message.success(t('separate.addedFiles', { count: added }))
-}
-
-async function handlePickFolder() {
-  const count = await task.pickInputFolder()
-  if (count > 0) message.success(t('separate.folderScanned', { count }))
-  else message.warning(t('separate.folderEmpty'))
+async function handleInputs(source: 'files' | 'folder' | string[]) {
+  if (inputLocked.value) return
+  try {
+    const result = await (source === 'files' ? task.pickFiles() : source === 'folder' ? task.pickInputFolder() : task.addPaths(source))
+    if (!result) return
+    if (result.added) message.success(t('separate.addedFiles', { count: result.added }))
+    else if (!result.warnings.length) message.warning(t(source === 'folder' ? 'separate.folderEmpty' : 'separate.noAudioAdded'))
+    if (result.warnings.length) message.warning(t('separate.scanWarnings', { count: result.warnings.length }))
+  } catch (error) {
+    message.error(error instanceof Error ? error.message : String(error))
+  }
 }
 
 async function pickTemporaryOutputDir() {
@@ -2009,7 +2031,7 @@ async function startEnsembleJob() {
 }
 
 async function start() {
-  if (submittingJob.value) return
+  if (inputLocked.value) return
   if (outputDirectoryError.value) {
     message.warning(outputDirectoryError.value)
     return
@@ -2330,17 +2352,17 @@ async function retryFailedBatch() {
           </div>
           <div class="rail-card__body">
             <div class="picker-buttons">
-              <button type="button" class="picker-btn" :disabled="isRunModeLocked" @click="handlePickFiles">
+              <button type="button" class="picker-btn" :disabled="inputLocked" @click="handleInputs('files')">
                 <n-icon :component="MusicalNotesOutline" />
                 <span>{{ t('separate.chooseFiles') }}</span>
               </button>
-              <button type="button" class="picker-btn" :disabled="isRunModeLocked" @click="handlePickFolder">
+              <button type="button" class="picker-btn" :disabled="inputLocked" @click="handleInputs('folder')">
                 <n-icon :component="FolderOutline" />
                 <span>{{ t('separate.chooseFolder') }}</span>
               </button>
             </div>
 
-            <div v-if="audioTrackLanguages.length && runMode === 'model' && !ensembleEnabled" class="track-batch">
+            <div v-if="usesInputTracks && audioTrackLanguages.length" class="track-batch">
               <span class="track-batch__label">{{ t('separate.audioTracksAllFiles') }}</span>
               <n-checkbox
                 v-for="item in audioTrackLanguages"
@@ -2348,22 +2370,27 @@ async function retryFailedBatch() {
                 size="small"
                 :checked="item.checked"
                 :indeterminate="item.indeterminate"
-                :disabled="isRunModeLocked"
+                :disabled="inputLocked"
                 :label="audioTrackLanguageLabel(item.language, locale, t('separate.audioTrackLanguageUntagged'))"
                 :title="item.language"
                 @update:checked="(value: boolean) => task.setAudioTrackLanguage(item.language, value)"
               />
             </div>
-            <p v-if="hasVideoInput && audioTrackSelectionSupported === false && runMode === 'model' && !ensembleEnabled" class="track-probe-note">
+            <p v-if="usesInputTracks && hasVideoInput && audioTrackSelectionSupported === false" class="track-probe-note">
               {{ t('separate.audioTrackSelectionUnavailable') }}
             </p>
 
             <div
               class="dropzone"
-              :class="{ 'dropzone--dragging': isDragging, 'dropzone--filled': inputFiles.length, 'dropzone--clickable': !inputFiles.length && !isRunModeLocked }"
-              @click="(!inputFiles.length && !isRunModeLocked) ? handlePickFiles() : undefined"
+              :class="{ 'dropzone--dragging': isDragging, 'dropzone--filled': inputFiles.length, 'dropzone--clickable': !inputFiles.length && !inputLocked }"
+              @click="(!inputFiles.length && !inputLocked) ? handleInputs('files') : undefined"
             >
-              <div v-if="inputFiles.length" class="file-list" role="list" :aria-label="t('workbench.selectedFiles')">
+              <div v-if="scanningInput" class="dropzone__empty" role="status">
+                <n-spin size="small" />
+                <strong>{{ t('separate.inputScanning') }}</strong>
+                <n-button size="small" @click.stop="task.cancelInputScan()">{{ t('separate.cancelScan') }}</n-button>
+              </div>
+              <div v-else-if="inputFiles.length" class="file-list" role="list" :aria-label="t('workbench.selectedFiles')">
                 <div
                   v-for="(path, index) in inputFiles"
                   :key="path"
@@ -2391,8 +2418,8 @@ async function retryFailedBatch() {
                       :disabled="isRunModeLocked"
                       @update:model-value="inputTrackSelection[path] = $event"
                     />
-                    <small v-if="audioTrackProbeState[path] === 'loading'" class="file-chip__tracks-label">{{ t('separate.audioTracksLoading') }}</small>
-                    <div v-else-if="audioTrackProbeState[path] === 'failed'" class="file-chip__track-issue" @pointerdown.stop @click.stop>
+                    <small v-if="usesInputTracks && audioTrackProbeState[path] === 'loading'" class="file-chip__tracks-label">{{ t('separate.audioTracksLoading') }}</small>
+                    <div v-else-if="usesInputTracks && audioTrackProbeState[path] === 'failed'" class="file-chip__track-issue" @pointerdown.stop @click.stop>
                       <small class="file-chip__tracks-label file-chip__tracks-error" :title="audioTrackProbeErrors[path]">{{ t('separate.audioTrackProbeFailed') }}</small>
                       <n-button text type="primary" size="tiny" :disabled="isRunModeLocked" :aria-label="t('separate.retryAudioTrackProbe', { name: getFileName(path) })" @click="task.retryAudioTrackProbe(path)">
                         {{ t('common.retry') }}
@@ -2609,12 +2636,20 @@ async function retryFailedBatch() {
               </div>
               <div v-else-if="taskSubMessage(currentTask)" class="result-note">{{ taskSubMessage(currentTask) }}</div>
               <TaskRecoveryActions v-if="taskPanelState === 'failed'" :tasks="failedBatchTasks" @select-input="beginNextSeparation" />
-              <section v-if="taskPanelState === 'done' && playableOutputs.length" class="result-preview-panel">
+              <section v-if="taskPanelState === 'done' && previewTrackCount" class="result-preview-panel">
                 <div class="result-preview-panel__head">
                   <strong>{{ t('separate.previewTitle') }}</strong>
-                  <span>{{ playableOutputs.length }} {{ t('separate.previewStemUnit') }}</span>
+                  <span>{{ previewTrackCount }} {{ t('separate.previewStemUnit') }}</span>
+                  <n-pagination
+                    v-if="previewFiles.length > PREVIEW_PAGE_SIZE"
+                    v-model:page="previewPage"
+                    :page-size="PREVIEW_PAGE_SIZE"
+                    :item-count="previewFiles.length"
+                    :aria-label="t('separate.previewTitle')"
+                    simple size="small"
+                  />
                 </div>
-                <div class="preview-output-groups">
+                <div :key="`${previewJobId}-${previewPage}`" class="preview-output-groups">
                   <div v-for="group in playableOutputGroups" :key="group.taskId" class="preview-output-group">
                     <div v-if="currentBatchIsMulti" class="preview-output-group__head">
                       <strong :title="group.input">{{ getFileName(group.input) }}</strong>
@@ -2711,6 +2746,7 @@ async function retryFailedBatch() {
                 <n-radio-group
                   v-if="runMode === 'model'"
                   v-model:value="ensembleEnabled"
+                  :disabled="isRunModeLocked"
                   class="mode-switch mode-switch--compact"
                   :aria-label="t('separate.modelModeLabel')"
                   data-guide="model-mode"
@@ -4848,9 +4884,13 @@ async function retryFailedBatch() {
 
 .result-preview-panel__head {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  justify-content: space-between;
-  gap: 12px;
+  gap: 6px 12px;
+}
+
+.result-preview-panel__head :deep(.n-pagination) {
+  margin-left: auto;
 }
 
 .result-preview-panel__head strong {

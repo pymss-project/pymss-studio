@@ -1033,6 +1033,11 @@ fn forward_python_terminal_log(app: &AppHandle, line: &str) -> bool {
 
 fn batch_stderr_record(task_ids: &[String], line: &str) -> LogRecord {
     let mut record = legacy_stderr(line);
+    bind_batch_tasks(&mut record, task_ids);
+    record
+}
+
+fn bind_batch_tasks(record: &mut LogRecord, task_ids: &[String]) {
     match task_ids {
         [] => {}
         [id] => record.task_id = Some(id.clone()),
@@ -1044,7 +1049,6 @@ fn batch_stderr_record(task_ids: &[String], line: &str) -> LogRecord {
             }
         }
     }
-    record
 }
 
 fn emit_batch_stderr(app: &AppHandle, task_ids: &[String], line: String) {
@@ -1137,54 +1141,53 @@ fn emit_task_error_to_all(app: &AppHandle, task_ids: &[String], message: String)
 
 fn emit_task_error_details_to_all(app: &AppHandle, task_ids: &[String], message: String,
     code: Option<&str>, details: Value) {
-    let mut record = LogRecord::new(
-        "studio",
-        Some("error"),
-        "studio.worker",
-        "worker.failed",
-        &message,
-    );
-    if task_ids.len() == 1 {
-        record.task_id = task_ids.first().cloned();
-    }
-    if task_ids.len() > 1 {
-        record
-            .context
-            .insert("taskIds".into(), serde_json::json!(task_ids));
-    }
-    if let Some(code) = code { record.context.insert("code".into(), code.into()); }
-    if let Some(details) = details.as_object() { record.context.extend(details.clone()); }
+    let record = batch_error_record(task_ids, &message, code, &details);
     let record = session_log::append_record(app, record);
+    let payload = task_error_payload(record, code, details);
+    broadcast_existing_task_error(app, task_ids, payload);
+}
+
+fn batch_error_record(task_ids: &[String], message: &str, code: Option<&str>, details: &Value) -> LogRecord {
+    let mut record = LogRecord::new("studio", Some("error"), "studio.worker", "worker.failed", message);
+    if let Some(details) = details.as_object() { record.context.extend(details.clone()); }
+    if let Some(code) = code { record.context.insert("code".into(), code.into()); }
+    bind_batch_tasks(&mut record, task_ids);
+    record
+}
+
+fn task_error_payload(mut record: LogRecord, code: Option<&str>, details: Value) -> Value {
+    record.context.remove("taskIds");
+    record.context.remove("taskIdsOmitted");
+    let mut payload = serde_json::json!({ "message": record.message, "logRecord": record });
+    if let Some(code) = code { payload["code"] = code.into(); }
+    if !details.is_null() { payload["extra"] = details; }
+    payload
+}
+
+fn existing_task_error_payload(envelope: &WorkerEnvelope) -> Value {
+    let mut payload = serde_json::json!({ "message": worker_error_message(envelope), "logRecord": null });
+    // The collector has already attached the sanitized detail and device diagnostics.
+    for key in ["logRecord", "code"] {
+        if let Some(value) = envelope.payload.get(key) {
+            payload[key] = value.clone();
+        }
+    }
+    if let Some(context) = payload.pointer_mut("/logRecord/context").and_then(Value::as_object_mut) {
+        context.remove("taskIds");
+        context.remove("taskIdsOmitted");
+    }
+    payload
+}
+
+fn broadcast_existing_task_error(app: &AppHandle, task_ids: &[String], payload: Value) {
+    // The collector already owns the original record. Reuse one task-scoped payload.
+    let mut event = serde_json::json!({ "type": "error", "payload": payload });
     for task_id in task_ids {
-        let mut payload = serde_json::json!({ "message": record.message, "logRecord": record });
-        if let Some(code) = code { payload["code"] = code.into(); }
-        if !details.is_null() { payload["extra"] = details.clone(); }
-        let _ = app.emit(
-            "pymss://worker-event",
-            serde_json::json!({
-                "type": "error", "taskId": task_id,
-                "payload": payload
-            }),
-        );
+        event["taskId"] = task_id.as_str().into();
+        let _ = app.emit("pymss://worker-event", &event);
     }
 }
 
-fn broadcast_existing_task_error(
-    app: &AppHandle,
-    task_ids: &[String],
-    message: String,
-    record: Option<&Value>,
-) {
-    // A received error envelope/parse failure already has its collector record.
-    for task_id in task_ids {
-        let _ = app.emit(
-            "pymss://worker-event",
-            serde_json::json!({
-            "type": "error", "taskId": task_id, "payload": { "message": message, "logRecord": record }
-            }),
-        );
-    }
-}
 fn worker_error_message(envelope: &WorkerEnvelope) -> String {
     envelope
         .payload
@@ -1885,16 +1888,17 @@ pub fn spawn_worker_background(
 #[path = "warm_infer.rs"]
 mod warm_infer;
 
-fn registered_task_ids(task_id: &str, payload: &Value) -> Vec<String> {
+fn registered_task_ids(task_id: &str, payload: &Value) -> (Vec<String>, HashSet<String>) {
+    let mut members = HashSet::from([task_id.to_owned()]);
     let mut ids = vec![task_id.to_owned()];
     if let Some(tasks) = payload.get("tasks").and_then(Value::as_array) {
         for id in tasks.iter().filter_map(|item| item.get("taskId").and_then(Value::as_str)) {
-            if !ids.iter().any(|registered| registered == id) {
+            if members.insert(id.to_owned()) {
                 ids.push(id.to_owned());
             }
         }
     }
-    ids
+    (ids, members)
 }
 
 fn spawn_worker_background_inner(
@@ -1911,7 +1915,7 @@ fn spawn_worker_background_inner(
     let mut application_access = Some(acquire_application_operation()?);
     let mut runtime_access = acquire_worker_runtime_access(&app, command, &payload)?;
     let release_event = runtime_access.as_ref().and_then(|_| runtime_release_event(command, &payload));
-    let registered_task_ids = registered_task_ids(&task_id, &payload);
+    let (registered_task_ids, members) = registered_task_ids(&task_id, &payload);
     {
         let tasks = state
             .tasks
@@ -2059,7 +2063,7 @@ fn spawn_worker_background_inner(
                     }
                     if is_background_terminal_event(&command_name, envelope.event_type.as_str()) {
                         if let Some(envelope_task_id) = envelope.task_id.as_deref() {
-                            if registered_task_ids.iter().any(|id| id == envelope_task_id) {
+                            if members.contains(envelope_task_id) {
                                 terminal_task_ids.insert(envelope_task_id.to_string());
                                 if mark_terminal_before_exit(&command_name) {
                                     terminal_state.mark_terminal(envelope_task_id);
@@ -2068,7 +2072,7 @@ fn spawn_worker_background_inner(
                             }
                         } else if envelope.event_type == "error" {
                             if let Some(request_id) = envelope.request_id.as_deref().filter(|id| {
-                                registered_task_ids.iter().any(|task_id| task_id == id)
+                                members.contains(*id)
                             }) {
                                 terminal_task_ids.insert(request_id.to_string());
                                 if mark_terminal_before_exit(&command_name) {
@@ -2076,17 +2080,11 @@ fn spawn_worker_background_inner(
                                     mark_task_terminal(&app, request_id);
                                 }
                             } else {
-                                let message = worker_error_message(&envelope);
+                                let payload = existing_task_error_payload(&envelope);
                                 if deferred_terminal_command(&command_name) {
-                                    core_terminal_error =
-                                        Some((message, envelope.payload.get("logRecord").cloned()));
+                                    core_terminal_error = Some(payload);
                                 } else {
-                                    broadcast_existing_task_error(
-                                        &app,
-                                        &registered_task_ids,
-                                        message,
-                                        envelope.payload.get("logRecord"),
-                                    );
+                                    broadcast_existing_task_error(&app, &registered_task_ids, payload);
                                 }
                                 terminal_task_ids.extend(registered_task_ids.iter().cloned());
                                 for registered_task_id in &registered_task_ids {
@@ -2125,17 +2123,11 @@ fn spawn_worker_background_inner(
                             &err,
                             line.len(),
                         );
-                        let message = record.message.clone();
-                        let record = serde_json::to_value(record).ok();
+                        let payload = serde_json::json!({ "message": record.message, "logRecord": record });
                         if command_name == "runtime_gpu_probe" {
-                            core_terminal_error = Some((message, record));
+                            core_terminal_error = Some(payload);
                         } else {
-                            broadcast_existing_task_error(
-                                &app,
-                                &registered_task_ids,
-                                message,
-                                record.as_ref(),
-                            );
+                            broadcast_existing_task_error(&app, &registered_task_ids, payload);
                         }
                         terminal_task_ids.extend(registered_task_ids.iter().cloned());
                     }
@@ -2227,7 +2219,9 @@ fn spawn_worker_background_inner(
             terminal_task_ids.insert(id.clone());
         }
         if let Some(message) = &recovery_error {
-            broadcast_existing_task_error(&app, &registered_task_ids, message.clone(), None);
+            broadcast_existing_task_error(&app, &registered_task_ids, serde_json::json!({
+                "message": message, "logRecord": null
+            }));
         } else if let Some(payload) = recovery_payload {
             let _ = app.emit("pymss://worker-event", serde_json::json!({
                 "type": "runtime_recovered", "taskId": task_id, "payload": payload,
@@ -2251,8 +2245,8 @@ fn spawn_worker_background_inner(
         if command_name == "runtime_gpu_probe" && core_terminal_error.is_some() {
             core_terminal_events.clear();
         }
-        if let Some((message, record)) = core_terminal_error {
-            broadcast_existing_task_error(&app, &registered_task_ids, message, record.as_ref());
+        if let Some(payload) = core_terminal_error {
+            broadcast_existing_task_error(&app, &registered_task_ids, payload);
         }
         for mut envelope in core_terminal_events {
             log_worker_event_with_scope(&app, &command_name, &mut envelope, Some(&operation_id), Some(&task_id));
@@ -2416,6 +2410,70 @@ mod tests {
         for code in [None, Some(0), Some(1), Some(-9)] {
             assert!(super::native_worker_failure(code, fault).is_none());
         }
+    }
+
+    #[test]
+    fn batch_registration_keeps_primary_and_first_seen_order_with_duplicate_ids() {
+        let mut tasks = Vec::new();
+        let mut expected = vec!["root".to_owned()];
+        for index in (0..2048).rev() {
+            let id = format!("task-{index}");
+            tasks.push(json!({ "taskId": id }));
+            tasks.push(json!({ "taskId": "root" }));
+            tasks.push(json!({ "taskId": id }));
+            expected.push(id);
+        }
+        let (ids, members) = super::registered_task_ids("root", &json!({ "tasks": tasks }));
+        assert_eq!(ids, expected);
+        assert_eq!(members.len(), ids.len());
+        assert!(ids.iter().all(|id| members.contains(id)));
+        assert!(!members.contains("foreign"));
+    }
+
+    #[test]
+    fn batch_error_bounds_session_ids_and_keeps_task_diagnostics() {
+        let ids = (0..2048).map(|i| format!("task-{i}")).collect::<Vec<_>>();
+        let code = Some("WORKER_NATIVE_CRASH");
+        let details = json!({ "exitCode": 3, "lastStageTaskId": ids[7], "lastStage": "separating" });
+        let record = super::batch_error_record(&ids, "Crash", code, &details);
+        assert!(record.task_id.is_none());
+        assert_eq!(record.context["taskIds"], json!(&ids[..32]));
+        assert_eq!(record.context["taskIdsOmitted"], 2016);
+        let payload = super::task_error_payload(record, code, details);
+        assert!(!payload.to_string().contains("taskIds"));
+        assert_eq!(payload["message"], "Crash");
+        assert_eq!(payload["code"], "WORKER_NATIVE_CRASH");
+        assert_eq!(payload["logRecord"]["context"]["code"], payload["code"]);
+        assert_eq!(payload["extra"]["lastStageTaskId"], ids[7]);
+        assert_eq!(payload["extra"]["lastStage"], "separating");
+        assert_eq!(payload["logRecord"]["context"]["exitCode"], 3);
+
+        let record = super::batch_error_record(&ids[..1], "Failed", None, &json!(null));
+        let single = super::task_error_payload(record, None, json!(null));
+        assert_eq!(single["logRecord"]["taskId"], ids[0]);
+        assert!(single.get("extra").is_none());
+    }
+
+    #[test]
+    fn batch_existing_error_keeps_original_record_and_omits_ids_from_broadcast() {
+        let ids = (0..2048).map(|i| format!("task-{i}")).collect::<Vec<_>>();
+        let envelope: super::WorkerEnvelope = serde_json::from_value(json!({
+            "type": "error", "payload": {
+                "message": "Allocation failed", "code": "OOM", "detail": "Out of memory",
+                "logRecord": { "id": "log-1", "detail": "Out of memory",
+                    "context": { "taskIds": ids, "taskIdsOmitted": 5, "device": "cuda" } }
+            }
+        })).unwrap();
+        let payload = super::existing_task_error_payload(&envelope);
+        assert!(!payload.to_string().contains("taskIds"));
+        assert_eq!(payload["message"], "Allocation failed");
+        assert_eq!(payload["code"], "OOM");
+        assert!(payload.get("detail").is_none());
+        assert_eq!(payload["logRecord"]["detail"], "Out of memory");
+        assert_eq!(payload["logRecord"]["id"], "log-1");
+        assert_eq!(payload["logRecord"]["context"]["device"], "cuda");
+        assert_eq!(envelope.payload["logRecord"]["context"]["taskIds"], json!(ids));
+        assert_eq!(envelope.payload["logRecord"]["context"]["taskIdsOmitted"], 5);
     }
 
     #[test]

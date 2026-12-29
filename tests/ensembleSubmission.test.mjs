@@ -45,7 +45,7 @@ function environment() {
     effectiveOutputLayout: { value: 'folders' },
     outputNamingConfig: { value: { enabled: true, template: '%filename%_%stem%', stemOrder: ['vocals'] } },
     WORKFLOW_FORMAT_VERSION: 1, t: key => key,
-    submittingJob: { value: false }, outputDirectoryError: { value: '' }, runMode: { value: 'model' },
+    inputLocked: { value: false }, submittingJob: { value: false }, outputDirectoryError: { value: '' }, runMode: { value: 'model' },
     ensembleEnabled: { value: true }, ensembleReady: { value: true }, selectedWorkflow: { value: null },
     workflowValidationError: () => '', focusedSeparationJobId: { value: '' }, newestRunningJob: { value: null },
     composingNewJob: { value: true }, message: { warning() {}, success() {}, error(error) { throw new Error(error) } },
@@ -61,6 +61,15 @@ function environment() {
     reject(error) { reject(error) }, failSubmission(error) { submitError = error },
   }
 }
+
+test('submission does not begin while an input selection is pending', async () => {
+  const h = environment()
+  h.state.inputLocked.value = true
+  await h.submit()
+  assert.equal(h.submitted(), undefined)
+  assert.equal(h.cleared(), undefined)
+  assert.equal(h.state.submittingJob.value, false)
+})
 
 test('changing ensemble selection and configuration during preparation cannot alter the submitted job', async () => {
   const h = environment()

@@ -15,6 +15,9 @@ import {
 } from '@vicons/ionicons5'
 import { useTaskStore, type SeparationJob, type SeparationTask } from '@/stores/task'
 import { useEditorStore, type OrphanedEditorProject } from '@/features/editor'
+import {
+  clampResultDetailPage, firstResultMatch, getFileName, RESULT_DETAIL_PAGE_SIZE, resultDetailItems, resultDetailPage,
+} from '@/features/tasks/resultDetails'
 import { usePagedSelection } from '@/composables/usePagedSelection'
 import { segmentIntersectsRect, type SelectionPoint } from '@/utils/selection'
 import { resultType, RESULT_TYPE_KEYS, type ResultType } from '@/utils/resultType'
@@ -56,24 +59,20 @@ const sortOptions = [
 const resultGroups = computed<ResultGroup[]>(() => {
   return task.resultJobs.map((job) => ({ ...job, items: job.tasks, resultType: resultType(job.primary) }))
 })
+const keyword = computed(() => search.value.trim().toLowerCase())
+const matches = computed(() => {
+  const indices = new Map<string, number | null>()
+  for (const group of resultGroups.value) {
+    if (typeFilter.value !== 'all' && group.resultType !== typeFilter.value) continue
+    const index = firstResultMatch(group, keyword.value)
+    if (index !== -1) indices.set(group.id, index)
+  }
+  return indices
+})
 const filteredResults = computed(() => {
-  const keyword = search.value.trim().toLowerCase()
-  const list = resultGroups.value.filter((group) => {
-    if (typeFilter.value !== 'all' && group.resultType !== typeFilter.value) return false
-    if (!keyword) return true
-    const haystack = [
-      group.id,
-      group.model,
-      group.output,
-      ...group.items.map(item => getFileName(item.input)),
-      ...group.items.map(item => item.output),
-      ...group.items.flatMap(item => item.outputs.map((output) => output.stem)),
-      ...group.items.flatMap(item => item.outputs.map((output) => output.path)),
-    ].join(' ').toLowerCase()
-    return haystack.includes(keyword)
-  })
+  const list = resultGroups.value.filter(group => matches.value.has(group.id))
 
-  return [...list].sort((a, b) => {
+  return list.sort((a, b) => {
     switch (sortBy.value) {
       case 'time_asc':
         return a.updatedAt - b.updatedAt
@@ -130,9 +129,20 @@ watch(selecting, (value) => {
 })
 watch(() => JSON.stringify(pagedResults.value.map(item => item.id)), () => finishResultDragSelection())
 
-function getFileName(path: string) {
-  return path.split(/[/\\]/).pop() || path
+const detailPages = ref(new Map<string, number>())
+
+function detailPage(group: ResultGroup) {
+  return detailPages.value.get(group.id) ?? resultDetailPage(matches.value.get(group.id) ?? 0)
 }
+
+watch([keyword, typeFilter], () => detailPages.value.clear())
+watch(() => new Map(resultGroups.value.map(group => [group.id, group.items.length])), (counts) => {
+  for (const [id, current] of detailPages.value) {
+    const count = counts.get(id)
+    if (!count) detailPages.value.delete(id)
+    else detailPages.value.set(id, clampResultDetailPage(current, count))
+  }
+})
 
 function getGroupTitle(group: ResultGroup) {
   if (group.inputCount === 1) return getFileName(group.primary.input) || group.model
@@ -166,7 +176,9 @@ function groupTaskIds(group: ResultGroup) {
 }
 
 function groupTaskIdTitle(group: ResultGroup) {
-  return groupTaskIds(group).join('\n')
+  const ids = group.items.slice(0, 3).map(item => item.id)
+  if (group.items.length > ids.length) ids.push('…')
+  return ids.join('\n')
 }
 
 function removalItems(ids: string[]) {
@@ -528,6 +540,7 @@ function isExpanded(id: string) {
 }
 
 function toggleExpanded(id: string) {
+  if (!isExpanded(id) && keyword.value) detailPages.value.delete(id)
   expandedIds.value = isExpanded(id)
     ? expandedIds.value.filter((item) => item !== id)
     : [...expandedIds.value, id]
@@ -561,6 +574,10 @@ function scrollToFocusedResult(id: string | null) {
   if (!id) return
   const group = resultGroups.value.find(group => group.id === id || group.items.some(item => item.id === id))
   const groupId = group?.id || id
+  if (group) {
+    const index = group.items.findIndex(item => item.id === id)
+    if (index >= 0) detailPages.value.set(groupId, resultDetailPage(index))
+  }
   ensureExpanded(groupId)
   ensureItemPage(groupId)
   nextTick(() => {
@@ -784,14 +801,28 @@ function formatDurationMs(value: number | undefined) {
 
         <n-collapse-transition class="result-row__collapse" :show="isExpanded(item.id)">
           <div class="result-row__details">
+            <div v-if="item.items.length > RESULT_DETAIL_PAGE_SIZE" class="results-pagination" @click.stop @pointerdown.stop>
+              <n-pagination
+                size="small"
+                :page="detailPage(item)"
+                :page-size="RESULT_DETAIL_PAGE_SIZE"
+                :item-count="item.items.length"
+                :page-slot="5"
+                @update:page="detailPages.set(item.id, $event)"
+              />
+            </div>
             <section
-              v-for="result in item.items"
+              v-for="result in resultDetailItems(item.items, detailPage(item))"
               :key="result.id"
-              :class="['result-detail-card', { 'result-detail-card--compact': item.items.length === 1 }]"
+              class="result-detail-card"
+              :class="{
+                'result-detail-card--compact': item.items.length === 1,
+                'result-detail-card--match': result === item.items[matches.get(item.id) ?? -1],
+              }"
             >
               <div v-if="item.items.length > 1" class="result-detail-card__head">
                 <div>
-                  <strong>{{ getFileName(result.input) }}</strong>
+                  <strong :title="result.id">{{ getFileName(result.input) }}</strong>
                   <span>{{ result.outputs.length }} {{ t(result.outputs.length && result.outputs.every(isAudioOutput) ? 'results.stemUnit' : 'results.fileUnit') }} · {{ formatDurationMs(taskDurationMs(result)) }}</span>
                 </div>
                 <div class="result-detail-card__actions">
@@ -1088,6 +1119,10 @@ function formatDurationMs(value: number | undefined) {
   border: 1px solid color-mix(in srgb, var(--outline) 48%, transparent);
   border-radius: 13px;
   background: color-mix(in srgb, var(--surface) 28%, transparent);
+}
+
+.result-detail-card--match {
+  border-color: var(--primary-strong);
 }
 
 .result-detail-card--compact {

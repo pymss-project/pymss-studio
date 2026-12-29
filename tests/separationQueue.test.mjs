@@ -48,12 +48,14 @@ const script = parse(readFileSync(new URL('../src/views/SeparateView.vue', impor
 const source = ts.createSourceFile('separate.ts', script, ts.ScriptTarget.Latest, true)
 const bindings = new Set([
   'currentJob', 'currentBatchTasks', 'taskPanelState', 'playableOutputGroups', 'playableOutputs',
+  'PREVIEW_PAGE_SIZE', 'previewPage', 'previewFiles', 'previewTrackCount', 'previewJobId',
   'sessionGroups', 'queuePopover', 'separationGroups', 'hasNoResultHistory', 'isSeparationJob',
   'newestRunningId', 'newestRunningJob',
 ])
 const code = ts.transpileModule(source.statements.filter(statement =>
   bindings.has(statement.declarationList?.declarations[0].name.text ?? statement.name?.text)
   || statement.getText(source).startsWith('watch(playableOutputs,')
+  || statement.getText(source).startsWith('watch([previewJobId,')
 ).map(statement => statement.getText(source)).join('\n'), { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText
 
 test('closed queue and running preview skip history lists, stem sorting and audio creation until visible', async () => {
@@ -67,7 +69,7 @@ test('closed queue and running preview skip history lists, stem sorting and audi
   const readList = computed(() => { listReads++; return [] })
   const noop = () => {}
   const state = {
-    ...queue, computed, watch, focusedSeparationJobId, composingNewJob, showQueuePopover,
+    ...queue, computed, ref, watch, focusedSeparationJobId, composingNewJob, showQueuePopover,
     task: {
       get tasks() { historyReads++; return tasks },
       sessionTasks: tasks,
@@ -97,6 +99,42 @@ test('closed queue and running preview skip history lists, stem sorting and audi
   composingNewJob.value = true
   await nextTick()
   assert.deepEqual(audio.at(-1), [])
+})
+
+test('preview pages keep the full count, sort visible stems only and reset on job changes', async () => {
+  const tasks = reactive(Array.from({ length: 23 }, (_, i) => ({
+    ...item('done', 'done', i), input: `${i}.wav`,
+    outputs: i === 0 ? [{ path: '' }] : [{ path: `${i}-a.wav` }, { path: `${i}-b.wav` }],
+  })))
+  const focusedSeparationJobId = ref('done')
+  const pages = []
+  let sorts = 0
+  const state = {
+    ...queue, computed, ref, watch, focusedSeparationJobId, composingNewJob: ref(false),
+    task: { tasks, sessionTasks: tasks, getJobById: id => ({ id, tasks, primary: tasks[0], status: 'done' }) },
+    configuredStemOrder: () => [],
+    sortStemOutputsByOrder(outputs) { sorts++; return outputs },
+    syncOutputPreviewAudio(outputs) { pages.push(Array.from(outputs, x => x.path)) },
+  }
+  const { previewPage, previewTrackCount, previewFiles } = vm.runInNewContext(
+    code + '\n({ previewPage, previewTrackCount, previewFiles })', state,
+  )
+  assert.equal(previewTrackCount.value, 44)
+  assert.equal(previewFiles.value.length, 22)
+  assert.equal(sorts, 10)
+  assert.equal(pages.at(-1)[0], '1-a.wav')
+  previewPage.value = 3
+  await nextTick()
+  assert.deepEqual(pages.at(-1), ['21-a.wav', '21-b.wav', '22-a.wav', '22-b.wav'])
+  assert.equal(previewTrackCount.value, 44)
+  tasks.splice(21)
+  await nextTick()
+  assert.equal(previewPage.value, 2)
+  assert.equal(previewTrackCount.value, 40)
+  focusedSeparationJobId.value = 'other'
+  await nextTick()
+  assert.equal(previewPage.value, 1)
+  assert.equal(pages.at(-1)[0], '1-a.wav')
 })
 
 test('workflowBatchLogs places active task logs at the auto-scroll bottom and omits untouched pending spam', () => {

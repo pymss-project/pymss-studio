@@ -778,6 +778,151 @@ test('audio track choices are frozen on submission and retained by retry and a n
   assert.deepEqual(fresh.audioTracks, [2])
 })
 
+test('cancelled pickers and superseded scans cannot change a newer selection or release its lock', async () => {
+  storage()
+  const task = await newStore()
+  const scans = []
+  window.__TAURI_INTERNALS__ = {
+    metadata: { currentWindow: { label: 'main' } },
+    async invoke(command) {
+      if (command === 'pick_input_folder') return null
+      if (command !== 'scan_media_paths') return
+      const scan = Promise.withResolvers()
+      scans.push(scan)
+      return scan.promise
+    },
+  }
+  assert.equal(await task.pickInputFolder(), null)
+  assert.deepEqual(task.inputFiles, ['D:/Audio/song.wav'])
+  const discarded = task.addPaths(['D:/old'])
+  assert.equal(task.scanningInput, true)
+  assert.equal(await task.addPaths(['D:/ignored']), null)
+  assert.equal(scans.length, 1)
+  await assert.rejects(task.startSeparation(), /inputScanning/)
+  await assert.rejects(task.startWorkflowInference(workflow), /inputScanning/)
+  task.clearInputFiles()
+  assert.equal(task.scanningInput, false)
+  const next = task.addPaths(['D:/next'])
+  scans[0].resolve({ files: ['D:/old/stale.mkv'], warnings: [] })
+  assert.equal(await discarded, null)
+  assert.equal(task.scanningInput, true)
+  assert.deepEqual(task.inputFiles, [])
+  assert.deepEqual(task.audioTrackProbeState, {})
+  scans[1].resolve({ files: ['D:/next/ok.wav'], warnings: [] })
+  assert.equal((await next).added, 1)
+  const failed = task.addPaths(['D:/unreadable'])
+  task.cancelInputScan()
+  const last = task.addPaths(['D:/last'])
+  scans[3].resolve({ files: ['D:/last/ok.wav'], warnings: [] })
+  await last
+  scans[2].reject(new Error('late error'))
+  assert.equal(await failed, null)
+  assert.equal(task.scanningInput, false)
+  assert.deepEqual(task.inputFiles, ['D:/next/ok.wav', 'D:/last/ok.wav'])
+})
+
+test('workflow and ensemble modes defer video probes and resume only unseen paths', async () => {
+  storage()
+  const task = await newStore()
+  const calls = []
+  const first = Promise.withResolvers()
+  const videos = Array.from({ length: 65 }, (_, i) => `D:/video/${i}.mkv`)
+  window.__TAURI_INTERNALS__ = {
+    metadata: { currentWindow: { label: 'main' } },
+    async invoke(command, args) {
+      if (command !== 'get_audio_metadata') return
+      calls.push(args.payload.paths)
+      return calls.length === 1 ? first.promise : { audioTrackSelectionSupported: true }
+    },
+  }
+  task.separateRunMode = 'workflow'
+  task.addInputFiles(videos)
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(calls.length, 0)
+  task.ensembleEnabled = true
+  task.separateRunMode = 'model'
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(calls.length, 0)
+  task.ensembleEnabled = false
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(calls[0].length, 64)
+  task.ensembleEnabled = true
+  first.resolve({
+    audioTrackSelectionSupported: true,
+    audioTracksByPath: { [videos[0]]: [{ index: 1 }, { index: 2 }] },
+  })
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(calls.length, 1)
+  task.inputTrackSelection[videos[0]] = [2]
+  task.ensembleEnabled = false
+  await new Promise(resolve => setImmediate(resolve))
+  assert.deepEqual(calls.flat(), videos)
+  assert.deepEqual(task.inputTrackSelection[videos[0]], [2])
+  assert.deepEqual(task.audioTrackProbeState, {})
+})
+
+test('batch language choices wait for every video, including a failed probe that is retried', async () => {
+  storage()
+  const task = await newStore()
+  task.clearInputFiles()
+  const videos = Array.from({ length: 65 }, (_, i) => `D:/video/${i}.mkv`)
+  const tracks = [{ index: 1, language: 'zh' }, { index: 2, language: 'en' }]
+  const last = Promise.withResolvers()
+  let probes = 0
+  window.__TAURI_INTERNALS__ = {
+    metadata: { currentWindow: { label: 'main' } },
+    async invoke(command, args) {
+      if (command !== 'get_audio_metadata') return true
+      if (++probes === 2) return last.promise
+      return {
+        audioTrackSelectionSupported: true,
+        audioTracksByPath: Object.fromEntries(args.payload.paths.map(path => [path, tracks])),
+      }
+    },
+  }
+  task.addInputFiles(videos)
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(probes, 2)
+  assert.deepEqual(task.inputTrackSelection[videos[0]], [1, 2])
+  assert.deepEqual(task.audioTrackLanguages, [])
+  last.resolve({ audioTrackSelectionSupported: true, audioTrackErrorsByPath: { [videos[64]]: 'offline' } })
+  await new Promise(resolve => setImmediate(resolve))
+  assert.deepEqual(task.audioTrackLanguages, [])
+  assert.equal(task.retryAudioTrackProbe(videos[64]), true)
+  await new Promise(resolve => setImmediate(resolve))
+  assert.deepEqual(task.audioTrackLanguages.map(item => item.language), ['zh', 'en'])
+  task.setAudioTrackLanguage('en', false)
+  const run = await task.startSeparation()
+  assert.deepEqual(run.tasks.map(item => item.audioTracks), videos.map(() => [1]))
+})
+
+test('a paused video queue cannot submit unprobed inputs when the mode changes', async () => {
+  storage()
+  const task = await newStore()
+  const first = Promise.withResolvers()
+  const probes = []
+  window.__TAURI_INTERNALS__ = {
+    metadata: { currentWindow: { label: 'main' } },
+    async invoke(command, args) {
+      if (command !== 'get_audio_metadata') return true
+      probes.push(args.payload.paths)
+      return first.promise
+    },
+  }
+  task.addInputFiles(Array.from({ length: 65 }, (_, i) => `D:/video/${i}.mp4`))
+  const pending = task.startSeparation()
+  await new Promise(resolve => setImmediate(resolve))
+  task.separateRunMode = 'workflow'
+  first.resolve({ audioTrackSelectionSupported: true })
+  await assert.rejects(pending, /audioTrackModeChanged/)
+  assert.equal(task.tasks.length, 0)
+  assert.equal(probes.length, 1)
+  task.separateRunMode = 'model'
+  const submitted = await task.startSeparation()
+  assert.equal(submitted.total, 66)
+  assert.equal(probes.length, 2)
+})
+
 test('audio-track metadata uses one bounded queue and stale responses cannot affect a re-added path', async () => {
   storage()
   const task = await newStore()

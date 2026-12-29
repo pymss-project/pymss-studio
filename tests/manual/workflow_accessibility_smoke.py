@@ -533,7 +533,9 @@ with sync_playwright() as playwright:
         separation_dialog.get_by_role('button', name='增加批量大小', exact=True).click()
         expect(batch_marker).to_have_attribute('data-source', 'custom')
         separation_dialog.get_by_role('button', name='减少批量大小', exact=True).click()
-        expect(batch_marker).to_have_attribute('data-source', 'model-library')
+        # An explicitly chosen batch stays pinned even when it equals the library value.
+        expect(separation_dialog.get_by_role('textbox', name='批量大小', exact=True)).to_have_value('3')
+        expect(batch_marker).to_have_attribute('data-source', 'custom')
         separation_dialog.get_by_role('button', name='取消', exact=True).click()
         expect(separation_dialog).not_to_be_visible()
 
