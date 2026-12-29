@@ -342,6 +342,15 @@ export function normalizeGraphBatch(value: unknown): unknown {
   return /^\+?\d+(?:\.0*)?$/.test(text) && Number.isSafeInteger(batch) ? batch : value
 }
 
+// Older Studio exports used [format, rate, wav depth, flac depth, mp3 bitrate].
+// The current writer expects [filename prefix, format, quality].
+export function normalizeAdvancedSaveWidgets(values: unknown[]): unknown[] {
+  if (values.length < 5) return values
+  const format = String(values[0] || 'flac').toLowerCase()
+  const quality = format === 'mp3' ? values[4] || '320k' : format === 'opus' ? '128k' : ''
+  return ['audio', format, quality]
+}
+
 /**
  * Upgrade graph details whose serialized widget layout changed between pymss
  * versions. The returned definition is a copy only when a migration is needed.
@@ -358,6 +367,12 @@ export function normalizeGraphWorkflowDefinition(
     const widgets = value.widgets_values
     if (!Array.isArray(widgets)) return value
 
+    if (value.type === 'SaveAudioAdvanced') {
+      const normalized = normalizeAdvancedSaveWidgets(widgets)
+      if (normalized === widgets) return value
+      changed = true
+      return { ...value, widgets_values: normalized }
+    }
     if (type === 'mss_params' || type === 'vr_params') {
       const batch = normalizeGraphBatch(widgets[0])
       if (batch === widgets[0]) return value

@@ -7,6 +7,7 @@ import { useTaskStore } from '@/stores/task'
 import AudioTrackPicker from './AudioTrackPicker.vue'
 
 const props = defineProps<{ path: string; folder?: string; disabled: boolean }>()
+const emit = defineEmits<{ remove: []; retry: []; resolved: [] }>()
 const task = useTaskStore()
 const { t } = useI18n()
 const name = computed(() => inputName(props.path))
@@ -14,6 +15,12 @@ const video = computed(() => isVideoInput(props.path))
 const label = computed(() => props.folder ? relativeInput(props.path, props.folder) : name.value)
 const tracks = computed(() => task.usesInputTracks && task.inputAudioTracks[props.path])
 const probe = computed(() => task.usesInputTracks && task.audioTrackProbeState[props.path])
+
+function selectTracks(selection: number[]) {
+  const wasEmpty = task.inputTrackSelection[props.path]?.length === 0
+  task.inputTrackSelection[props.path] = selection
+  if (wasEmpty && selection.length) emit('resolved')
+}
 </script>
 
 <template>
@@ -33,19 +40,20 @@ const probe = computed(() => task.usesInputTracks && task.audioTrackProbeState[p
       :file-name="name"
       :batch="task.inputFiles.length > 1"
       :disabled="disabled"
-      @update:model-value="task.inputTrackSelection[path] = $event"
+      @update:model-value="selectTracks"
     />
-    <small v-if="probe === 'loading'">{{ t('separate.audioTracksLoading') }}</small>
+    <small v-if="probe === 'loading'" class="file-loading" tabindex="-1">{{ t('separate.audioTracksLoading') }}</small>
     <div v-else-if="probe === 'failed'" class="file-error">
       <small :title="task.audioTrackProbeErrors[path]">{{ t('separate.audioTrackProbeFailed') }}</small>
       <n-button text type="primary" size="tiny" :disabled="disabled"
-        :aria-label="t('separate.retryAudioTrackProbe', { name })" @click="task.retryAudioTrackProbe(path)">
+        :aria-description="task.audioTrackProbeErrors[path]"
+        :aria-label="t('separate.retryAudioTrackProbe', { name })" @click="emit('retry')">
         {{ t('common.retry') }}
       </n-button>
     </div>
   </div>
   <n-button class="file-chip__remove" :aria-label="`${t('separate.remove')} ${label}`"
-    quaternary circle size="tiny" :title="t('separate.remove')" :disabled="disabled" @click="task.removeInputFile(path)">
+    quaternary circle size="tiny" :title="t('separate.remove')" :disabled="disabled" @click="emit('remove')">
     <template #icon><n-icon :component="CloseOutline" /></template>
   </n-button>
 </template>
@@ -65,7 +73,7 @@ const probe = computed(() => task.usesInputTracks && task.audioTrackProbeState[p
 .media-icon--small { width: 18px; height: 22px; background: transparent; color: var(--on-surface-muted); }
 .file-main { min-width: 0; flex: 1; display: grid; grid-template-columns: minmax(0, 1fr); gap: 3px; }
 .file-main strong, .file-meta code { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.file-main strong { line-height: 22px; font-size: 12.5px; font-weight: 600; }
+.file-main strong { line-height: 22px; font-size: 13px; font-weight: 500; }
 .file-main small { color: var(--on-surface-muted); }
 .file-meta, .file-error { display: flex; align-items: center; gap: 7px; }
 .file-meta code { font-size: 10.5px; color: var(--on-surface-muted); }
@@ -79,5 +87,5 @@ const probe = computed(() => task.usesInputTracks && task.audioTrackProbeState[p
 }
 .file-error { flex-wrap: wrap; }
 .file-error small { color: var(--danger); }
-.file-chip__remove { flex: none; color: var(--on-surface-muted); }
+.file-chip__remove { flex: none; width: 24px; height: 24px; font-size: 12px; color: var(--on-surface-muted); }
 </style>

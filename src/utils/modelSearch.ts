@@ -18,6 +18,18 @@ type SearchableModel = {
   classificationBasis?: string
 }
 
+const architectureNames = new Map([
+  ['mel_band_roformer', 'Mel-Band RoFormer'], ['bs_roformer', 'BS-RoFormer'],
+  ['vr', 'VR'], ['mdx23c', 'MDX23C'], ['apollo', 'Apollo'], ['scnet', 'SCNet'],
+  ['demucs', 'Demucs'], ['htdemucs', 'HTDemucs'], ['tasnet', 'TasNet'],
+  ['bandit', 'Bandit'], ['bandit_v2', 'Bandit v2'],
+])
+
+export function modelArchitectureLabel(model: SearchableModel) {
+  const id = model.architecture || model.modelType || ''
+  return architectureNames.get(id.toLowerCase()) ?? id
+}
+
 /**
  * Whether `model` matches `query`.
  *
@@ -38,6 +50,7 @@ export function matchesModelQuery(
     model.name,
     model.architecture,
     model.modelType,
+    modelArchitectureLabel(model),
     model.targetStem,
     model.configTargetInstrument,
     model.category,

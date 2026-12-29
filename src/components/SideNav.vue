@@ -89,12 +89,8 @@ const bottomItems = computed(() => [
       <router-link
         v-for="item in bottomItems"
         :key="item.name"
-        class="nav-item"
-        :class="[
-          { active: route.name === item.name },
-          'nav-item--utility',
-          item.name === 'debug' ? 'nav-item--debug' : '',
-        ]"
+        class="nav-item nav-item--utility"
+        :class="{ active: route.name === item.name }"
         :to="item.path"
         :title="item.label"
       >
@@ -110,9 +106,6 @@ const bottomItems = computed(() => [
 <style scoped>
 .nav-item--updates {
   flex-shrink: 0;
-  color: var(--primary);
-}
-:global(.dark-theme .nav-item--updates) {
   color: var(--primary-strong);
 }
 .nav-item--updates:hover {
@@ -133,7 +126,7 @@ const bottomItems = computed(() => [
   text-align: center;
   font-weight: 700;
   font-variant-numeric: tabular-nums;
-  background: var(--primary);
-  color: #fff;
+  background: var(--primary-strong);
+  color: var(--surface-1);
 }
 </style>

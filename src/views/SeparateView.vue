@@ -15,7 +15,9 @@ import type { UnlistenFn } from '@tauri-apps/api/event'
 import {
   CubeOutline,
   GitNetworkOutline,
+  Checkmark,
   CheckmarkCircle,
+  LocateOutline,
   PlayOutline,
   MusicalNotesOutline,
   SearchOutline,
@@ -45,19 +47,21 @@ import { WORKFLOW_FORMAT_VERSION } from '@/workflows/formats'
 import {
   getWorkflowDefinitionIssue,
   resolveWorkflowRuntimeDefaults,
+  workflowOutputFormats,
 } from '@/workflows/runtimeDefinition'
 import { useSettingsStore } from '@/stores/settings'
 import { useModelStore, type ModelEntry } from '@/stores/model'
 import { useAppStore } from '@/stores/app'
 import { buildModelCategoryOptionsFromModels, getModelCategoryLabel, getModelCategoryParts, hasModelCategoryOption, matchesModelCategory, type CategoryLikeModel } from '@/utils/modelCategory'
 import { compareModelDefaultOrder } from '@/utils/modelSort'
-import { matchesModelQuery } from '@/utils/modelSearch'
+import { buildModelCardNames } from '@/utils/modelName'
+import { matchesModelQuery, modelArchitectureLabel } from '@/utils/modelSearch'
 import { getSeparateWorkflowInputIssue } from '@/utils/workflowInputs'
 import { buildOutputNaming, normalizeStemOrder, parseModelInstruments, sortStemOutputsByOrder } from '@/utils/stemOrder'
 import { retainAvailableModelNames } from '@/utils/modelSource'
 import { SEPARATE_MODEL_PAGE_SIZES } from '@/utils/pagination'
 import { audioTrackLanguageLabel } from '@/utils/audioTracks'
-import AppBrandMark from '@/components/AppBrandMark.vue'
+import { useSeparationRail } from '@/composables/useSeparationRail'
 import SeparationInputList from '@/components/SeparationInputList.vue'
 import SeparationQueuePopover from '@/components/SeparationQueuePopover.vue'
 import ModelCategorySelect from '@/components/ModelCategorySelect.vue'
@@ -96,6 +100,7 @@ void workflowNodes.load().catch(() => undefined)
 const settings = useSettingsStore()
 const app = useAppStore()
 const beginnerGuide = useBeginnerGuideStore()
+const { railRef, outputRef, railStyle, dividerEvents, outputHeight, minOutputHeight, maxOutputHeight } = useSeparationRail()
 
 const {
   inputFiles,
@@ -279,13 +284,16 @@ watch(showSettingsDrawer, () => { parameterHelpPage.value = null })
 const showEnsembleModal = ref(false)
 const showNamingModal = ref(false)
 const showLogModal = ref(false)
-const modelSearch = ref('')
-const modelCategoryFilter = ref('')
+// Reviewing a blend must include selections outside the current search and page.
+const catalogFilters = ref({ search: '', category: '', page: 1 })
+const reviewFilters = ref<typeof catalogFilters.value | null>(null)
+const modelFilters = computed(() => reviewFilters.value ?? catalogFilters.value)
+const pageRef = ref<HTMLElement | null>(null)
 const modelListRef = ref<HTMLElement | null>(null)
 const modelPaneHeading = ref<HTMLElement | null>(null)
 const modelSearchInput = ref<{ focus: () => void } | null>(null)
 const focusedModelName = ref('')
-const modelPage = ref(1)
+const keyboardModelHint = ref('')
 const workflowSearch = ref('')
 const contextMenuX = ref(0)
 const contextMenuY = ref(0)
@@ -371,10 +379,19 @@ const ensembleTypeOptions = [
   'avg_wave', 'median_wave', 'min_wave', 'max_wave',
   'avg_fft', 'median_fft', 'min_fft', 'max_fft',
 ].map(value => ({ label: value, value }))
-const runModeOptions = computed(() => [
-  { label: t('separate.runModeModel'), value: 'model' },
-  { label: t('separate.runModeWorkflow'), value: 'workflow' },
-])
+const separationMode = computed<'model' | 'ensemble' | 'workflow'>({
+  get: () => runMode.value === 'workflow' ? 'workflow' : ensembleEnabled.value ? 'ensemble' : 'model',
+  set(mode) {
+    if (mode === 'workflow') {
+      runMode.value = 'workflow'
+      return
+    }
+    // Set the model variant first so switching from a workflow to an ensemble
+    // never briefly enables single-model video probing.
+    ensembleEnabled.value = mode === 'ensemble'
+    runMode.value = 'model'
+  },
+})
 const modelSortOptions = computed(() => [
   { label: t('separate.modelSortUsage'), value: 'usage' },
   { label: t('separate.modelSortRecent'), value: 'recent' },
@@ -509,15 +526,24 @@ const ensembleStemOptionsByModel = computed(() => Object.fromEntries(
     parseModelInstruments(item.configInstruments).map(stem => ({ label: stem, value: stem })),
   ]),
 ))
-const ensembleReady = computed(() => ensembleEnabled.value
-  && ensembleModels.value.length >= 2
-  && ensembleModelEntries.value.length === ensembleModels.value.length
-  && Boolean(ensembleStem.value.trim())
-  && ensembleModels.value.every((name) => {
-    const selectedStem = String(ensembleModelStems.value[name] || '').trim()
-    const options = ensembleStemOptionsByModel.value[name] || []
-    return Boolean(selectedStem) && options.some(option => option.value.toLowerCase() === selectedStem.toLowerCase())
-  }))
+const modelsWithoutStems = computed(() => ensembleEnabled.value
+  ? ensembleModels.value.filter(name => !ensembleStemOptionsByModel.value[name]?.length)
+  : [])
+const ensembleIssue = computed(() => {
+  const count = ensembleModels.value.length
+  if (!count) return 'separate.ensembleNeedModels'
+  if (modelsWithoutStems.value.length) return 'separate.ensembleNoStems'
+  if (count === 1) return 'separate.ensemblePickAnother'
+  if (!ensembleStem.value.trim()) return 'separate.ensembleNeedName'
+  for (const name of ensembleModels.value) {
+    const stem = ensembleModelStems.value[name]?.trim().toLowerCase()
+    if (!ensembleStemOptionsByModel.value[name].some(option => option.value.toLowerCase() === stem)) {
+      return 'separate.ensembleNeedStems'
+    }
+  }
+  return null
+})
+const ensembleReady = computed(() => ensembleEnabled.value && !ensembleIssue.value)
 const outputStemSelectionCleared = ref(false)
 const selectedStemSummary = computed(() => {
   if (outputStemSelectionCleared.value) return t('separate.noStemsSelected')
@@ -582,7 +608,7 @@ const outputNamingSummary = computed(() => outputNamingConfig.value.enabled
   ? outputNamingConfig.value.template
   : t('separate.namingDefaultSummary'))
 const usesIndexToken = computed(() => outputNamingTemplate.value.includes('%index%'))
-function workflowDefinitionError(definition: Record<string, unknown>): string {
+function workflowStructureError(definition: Record<string, unknown>): string {
   const issue = getWorkflowDefinitionIssue(definition, workflowNodes.saveNodeTypes)
   if (issue === 'steps-required') return t('workflows.stepsRequired')
   if (issue === 'no-save-outputs') {
@@ -592,21 +618,32 @@ function workflowDefinitionError(definition: Record<string, unknown>): string {
   }
   if (issue === 'invalid-definition') return t('workflows.workflowFormatInvalid')
   if (issue === 'invalid-format') return t('workflows.workflowFormatInvalid')
-  const inputIssue = getSeparateWorkflowInputIssue(definition)
-  if (inputIssue) return t(
-    inputIssue.code === 'multiple-inputs' ? 'separate.workflowMultipleInputs' : 'separate.workflowNoInput',
-    { count: inputIssue.count },
-  )
   return ''
 }
 
-const workflowIssueMap = computed(() => new Map(
-  workflows.value.map(item => [item.id, workflowDefinitionError(item.definition)]),
-))
-const runnableWorkflows = computed(() => workflows.value.filter(item => !workflowIssueMap.value.get(item.id)))
+// Validate each graph once. An input restriction can be handled in Workflows,
+// while an invalid definition must remain unavailable.
+const workflowIssueMap = computed(() => {
+  const issues = new Map<string, { message: string; workbenchHint?: string }>()
+  for (const item of workflows.value) {
+    const message = workflowStructureError(item.definition)
+    if (message) {
+      issues.set(item.id, { message })
+      continue
+    }
+    const input = getSeparateWorkflowInputIssue(item.definition)
+    if (!input) continue
+    const multiple = input.code === 'multiple-inputs'
+    issues.set(item.id, {
+      message: t(multiple ? 'separate.workflowMultipleInputs' : 'separate.workflowNoInput', { count: input.count }),
+      workbenchHint: t(multiple ? 'separate.workflowMultipleInputsSummary' : 'separate.workflowNoInputSummary', { count: input.count }),
+    })
+  }
+  return issues
+})
 
 function workflowIssue(item: WorkflowEntry): string {
-  return workflowIssueMap.value.get(item.id) || ''
+  return workflowIssueMap.value.get(item.id)?.message || ''
 }
 
 const contextMenuOptions = computed<DropdownOption[]>(() => {
@@ -623,18 +660,23 @@ const contextMenuOptions = computed<DropdownOption[]>(() => {
   return []
 })
 
+function requiresWorkbench(item: WorkflowEntry) {
+  return Boolean(workflowIssueMap.value.get(item.id)?.workbenchHint)
+}
+
+function openWorkflows(item?: WorkflowEntry | null) {
+  if (item && selectedWorkflowId.value !== item.id) workflow.selectWorkflow(item.id)
+  void router.push('/workflows')
+}
+
 function selectRunnableWorkflow(item: WorkflowEntry) {
+  if (requiresWorkbench(item)) return openWorkflows(item)
   if (workflowIssue(item)) return
   workflow.selectWorkflow(item.id)
 }
 
 function workflowIssueSummary(item: WorkflowEntry): string {
-  const inputIssue = getSeparateWorkflowInputIssue(item.definition)
-  if (inputIssue && !getWorkflowDefinitionIssue(item.definition, workflowNodes.saveNodeTypes)) return t(
-    inputIssue.code === 'multiple-inputs' ? 'separate.workflowMultipleInputsSummary' : 'separate.workflowNoInputSummary',
-    { count: inputIssue.count },
-  )
-  return workflowIssue(item)
+  return workflowIssueMap.value.get(item.id)?.workbenchHint || workflowIssue(item)
 }
 
 function openSeparateContextMenu(
@@ -806,49 +848,54 @@ function afterWorkflowDescriptionReaderLeave() {
 
 function workflowValidationError() {
   if (runMode.value !== 'workflow' || !selectedWorkflow.value) return ''
-  return workflowDefinitionError(selectedWorkflow.value.definition)
+  return workflowIssue(selectedWorkflow.value)
 }
-const workflowStructureInvalid = computed(() => runMode.value === 'workflow' && Boolean(workflowValidationError()))
-const startStatusText = computed(() => {
-  if (scanningInput.value) return t('separate.inputScanning')
-  const validationError = workflowValidationError()
-  if (validationError) return validationError
-  if (runMode.value === 'workflow' && workflows.value.length && !runnableWorkflows.value.length) {
-    return t('separate.startHintNoRunnableWorkflow')
-  }
-  if (runMode.value === 'workflow' && !selectedWorkflow.value) return t('separate.startHintNoWorkflow')
-  if (outputDirectoryError.value) return outputDirectoryError.value
-  if (!inputFiles.value.length) return t('separate.startHintNoInput')
-  if (runMode.value === 'model' && ensembleEnabled.value && !ensembleReady.value) return t('separate.ensembleNotReady')
-  if (runMode.value === 'model' && !ensembleEnabled.value && !modelDownloaded.value) return t('separate.startHintModelMissing')
-  if (runMode.value === 'model' && !ensembleEnabled.value && !hasOutputStemSelection.value) {
-    return t('separate.startHintNoOutputStems')
-  }
-  return t('separate.outputDirectorySummary')
-})
 const modelCategoryOptions = computed(() => buildModelCategoryOptionsFromModels(downloadedModels.value, locale.value, t('common.all')))
-watch([modelCategoryOptions, isLoading], () => {
-  if (!isLoading.value && !hasModelCategoryOption(modelCategoryOptions.value, modelCategoryFilter.value)) modelCategoryFilter.value = ''
+const cardNames = computed(() => buildModelCardNames(downloadedModels.value))
+const selectedModelNames = computed(() => new Set(ensembleEnabled.value ? ensembleModels.value : [selectedModelName.value]))
+watch([separationMode, () => ensembleModels.value.length], ([mode, count]) => {
+  if (mode !== 'ensemble' || !count) reviewFilters.value = null
+})
+watch([modelCategoryOptions, isLoading, modelFilters], () => {
+  if (!isLoading.value && !hasModelCategoryOption(modelCategoryOptions.value, modelFilters.value.category)) modelFilters.value.category = ''
 }, { immediate: true })
 const filteredDownloadedModels = computed(() => {
-  const query = modelSearch.value.trim().toLowerCase()
+  const query = modelFilters.value.search.trim().toLowerCase()
   return listedDownloadedModels.value.filter((item) => {
+    if (reviewFilters.value && !selectedModelNames.value.has(item.name)) return false
     // Notes are searchable here too: picking a model to run is exactly when "the one that was
     // good for vocals" is how someone remembers it.
     const matchesQuery = matchesModelQuery(item, query, modelNote(item.name))
-    const matchesCategory = matchesModelCategory(item, modelCategoryFilter.value)
+      || modelTargetSummary(item).toLowerCase().includes(query)
+    const matchesCategory = matchesModelCategory(item, modelFilters.value.category)
     return matchesQuery && matchesCategory
   })
 })
 const pagedDownloadedModels = computed(() => {
-  const start = (modelPage.value - 1) * modelPageSize.value
+  const start = (modelFilters.value.page - 1) * modelPageSize.value
   return filteredDownloadedModels.value.slice(start, start + modelPageSize.value)
 })
+const selectedModelHidden = computed(() => separationMode.value === 'model' && !!selectedModelListItem.value
+  && !pagedDownloadedModels.value.some(item => item.name === selectedModelName.value))
+
+function locateModel(name: string) {
+  const selected = (item: ModelEntry) => item.name === name
+  let position = filteredDownloadedModels.value.findIndex(selected)
+  if (position < 0) {
+    modelFilters.value.search = ''
+    modelFilters.value.category = ''
+    position = filteredDownloadedModels.value.findIndex(selected)
+  }
+  if (position < 0) return
+  modelFilters.value.page = Math.floor(position / modelPageSize.value) + 1
+  focusModelOption(position % modelPageSize.value)
+}
+
 const modelPageSizeOptions = [...SEPARATE_MODEL_PAGE_SIZES]
 const modelTabStop = computed(() => {
   const names = pagedDownloadedModels.value.map(item => item.name)
   return names.includes(focusedModelName.value) ? focusedModelName.value
-    : names.includes(selectedModelName.value) ? selectedModelName.value : names[0]
+    : names.find(name => selectedModelNames.value.has(name)) ?? names[0]
 })
 function focusModelOption(index: number) {
   const item = pagedDownloadedModels.value[index]
@@ -856,16 +903,27 @@ function focusModelOption(index: number) {
   focusedModelName.value = item.name
   void nextTick(() => modelListRef.value?.querySelectorAll<HTMLButtonElement>('[role="option"]')[index]?.focus())
 }
+function onModelFocus(event: FocusEvent, name: string) {
+  focusedModelName.value = name
+  keyboardModelHint.value = (event.currentTarget as HTMLElement).matches(':focus-visible') ? name : ''
+}
 function onModelOptionKeydown(event: KeyboardEvent, index: number) {
   if (event.isComposing || event.altKey || event.ctrlKey || event.metaKey) return
-  const last = pagedDownloadedModels.value.length - 1
-  const next = event.key === 'Home' ? 0 : event.key === 'End' ? last
-    : event.key === 'ArrowDown' || event.key === 'ArrowRight' ? Math.min(last, index + 1)
-      : event.key === 'ArrowUp' || event.key === 'ArrowLeft' ? Math.max(0, index - 1) : undefined
-  if (next === undefined) return
+  const columns = event.key.startsWith('Arrow') && modelListViewMode.value === 'card' && modelListRef.value
+    ? getComputedStyle(modelListRef.value).gridTemplateColumns.split(' ').length : 1
+  let next = index
+  switch (event.key) {
+    case 'Home': next = 0; break
+    case 'End': next = pagedDownloadedModels.value.length - 1; break
+    case 'ArrowDown': next += columns; break
+    case 'ArrowUp': next -= columns; break
+    case 'ArrowLeft': if (columns === 1 || index % columns !== 0) next--; break
+    case 'ArrowRight': if (columns === 1 || (index + 1) % columns !== 0) next++; break
+    default: return
+  }
   event.preventDefault()
   event.stopPropagation()
-  focusModelOption(next)
+  if (next !== index) focusModelOption(next)
 }
 watch(pagedDownloadedModels, (items, previous) => {
   if (!modelListRef.value?.contains(document.activeElement) || items.some(item => item.name === focusedModelName.value)) return
@@ -922,7 +980,24 @@ const effectiveFormat = computed(() => {
   }
   return String(settings.defaultFormat || 'wav').trim().toLowerCase() || 'wav'
 })
-const formatLabel = computed(() => effectiveFormat.value.toUpperCase())
+// A workflow default only applies to save nodes that inherit it.
+const outputFormats = computed(() => runMode.value === 'workflow' && selectedWorkflow.value
+  ? workflowOutputFormats(selectedWorkflow.value.definition, effectiveFormat.value, workflowNodes.saveNodeTypes)
+  : [effectiveFormat.value])
+const formatLabel = computed(() => {
+  const formats = outputFormats.value
+  if (formats === null) return t('separate.workflowDefinedFormat')
+  if (formats.length > 1) return t('separate.multipleOutputFormats')
+  return formats[0]?.toUpperCase() || t('common.notSet')
+})
+const hasM4aOutput = computed(() => outputFormats.value?.includes('m4a') === true)
+const outputTarget = computed(() => {
+  if (runMode.value === 'workflow') return selectedWorkflow.value?.name
+  if (ensembleEnabled.value) return ensembleStem.value.trim()
+  const stems = orderedOutputStems.value
+  if (stems.length > 2) return t('separate.stemCount', { count: stems.length })
+  return stems.map(stemLabel).join(' / ') || t('separate.allStems')
+})
 const outputNamingPreviewFiles = computed(() => {
   const stems = orderedOutputStems.value.length ? orderedOutputStems.value : ['vocals']
   return stems.slice(0, 8).map((stem, index) => formatOutputNamingPreviewFile(stem, index))
@@ -934,18 +1009,68 @@ const outputNamingPreviewParts = computed(() => {
     parts: formatOutputNamingPreviewParts(stem, index),
   }))
 })
+const outputLocation = computed(() => [
+  normalizedOutputDir.value,
+  t(saveAsFolder.value ? 'separate.foldersSummary' : 'separate.flatSummary'),
+].join(' · '))
 const outputSummaryPath = computed(() => runMode.value === 'workflow' ? normalizedOutputDir.value : outputPreview.value)
-const canStart = computed(() => (
-  !submittingJob.value
-  && !scanningInput.value
-  && !workflowStructureInvalid.value
-  && !outputDirectoryError.value
-  && (runMode.value === 'workflow'
-    ? Boolean(selectedWorkflow.value) && inputFiles.value.length > 0
-    : ensembleEnabled.value
-      ? ensembleReady.value && inputFiles.value.length > 0
-      : (modelDownloaded.value && inputFiles.value.length > 0 && hasOutputStemSelection.value))
-))
+// Keep the label, explanation and click destination in sync as prerequisites change.
+const launch = computed(() => {
+  if (scanningInput.value) return { action: 'wait', label: t('separate.startTask'), hint: t('separate.inputScanning') }
+  if (task.blockingInputPaths.length) return {
+    action: 'tracks', label: t('separate.resolveTracks', { count: task.blockingInputPaths.length }), hint: t('separate.checkInputTracks'),
+  }
+  if (runMode.value === 'workflow') {
+    const error = workflowValidationError()
+    if (error || workflows.value.every(item => workflowIssueMap.value.has(item.id))) return {
+      action: 'workflows', label: t('separate.openWorkflowPage'),
+      hint: error || t(workflows.value.length ? 'separate.startHintNoRunnableWorkflow' : 'separate.workflowEmptyTitle'),
+    }
+    if (!selectedWorkflow.value) return { action: 'target', label: t('separate.chooseWorkflow'), hint: t('separate.startHintNoWorkflow') }
+  } else if (!modelPanelHasModels.value) {
+    if (modelPanelLoading.value) return { action: 'wait', label: t('separate.startTask'), hint: t('separate.modelPanelLoadingTitle') }
+    return { action: 'models', label: t('separate.modelPanelPrimaryAction'), hint: t('separate.modelPanelEmptyTitle') }
+  } else if (ensembleEnabled.value && ensembleIssue.value) {
+    if (modelsWithoutStems.value.length) return {
+      action: 'locate', label: t('separate.locateModel'), hint: t(ensembleIssue.value),
+    }
+    if (downloadedModels.value.length < 2) return {
+      action: 'models', label: t('separate.modelPanelPrimaryAction'), hint: t('separate.ensembleNeedModels'),
+    }
+    return ensembleModels.value.length < 2
+      ? { action: 'target', label: t('separate.runTarget'), hint: t(ensembleIssue.value) }
+      : { action: 'configure', label: t('separate.ensembleConfigure'), hint: t(ensembleIssue.value) }
+  } else if (!ensembleEnabled.value && !modelDownloaded.value) {
+    return { action: 'target', label: t('separate.runTarget'), hint: t('separate.startHintModelMissing') }
+  } else if (!ensembleEnabled.value && !hasOutputStemSelection.value) {
+    return { action: 'stems', label: t('separate.chooseStems'), hint: t('separate.startHintNoOutputStems') }
+  }
+  if (outputDirectoryError.value) return { action: 'output', label: t('separate.fixOutputFolder'), hint: outputDirectoryError.value }
+  if (!inputFiles.value.length) return { action: 'wait', label: t('separate.startTask'), hint: t('separate.startHintNoInput') }
+  return {
+    action: 'start', label: t('separate.startTask'),
+    hint: [t('separate.folderFiles', { count: inputFiles.value.length }), outputTarget.value, formatLabel.value].join(' · '),
+  }
+})
+const willRetryTracks = computed(() => launch.value.action === 'start' && usesInputTracks.value
+  && hasVideoInput.value && Object.keys(task.audioTrackProbeErrors).length > 0)
+const launchTone = computed(() => {
+  if (launch.value.action === 'tracks' || launch.value.action === 'locate' || willRetryTracks.value) return 'review'
+  return launch.value.action === 'start' ? 'ready' : 'idle'
+})
+const launchIcon = computed(() => {
+  switch (launch.value.action) {
+    case 'start':
+    case 'wait': return PlayOutline
+    case 'configure': return SettingsOutline
+    case 'locate': return LocateOutline
+    case 'tracks': return InformationCircleOutline
+    case 'target': return runMode.value === 'workflow' ? GitNetworkOutline : CubeOutline
+    case 'stems': return MusicalNotesOutline
+    case 'output': return FolderOutline
+    default: return OpenOutline
+  }
+})
 function isSeparationJob(job: SeparationJob) {
   return !job.primary.runConfig?.workbench
 }
@@ -1147,16 +1272,11 @@ const currentBatchLine = computed(() => {
   if (taskPanelState.value === 'running' && currentTask.value) {
     return t('separate.batchCurrentInput', { name: getFileName(currentTask.value.input) })
   }
-  return t('separate.batchFinishedSummary', {
-    done: currentBatchDoneCount.value,
-    failed: currentBatchFailedCount.value,
-    cancelled: currentBatchCancelledCount.value,
-    total: currentBatchTotal.value,
-  })
-})
-const currentBatchOutputSummary = computed(() => {
-  if (!currentBatchIsMulti.value) return currentTaskOutputSummary.value
-  return t('separate.batchResultSummary', { count: currentBatchDoneCount.value, total: currentBatchTotal.value })
+  return [
+    t('separate.batchFinishedSummary', { done: currentBatchDoneCount.value, total: currentBatchTotal.value }),
+    currentBatchFailedCount.value && t('separate.failedFiles', { count: currentBatchFailedCount.value }),
+    currentBatchCancelledCount.value && t('separate.cancelledFiles', { count: currentBatchCancelledCount.value }),
+  ].filter(Boolean).join(' · ')
 })
 
 function formatPlaybackTime(value: number) {
@@ -1516,6 +1636,17 @@ function categoryLeafLabel(item: CategoryLikeModel | null | undefined) {
   return getModelCategoryParts(item, locale.value).at(-1) || t('common.notSet')
 }
 
+function stemLabel(stem: string) {
+  switch (stem.trim().toLowerCase()) {
+    case 'vocals': return t('editor.stemVocals')
+    case 'instrumental': return t('editor.stemAccompaniment')
+    case 'drums': return t('editor.stemDrums')
+    case 'bass': return t('editor.stemBass')
+    case 'other': return t('editor.stemOther')
+    default: return stem
+  }
+}
+
 function modelTargetLabel(item: {
   targetStem?: string
   configTargetInstrument?: string
@@ -1523,11 +1654,18 @@ function modelTargetLabel(item: {
   return item?.targetStem || item?.configTargetInstrument || t('common.notSet')
 }
 
-function modelArchitectureLabel(item: {
-  architecture?: string
-  modelType?: string | null
-} | null | undefined) {
-  return item?.architecture || item?.modelType || t('common.notSet')
+// Keep the version visible when space requires a middle ellipsis.
+function modelNameParts(name: string) {
+  const label = modelListViewMode.value === 'card' ? cardNames.value.get(name) ?? name : name
+  const tail = label === name ? 16 : 11
+  const chars = Array.from(label)
+  return chars.length > tail ? [chars.slice(0, -tail).join(''), chars.slice(-tail).join('')] : [label]
+}
+
+function modelTargetSummary(item: ModelEntry, compact = false) {
+  const targets = modelTargetLabel(item).split('/')
+  if (compact && targets.length > 6) return t('separate.stemCount', { count: targets.length })
+  return targets.map(stemLabel).join(' / ')
 }
 
 /** The user's own note for a model, kept beside the catalog entry rather than in it. */
@@ -1539,13 +1677,8 @@ function modelUseCount(name: string) {
   return model.getModelUseCount(name)
 }
 
-function modelMetaLine(item: {
-  targetStem?: string
-  configTargetInstrument?: string
-  architecture?: string
-  modelType?: string | null
-}) {
-  return `${modelTargetLabel(item)} · ${modelArchitectureLabel(item)}`
+function modelMetaLine(item: ModelEntry) {
+  return `${modelTargetLabel(item)} · ${modelArchitectureLabel(item) || t('common.notSet')}`
 }
 
 function shortenMiddle(text: string, maxLength = 48) {
@@ -1646,6 +1779,12 @@ function taskSubMessage(item: SeparationTask) {
   return normalizeProgressMessage(item.progressDetail || item.message)
 }
 
+const terminalMessage = computed(() => {
+  const item = taskPanelState.value === 'failed' ? failedBatchTasks.value[0]
+    : currentBatchTasks.value.find(item => item.status === 'cancelled')
+  return item ? taskSubMessage(item) : ''
+})
+
 function handleSelectModel(item: (typeof listedDownloadedModels.value)[number]) {
   if (ensembleEnabled.value) {
     const next = ensembleModels.value.includes(item.name)
@@ -1743,13 +1882,14 @@ watch(ensembleStemOptionsByModel, () => {
   if (changed) ensembleModelStems.value = nextStems
 }, { deep: true, immediate: true })
 
-watch([modelSearch, modelCategoryFilter, modelPageSize], () => {
-  modelPage.value = 1
+watch(modelPageSize, () => {
+  catalogFilters.value.page = 1
+  if (reviewFilters.value) reviewFilters.value.page = 1
 })
 
-watch(() => filteredDownloadedModels.value.length, (count) => {
+watch([() => filteredDownloadedModels.value.length, modelFilters], ([count, filters]) => {
   const pageCount = Math.max(1, Math.ceil(count / modelPageSize.value))
-  if (modelPage.value > pageCount) modelPage.value = pageCount
+  if (filters.page > pageCount) filters.page = pageCount
 })
 
 watch(
@@ -1822,7 +1962,36 @@ const availableParameterGuides = computed(() => visibleParameterGuides({
 }))
 watch(availableParameterGuides, items => { if (!beginnerGuide.demoActive || isTutorialFrame()) beginnerGuide.registerParameters(items) }, { immediate: true })
 
+const sections = computed(() => [
+  { key: 'inputs', label: t('separate.input') },
+  { key: 'target', label: t(runMode.value === 'workflow' ? 'separate.chooseWorkflow' : 'separate.runTarget') },
+  { key: 'output', label: t('separate.output') },
+  { key: 'submit', label: t('separate.launchSection') },
+])
+
+function focusSection(key: string) {
+  const area = pageRef.value?.querySelector<HTMLElement>(`[data-section="${key}"]`)
+  if (!area) return
+  const control = area.querySelector<HTMLElement>('[data-section-entry]:not(:disabled)')
+    ?? area.querySelector<HTMLElement>('input:not(:disabled), button:not(:disabled)')
+  ;(control ?? area).focus()
+}
+
+function cycleSection(event: KeyboardEvent) {
+  if (event.key !== 'F6' || event.altKey || event.ctrlKey || event.metaKey || event.defaultPrevented || event.isComposing) return
+  if (isConfigCompact.value || showQueuePopover.value || contextMenuVisible.value || beginnerGuide.demoActive) return
+  if (document.querySelector('[role="dialog"], [role="menu"], [aria-expanded="true"][role="combobox"]')) return
+  const active = document.activeElement?.closest<HTMLElement>('[data-section]')?.dataset.section
+  const order = sections.value
+  const current = order.findIndex(item => item.key === active)
+  const next = current < 0 ? (event.shiftKey ? order.length - 1 : 0)
+    : (current + (event.shiftKey ? -1 : 1) + order.length) % order.length
+  event.preventDefault()
+  focusSection(order[next].key)
+}
+
 onMounted(async () => {
+  window.addEventListener('keydown', cycleSection)
   if (import.meta.env.DEV && route.query.preview === 'results') {
     const previewJob = task.resultJobs.filter(isSeparationJob).sort((a, b) => b.updatedAt - a.updatedAt)[0]
     if (previewJob) focusedSeparationJobId.value = previewJob.id
@@ -1850,6 +2019,7 @@ onMounted(async () => {
 })
 
 onBeforeUnmount(() => {
+  window.removeEventListener('keydown', cycleSection)
   stopTaskClock()
   if (unlistenDragDrop) unlistenDragDrop()
   finishStemPointerDrag()
@@ -2007,6 +2177,44 @@ async function startEnsembleJob() {
   return result
 }
 
+function focusOutputStems() {
+  const stems = outputRef.value?.querySelector<HTMLElement>('.ofield--stems')
+  stems?.scrollIntoView({ block: 'nearest' })
+  stems?.querySelector<HTMLElement>('.stem-chips [role="checkbox"], .stem-chips input')?.focus()
+}
+
+async function handleLaunch() {
+  if (inputLocked.value) return
+  switch (launch.value.action) {
+    case 'models': return router.push('/models')
+    case 'workflows': return openWorkflows(selectedWorkflow.value)
+    case 'output': return focusSection('output')
+    case 'locate': return locateModel(modelsWithoutStems.value[0])
+    case 'target': {
+      if (reviewFilters.value) {
+        reviewFilters.value = null
+        await nextTick()
+      }
+      const option = pageRef.value?.querySelector<HTMLElement>(runMode.value === 'workflow'
+        ? '.workflow-target:not(.target-row--unavailable)' : '.target-list--models [aria-selected="false"]')
+      if (option) option.focus()
+      else focusSection('target')
+      return
+    }
+    case 'configure': showEnsembleModal.value = true; return
+    case 'stems': return focusOutputStems()
+    case 'tracks': return inputList.value?.locateIssue(task.blockingInputPaths[0])
+    case 'start': {
+      await start()
+      // A file can finish probing while submission is waiting for metadata.
+      if (task.blockingInputPaths.length) {
+        await nextTick()
+        await inputList.value?.locateIssue(task.blockingInputPaths[0])
+      }
+    }
+  }
+}
+
 async function start() {
   if (inputLocked.value) return
   if (outputDirectoryError.value) {
@@ -2146,7 +2354,7 @@ function requestCancelQueueJob(job: SeparationJob) {
   })
 }
 
-/** The queue is reachable from every stage; only the visible stage renders it. */
+/** Avoid computing full job summaries while the queue is closed. */
 const queuePopover = computed(() => ({
   show: showQueuePopover.value,
   sessionGroups: sessionGroups.value,
@@ -2275,40 +2483,36 @@ async function retryFailedBatch() {
 </script>
 
 <template>
-  <div class="page separate-page">
+  <div ref="pageRef" class="page separate-page">
     <header class="console-topbar">
-      <div class="console-topbar__brand">
-        <AppBrandMark :size="30" variant="compact" shadow />
-        <div class="console-topbar__title">
-          <h1>{{ t('separate.title') }}</h1>
-          <span>{{ t('separate.subtitle') }}</span>
-        </div>
-      </div>
-      <div class="console-topbar__controls" data-guide="separation-modes">
-        <n-radio-group
-          v-model:value="runMode"
-          class="mode-switch"
-          :disabled="isRunModeLocked"
-        >
-          <n-radio-button
-            v-for="option in runModeOptions"
-            :key="option.value"
-            :value="option.value"
-          >
-            {{ option.label }}
-          </n-radio-button>
-        </n-radio-group>
-      </div>
+      <h1>{{ t('separate.title') }}</h1>
+      <n-radio-group
+        v-model:value="separationMode"
+        class="mode-switch"
+        :aria-label="t('separate.modelModeLabel')"
+        :disabled="isRunModeLocked"
+        data-guide="separation-modes"
+      >
+        <n-radio-button value="model">{{ t('separate.singleModelMode') }}</n-radio-button>
+        <n-radio-button value="ensemble" data-guide="model-mode">{{ t('separate.ensembleMode') }}</n-radio-button>
+        <n-radio-button value="workflow">{{ t('separate.runModeWorkflow') }}</n-radio-button>
+      </n-radio-group>
+      <n-dropdown v-if="!isConfigCompact" trigger="click" :options="sections" @select="focusSection">
+        <button type="button" class="section-jump" aria-keyshortcuts="F6 Shift+F6"
+          :title="t('separate.sectionHint')" :aria-description="t('separate.sectionHint')">
+          {{ t('separate.jumpSection') }} <kbd>F6</kbd><n-icon :component="ChevronDownOutline" />
+        </button>
+      </n-dropdown>
+      <SeparationQueuePopover v-bind="queuePopover" :text="isConfigCompact" />
     </header>
 
     <div class="console" :class="[`console--${taskPanelState}`, { 'console--busy': isConfigCompact }]">
-      <aside class="console__rail">
-        <section class="rail-card rail-card--input" data-guide="input">
+      <aside ref="railRef" class="console__rail" :style="railStyle">
+        <section class="rail-card rail-card--input" data-guide="input" data-section="inputs">
           <div class="rail-card__head">
-            <span class="rail-card__index">01</span>
             <div class="rail-card__label">
               <strong>{{ t('separate.input') }}</strong>
-              <small>{{ t('separate.candidateCount', { count: inputFiles.length }) }}</small>
+              <small aria-live="polite">{{ task.canUndoInputClear ? t('separate.inputsCleared') : t('separate.candidateCount', { count: inputFiles.length }) }}</small>
             </div>
             <div class="rail-card__actions rail-card__actions--input">
               <label class="input-retention-toggle input-retention-toggle--head">
@@ -2321,15 +2525,20 @@ async function retryFailedBatch() {
                 size="tiny"
                 class="rail-card__clear"
                 :disabled="isRunModeLocked"
-                @click="task.clearInputFiles()"
+                :aria-label="t('separate.clearAll')"
+                @click="task.clearInputsWithUndo()"
               >
-                {{ t('separate.clearAll') }}
+                {{ t('separate.clearInputs') }}
+              </n-button>
+              <n-button v-else-if="task.canUndoInputClear" type="primary" text size="small" class="rail-card__undo"
+                :disabled="isRunModeLocked" @click="task.undoInputClear()">
+                {{ t('common.undo') }}
               </n-button>
             </div>
           </div>
           <div class="rail-card__body">
             <div class="picker-buttons">
-              <button type="button" class="picker-btn" :disabled="inputLocked" @click="handleInputs('files')">
+              <button type="button" class="picker-btn" data-section-entry :disabled="inputLocked" @click="handleInputs('files')">
                 <n-icon :component="MusicalNotesOutline" />
                 <span>{{ t('separate.chooseFiles') }}</span>
               </button>
@@ -2353,7 +2562,10 @@ async function retryFailedBatch() {
                 @update:checked="(value: boolean) => task.setAudioTrackLanguage(item.language, value)"
               />
             </div>
-            <p v-if="usesInputTracks && hasVideoInput && audioTrackSelectionSupported === false" class="track-probe-note">
+            <p v-if="hasVideoInput && !usesInputTracks" class="track-probe-note" role="status">
+              {{ t('separate.videoModeHint') }}
+            </p>
+            <p v-else-if="usesInputTracks && hasVideoInput && audioTrackSelectionSupported === false" class="track-probe-note">
               {{ t('separate.audioTrackSelectionUnavailable') }}
             </p>
 
@@ -2376,12 +2588,21 @@ async function retryFailedBatch() {
           </div>
         </section>
 
-        <section class="rail-card rail-card--output" data-guide="output">
+        <div class="rail-divider" role="separator" tabindex="0" aria-orientation="horizontal"
+          aria-controls="separation-output" :aria-label="t('separate.resizeOutput')"
+          :title="t('separate.resizeOutputHint')" :aria-description="t('separate.resizeOutputHint')"
+          :aria-valuemin="minOutputHeight" :aria-valuemax="maxOutputHeight" :aria-valuenow="outputHeight"
+          v-on="dividerEvents" />
+
+        <section id="separation-output" ref="outputRef" class="rail-card rail-card--output" data-guide="output" data-section="output">
           <div class="rail-card__head">
-            <span class="rail-card__index">02</span>
             <div class="rail-card__label">
               <strong>{{ t('separate.output') }}</strong>
-              <small>{{ t('separate.outputSummaryHint') }}</small>
+              <button v-if="usesInputTracks && availableStemNames.length > 2" type="button" class="stem-count"
+                :disabled="isRunModeLocked" :title="t('separate.chooseStems')" @click="focusOutputStems">
+                {{ t('separate.audioTracksSelected', { count: selectedOutputStemCount, total: availableStemNames.length }) }}
+                <n-icon :component="ChevronDownOutline" />
+              </button>
             </div>
             <n-button text size="tiny" class="rail-card__more" :disabled="isRunModeLocked" @click="showSettingsDrawer = true">
               <template #icon><n-icon :component="SettingsOutline" /></template>
@@ -2392,7 +2613,7 @@ async function retryFailedBatch() {
             <label class="ofield" data-guide="output-location">
               <span class="ofield__label">{{ t('separate.temporaryOutputDir') }}</span>
               <div class="dir-input">
-                <n-input v-model:value="outputDirectoryInput" size="small" :status="outputDirectoryError ? 'error' : undefined" :placeholder="t('separate.outputDefault')" :disabled="isRunModeLocked" clearable />
+                <n-input :input-props="{ 'data-section-entry': '' }" v-model:value="outputDirectoryInput" size="small" :status="outputDirectoryError ? 'error' : undefined" :placeholder="t('separate.outputDefault')" :disabled="isRunModeLocked" clearable />
                 <n-button secondary size="small" class="dir-input__browse" :title="t('separate.chooseOutput')" :disabled="isRunModeLocked" @click="pickTemporaryOutputDir">
                   <template #icon><n-icon :component="FolderOutline" /></template>
                 </n-button>
@@ -2402,12 +2623,12 @@ async function retryFailedBatch() {
 
             <div class="ofield-row" data-guide="output-format">
               <label class="ofield">
-                <span class="ofield__label">{{ runMode === 'workflow' ? t('separate.currentFormat') : t('settings.defaultFormat') }}</span>
+                <span class="ofield__label">{{ t('separate.currentFormat') }}</span>
                 <AppSelect :aria-label="t('settings.defaultFormat')" v-if="runMode === 'model'" v-model:value="settings.defaultFormat" size="small" :options="formatOptions" :disabled="isRunModeLocked" />
-                <div v-else class="ofield__static">{{ formatLabel }}</div>
+                <div v-else class="ofield__static" :title="outputFormats?.join(' / ').toUpperCase()">{{ formatLabel }}</div>
               </label>
               <div class="ofield">
-                <span class="ofield__label">{{ t('separate.saveMode') }}</span>
+                <span class="ofield__label" :title="t('separate.saveMode')">{{ t('separate.saveField') }}</span>
                 <div class="seg" :class="{ 'seg--locked': isRunModeLocked }">
                   <button
                     type="button"
@@ -2429,16 +2650,16 @@ async function retryFailedBatch() {
 
             <div v-if="runMode === 'model'" class="ofield naming-field" data-guide="output-naming">
               <span class="ofield__label">{{ t('separate.namingRule') }}</span>
-              <button type="button" class="naming-summary" :disabled="isRunModeLocked" @click="showNamingModal = true">
+              <button type="button" class="naming-summary" :title="outputSummaryPath" :disabled="isRunModeLocked" @click="showNamingModal = true">
                 <span>{{ outputNamingSummary }}</span>
                 <small>{{ t('separate.namingRuleAction') }}</small>
               </button>
             </div>
 
-            <div v-if="runMode === 'model'" class="ofield ofield--stems" data-guide="output-stems">
+            <div v-if="runMode === 'model'" class="ofield ofield--stems" :class="{ 'ofield--many': !ensembleEnabled && availableStemNames.length > 2 }" data-guide="output-stems">
               <div class="ofield__heading">
                 <span class="ofield__label">{{ t('separate.outputStems') }}</span>
-                <div v-if="!ensembleEnabled && availableStemNames.length > 3" class="stem-selection-actions">
+                <div v-if="!ensembleEnabled && availableStemNames.length > 2" class="stem-selection-actions">
                   <button
                     type="button"
                     :disabled="isRunModeLocked || selectedOutputStemCount === availableStemNames.length"
@@ -2452,7 +2673,11 @@ async function retryFailedBatch() {
                   >{{ t('separate.clearStemSelection') }}</button>
                 </div>
               </div>
-              <div v-if="ensembleEnabled" class="ofield__static">{{ ensembleStem || '—' }}</div>
+              <button v-if="ensembleEnabled" type="button" class="naming-summary" :disabled="isRunModeLocked || !ensembleModels.length"
+                :title="t('separate.ensembleConfigure')" @click="showEnsembleModal = true">
+                <span>{{ ensembleStem.trim() || t(ensembleModels.length ? 'separate.ensembleMissingName' : 'separate.ensemblePendingStem') }}</span>
+                <small v-if="ensembleModels.length">{{ t('separate.namingRuleAction') }}</small>
+              </button>
               <div v-else-if="availableStemNames.length" class="stem-chips">
                 <n-checkbox-group v-model:value="checkedOutputStems" :disabled="isRunModeLocked">
                   <n-checkbox
@@ -2479,7 +2704,6 @@ async function retryFailedBatch() {
                   {{ statusLabel(currentTask.status) }}
                 </span>
                 <div class="stage-hero__top-actions">
-                  <SeparationQueuePopover v-bind="queuePopover" text />
                   <n-button text size="small" :disabled="!currentTask.logs.length" @click="openCurrentLogs">
                     <template #icon><n-icon :component="TerminalOutline" /></template>
                     {{ t('tasks.logs') }}
@@ -2538,45 +2762,40 @@ async function retryFailedBatch() {
 
           <section v-else-if="isTerminalState && currentTask" key="terminal" :class="['stage-view', 'stage-view--terminal', `stage-view--${taskPanelState}`]">
             <div class="stage-hero stage-hero--result">
-              <div class="stage-hero__top">
-                <span class="stage-badge" :class="`stage-badge--${taskPanelState}`">
-                  <n-icon :component="taskPanelState === 'done' ? CheckmarkCircle : (taskPanelState === 'failed' ? CloseOutline : PauseOutline)" />
-                  {{ statusLabel(currentTask.status) }}
-                </span>
-                <div class="stage-hero__top-actions">
-                  <SeparationQueuePopover v-bind="queuePopover" text />
-                  <n-button v-if="taskPanelState !== 'done' && currentTask.logs.length" text size="small" @click="openCurrentLogs">
+              <div v-if="taskPanelState === 'done'" class="completed-summary">
+                <div class="completed-summary__text">
+                  <h2>
+                    <n-icon :component="CheckmarkCircle" />
+                    {{ currentBatchIsMulti ? currentBatchTitle : statusLabel('done') }}
+                    <span v-if="previewTrackCount">· {{ t('separate.stemCount', { count: previewTrackCount }) }}</span>
+                  </h2>
+                  <p v-if="!currentBatchIsMulti" :title="currentTask.input">{{ currentTaskFileName }} · {{ currentTaskDuration }}</p>
+                  <p v-else-if="!previewTrackCount" :title="currentTaskOutputPath">{{ currentTaskOutputSummary }}</p>
+                </div>
+                <n-button size="small" secondary :title="currentTaskOutputPath"
+                  @click="task.revealPath(currentBatchIsMulti ? currentTaskOutputPath : currentTask.outputs[0]?.path || currentTask.output)">
+                  <template #icon><n-icon :component="FolderOutline" /></template>
+                  {{ t('separate.openOutput') }}
+                </n-button>
+              </div>
+              <template v-else>
+                <div class="stage-hero__top">
+                  <h2 class="stage-badge" :class="`stage-badge--${taskPanelState}`">
+                    <n-icon :component="taskPanelState === 'failed' ? CloseOutline : PauseOutline" />
+                    {{ statusLabel(taskPanelState) }}
+                  </h2>
+                  <n-button v-if="currentTask.logs.length" text size="small" @click="openCurrentLogs">
                     <template #icon><n-icon :component="TerminalOutline" /></template>
                     {{ t('tasks.logs') }}
                   </n-button>
                 </div>
-              </div>
-              <div class="stage-hero__title">
-                <h2>{{ currentBatchIsMulti ? currentBatchTitle : statusLabel(currentTask.status) }}</h2>
-                <p>
-                  {{ currentBatchLine }}
-                  <template v-if="taskPanelState === 'done' && !currentBatchIsMulti"> · {{ currentTask.outputs.length }} {{ t('separate.previewStemUnit') }} · {{ currentTaskDuration }}</template>
-                </p>
-              </div>
-              <div v-if="taskPanelState === 'done'" class="result-path" :title="currentTaskOutputPath">
-                <n-icon :component="FolderOutline" />
-                <code>{{ currentBatchOutputSummary }}</code>
-                <n-button
-                  size="small"
-                  quaternary
-                  :title="t('separate.openOutput')"
-                  @click.stop="task.revealPath(currentTask.outputs[0]?.path || currentTask.output)"
-                >
-                  <template #icon><n-icon :component="OpenOutline" /></template>
-                  {{ t('common.open') }}
-                </n-button>
-              </div>
-              <div v-else-if="taskSubMessage(currentTask)" class="result-note">{{ taskSubMessage(currentTask) }}</div>
+                <div class="stage-hero__title"><p>{{ currentBatchLine }}</p></div>
+                <div v-if="terminalMessage" class="result-note">{{ terminalMessage }}</div>
+              </template>
               <TaskRecoveryActions v-if="taskPanelState === 'failed'" :tasks="failedBatchTasks" @select-input="beginNextSeparation" />
               <section v-if="taskPanelState === 'done' && previewTrackCount" class="result-preview-panel">
                 <div class="result-preview-panel__head">
                   <strong>{{ t('separate.previewTitle') }}</strong>
-                  <span>{{ previewTrackCount }} {{ t('separate.previewStemUnit') }}</span>
                   <n-pagination
                     v-if="previewFiles.length > PREVIEW_PAGE_SIZE"
                     v-model:page="previewPage"
@@ -2590,7 +2809,7 @@ async function retryFailedBatch() {
                   <div v-for="group in playableOutputGroups" :key="group.taskId" class="preview-output-group">
                     <div v-if="currentBatchIsMulti" class="preview-output-group__head">
                       <strong :title="group.input">{{ getFileName(group.input) }}</strong>
-                      <span>{{ group.outputs.length }} {{ t('separate.previewStemUnit') }}</span>
+                      <span>{{ t('separate.stemCount', { count: group.outputs.length }) }}</span>
                     </div>
                     <div class="preview-track-list">
                       <div v-for="output in group.outputs" :key="`${group.taskId}:${output.path}`" class="preview-track">
@@ -2670,28 +2889,45 @@ async function retryFailedBatch() {
             </div>
           </section>
 
-          <section v-else key="ready" class="stage-view stage-view--ready">
+          <section v-else key="ready" class="stage-view stage-view--ready" data-section="target" tabindex="-1">
             <div class="stage-head">
               <div class="stage-head__label">
-                <n-icon :component="runMode === 'workflow' ? GitNetworkOutline : CubeOutline" />
-                <div>
-                  <h2 ref="modelPaneHeading" tabindex="-1" data-model-list-fallback>{{ t('separate.runTarget') }}</h2>
-                  <p>{{ runMode === 'workflow' ? t('separate.workflowPanelHint') : t('separate.modelPanelHint') }}</p>
-                </div>
-              </div>
-              <div class="stage-head__controls">
-                <n-radio-group
-                  v-if="runMode === 'model'"
-                  v-model:value="ensembleEnabled"
-                  :disabled="isRunModeLocked"
-                  class="mode-switch mode-switch--compact"
-                  :aria-label="t('separate.modelModeLabel')"
-                  data-guide="model-mode"
+                <h2 ref="modelPaneHeading" tabindex="-1" data-model-list-fallback>{{ t(runMode === 'workflow' ? 'separate.chooseWorkflow' : 'separate.runTarget') }}</h2>
+                <p v-if="runMode === 'workflow'">{{ t('separate.workflowPanelHint') }}</p>
+                <p v-else-if="modelPanelHasModels">{{ t('separate.modelPageSummary', { total: filteredDownloadedModels.length }) }}</p>
+                <button
+                  v-if="selectedModelHidden"
+                  class="model-locate"
+                  type="button"
+                  :title="t('separate.locateSelectedModel', { name: selectedModelName })"
+                  :aria-label="t('separate.locateSelectedModel', { name: selectedModelName })"
+                  @click="locateModel(selectedModelName)"
                 >
-                  <n-radio-button :value="false">{{ t('separate.singleModelMode') }}</n-radio-button>
-                  <n-radio-button :value="true">{{ t('separate.ensembleMode') }}</n-radio-button>
-                </n-radio-group>
-                <SeparationQueuePopover v-bind="queuePopover" />
+                  <n-icon :component="LocateOutline" />
+                  <span>{{ t('separate.selectedModel', { name: selectedModelName }) }}</span>
+                </button>
+              </div>
+              <div v-if="runMode === 'model' && modelPanelHasModels" class="view-toggle" role="group" :aria-label="t('models.viewMode')">
+                <button
+                  type="button"
+                  class="view-toggle__button"
+                  :class="{ 'view-toggle__button--active': modelListViewMode === 'list' }"
+                  :aria-pressed="modelListViewMode === 'list'"
+                  :title="t('models.viewList')"
+                  @click="modelListViewMode = 'list'"
+                >
+                  <n-icon :component="ListOutline" />
+                </button>
+                <button
+                  type="button"
+                  class="view-toggle__button"
+                  :class="{ 'view-toggle__button--active': modelListViewMode === 'card' }"
+                  :aria-pressed="modelListViewMode === 'card'"
+                  :title="t('models.viewCard')"
+                  @click="modelListViewMode = 'card'"
+                >
+                  <n-icon :component="GridOutline" />
+                </button>
               </div>
             </div>
 
@@ -2701,8 +2937,9 @@ async function retryFailedBatch() {
                   <div class="target-toolbar" data-guide="separation-models">
                     <n-input
                       ref="modelSearchInput"
-                      :input-props="{ 'aria-label': t('separate.modelSearchPlaceholder') }"
-                      v-model:value="modelSearch"
+                      :input-props="{ 'aria-label': t('separate.modelSearchPlaceholder'), 'data-section-entry': '' }"
+                      v-model:value="modelFilters.search"
+                      @update:value="modelFilters.page = 1"
                       clearable
                       :placeholder="t('separate.modelSearchPlaceholder')"
                     >
@@ -2710,7 +2947,8 @@ async function retryFailedBatch() {
                     </n-input>
                     <ModelCategorySelect
                       class="target-toolbar__filter"
-                      v-model:value="modelCategoryFilter"
+                      v-model:value="modelFilters.category"
+                      @update:value="modelFilters.page = 1"
                       :options="modelCategoryOptions"
                     />
                     <AppSelect
@@ -2719,33 +2957,20 @@ async function retryFailedBatch() {
                       :options="modelSortOptions"
                       :aria-label="t('separate.modelSortLabel')"
                     />
-                    <div class="view-toggle target-toolbar__view" role="group" :aria-label="t('models.viewMode')">
-                      <button
-                        type="button"
-                        class="view-toggle__button"
-                        :class="{ 'view-toggle__button--active': modelListViewMode === 'list' }"
-                        :aria-pressed="modelListViewMode === 'list'"
-                        :title="t('models.viewList')"
-                        @click="modelListViewMode = 'list'"
-                      >
-                        <n-icon :component="ListOutline" />
-                      </button>
-                      <button
-                        type="button"
-                        class="view-toggle__button"
-                        :class="{ 'view-toggle__button--active': modelListViewMode === 'card' }"
-                        :aria-pressed="modelListViewMode === 'card'"
-                        :title="t('models.viewCard')"
-                        @click="modelListViewMode = 'card'"
-                      >
-                        <n-icon :component="GridOutline" />
-                      </button>
-                    </div>
                   </div>
                   <div v-if="ensembleEnabled" class="ensemble-summary-bar">
                     <div class="ensemble-summary-bar__info">
-                      <strong>{{ t('separate.ensembleMode') }}</strong>
-                      <span>{{ ensembleModels.length ? t('separate.ensembleSelectedCount', { count: ensembleModels.length }) : t('separate.ensembleNeedModels') }}</span>
+                      <button
+                        class="ensemble-review"
+                        type="button"
+                        :disabled="!ensembleModels.length"
+                        :aria-pressed="Boolean(reviewFilters)"
+                        @click="reviewFilters = reviewFilters ? null : { search: '', category: '', page: 1 }"
+                      >
+                        <strong>{{ t('separate.ensembleSelectedCount', { count: ensembleModels.length }) }}</strong>
+                        <span v-if="ensembleModels.length">{{ t(reviewFilters ? 'separate.backToModels' : 'separate.onlySelectedModels') }}</span>
+                      </button>
+                      <span v-if="ensembleModels.length">{{ t('separate.ensembleType') }} · {{ ensembleType }}</span>
                     </div>
                     <n-button size="small" secondary :disabled="!ensembleModels.length" @click="showEnsembleModal = true">
                       <template #icon><n-icon :component="SettingsOutline" /></template>
@@ -2767,20 +2992,43 @@ async function retryFailedBatch() {
                       type="button"
                       role="option"
                       :tabindex="modelTabStop === item.name ? 0 : -1"
-                      @focus="focusedModelName = item.name"
+                      @focus="onModelFocus($event, item.name)"
+                      @blur="keyboardModelHint = ''"
+                      @keydown.esc="keyboardModelHint = ''"
+                      @pointerdown="keyboardModelHint = ''"
                       @keydown="onModelOptionKeydown($event, modelIndex)"
-                      :aria-selected="ensembleEnabled ? ensembleModels.includes(item.name) : selectedModelName === item.name"
+                      :aria-selected="selectedModelNames.has(item.name)"
                       class="target-row"
-                      :class="{ 'target-row--active': ensembleEnabled ? ensembleModels.includes(item.name) : selectedModelName === item.name }"
+                      :title="`${item.name}\n${categoryLabel(item)} · ${modelMetaLine(item)}`"
+                      :aria-label="[item.name, categoryLabel(item), modelMetaLine(item), modelNote(item.name)].filter(Boolean).join(' · ')"
+                      :aria-description="modelsWithoutStems.includes(item.name) ? t('separate.noAvailableStems') : undefined"
+                      :class="{ 'target-row--active': selectedModelNames.has(item.name) }"
                       @click="handleSelectModel(item)"
                       @contextmenu.stop.prevent="openSeparateContextMenu($event, 'model', item)"
                     >
-                      <span class="target-row__radio"></span>
+                      <span v-if="ensembleEnabled" class="target-row__check" aria-hidden="true">
+                        <n-icon v-if="selectedModelNames.has(item.name)" :component="Checkmark" />
+                      </span>
+                      <span v-else class="target-row__radio"></span>
+                      <n-popover
+                        v-if="modelListViewMode === 'card' && keyboardModelHint === item.name"
+                        trigger="manual" :show="true" :animated="false" placement="bottom-start"
+                        style="max-width: min(440px, 85vw); overflow-wrap: anywhere; pointer-events: none"
+                      >
+                        <template #trigger><span class="model-hint-anchor" aria-hidden="true"></span></template>
+                        <strong>{{ item.name }}</strong>
+                        <div>{{ modelTargetSummary(item, true) }}</div>
+                      </n-popover>
                       <span class="target-row__body">
-                        <span class="target-row__name" :title="item.name">{{ item.name }}</span>
+                        <span class="target-row__name">
+                          <span v-for="(part, i) in modelNameParts(item.name)" :key="i">{{ part }}</span>
+                        </span>
                         <span class="target-row__meta">
-                          <span class="target-row__tag" :title="categoryLabel(item)">{{ categoryLeafLabel(item) }}</span>
-                          <span class="target-row__desc" :title="modelMetaLine(item)">{{ modelMetaLine(item) }}</span>
+                          <span v-if="modelsWithoutStems.includes(item.name)" class="target-row__tag target-row__tag--missing">
+                            {{ t('separate.noAvailableStems') }}
+                          </span>
+                          <span v-else class="target-row__tag">{{ categoryLeafLabel(item) }}</span>
+                          <span class="target-row__desc">{{ modelListViewMode === 'list' ? modelTargetSummary(item) : modelArchitectureLabel(item) }}</span>
                           <span v-if="modelListViewMode === 'list'" class="target-row__usage">{{ t('models.useCountValue', { count: modelUseCount(item.name) }) }}</span>
                         </span>
                         <!-- Shown because it is searchable: matching on text the user cannot see
@@ -2797,11 +3045,10 @@ async function retryFailedBatch() {
                     <div class="stage-empty__glyph"><n-icon :component="SearchOutline" /></div>
                     <strong>{{ t('separate.modelSearchEmpty') }}</strong>
                   </div>
-                  <div v-if="filteredDownloadedModels.length" class="model-pagination">
-                    <span>{{ t('separate.modelPageSummary', { total: filteredDownloadedModels.length }) }}</span>
+                  <div v-if="filteredDownloadedModels.length > modelPageSize" class="model-pagination">
                     <n-pagination
-                      v-if="filteredDownloadedModels.length > modelPageSize"
-                      v-model:page="modelPage"
+                      :page-slot="5"
+                      v-model:page="modelFilters.page"
                       v-model:page-size="modelPageSize"
                       :item-count="filteredDownloadedModels.length"
                       :page-sizes="modelPageSizeOptions"
@@ -2828,6 +3075,7 @@ async function retryFailedBatch() {
                 <div class="target-toolbar target-toolbar--single">
                   <n-input
                     v-model:value="workflowSearch"
+                    :input-props="{ 'aria-label': t('separate.workflowSearchPlaceholder'), 'data-section-entry': '' }"
                     clearable
                     :placeholder="t('separate.workflowSearchPlaceholder')"
                   >
@@ -2838,26 +3086,26 @@ async function retryFailedBatch() {
                   <div v-for="item in filteredWorkflows" :key="item.id" class="workflow-target-item" role="listitem">
                   <button
                     type="button"
-                    :aria-pressed="selectedWorkflowId === item.id"
-                    :aria-label="item.name"
-                    :aria-disabled="Boolean(workflowIssue(item))"
+                    :aria-pressed="requiresWorkbench(item) ? undefined : selectedWorkflowId === item.id"
+                    :aria-label="requiresWorkbench(item) ? `${item.name} · ${t('separate.openWorkflowPage')}` : item.name"
+                    :aria-disabled="Boolean(workflowIssue(item)) && !requiresWorkbench(item)"
                     :title="workflowIssue(item) || item.name"
                     class="target-row workflow-target"
                     :class="{
-                      'target-row--active': selectedWorkflowId === item.id,
+                      'target-row--active': selectedWorkflowId === item.id && !workflowIssue(item),
                       'target-row--unavailable': Boolean(workflowIssue(item)),
-                      'workflow-target--restricted': Boolean(getSeparateWorkflowInputIssue(item.definition)) && !getWorkflowDefinitionIssue(item.definition, workflowNodes.saveNodeTypes),
+                      'workflow-target--restricted': requiresWorkbench(item),
                     }"
                     @click="selectRunnableWorkflow(item)"
                     @contextmenu.stop.prevent="openSeparateContextMenu($event, 'workflow', item)"
                   >
-                    <span class="target-row__radio"></span>
+                    <n-icon v-if="requiresWorkbench(item)" :component="OpenOutline" />
+                    <span v-else class="target-row__radio"></span>
                     <span class="target-row__body">
                       <span class="target-row__heading">
                         <span class="target-row__name" :title="item.name">{{ item.name }}</span>
                         <span v-if="workflowIssue(item)" class="target-row__unavailable">
-                          {{ t(getSeparateWorkflowInputIssue(item.definition) && !getWorkflowDefinitionIssue(item.definition, workflowNodes.saveNodeTypes)
-                            ? 'separate.workflowPageRequired' : 'separate.workflowUnavailable') }}
+                          {{ t(requiresWorkbench(item) ? 'separate.workflowPageRequired' : 'separate.workflowUnavailable') }}
                         </span>
                       </span>
                       <span class="target-row__meta">
@@ -2886,22 +3134,24 @@ async function retryFailedBatch() {
               </div>
             </transition>
 
-            <footer class="launch-bar" :class="`launch-bar--${canStart ? 'ready' : 'idle'}`">
+            <footer class="launch-bar" :class="`launch-bar--${launchTone}`" data-section="submit" tabindex="-1">
               <div class="launch-bar__status">
-                <span class="launch-bar__glyph"><n-icon :component="canStart ? CheckmarkCircle : InformationCircleOutline" /></span>
-                <div class="launch-bar__text">
-                  <strong>{{ startStatusText }}</strong>
-                  <span v-if="canStart || outputDirectoryError" :title="outputSummaryPath">{{ outputSummaryPath }}</span>
+                <span class="launch-bar__glyph"><n-icon :component="launchTone === 'ready' ? CheckmarkCircle : InformationCircleOutline" /></span>
+                <div class="launch-bar__text" role="status">
+                  <strong :title="launch.hint">{{ launch.hint }}</strong>
+                  <span v-if="willRetryTracks">{{ t('separate.trackRetryHint') }}</span>
+                  <span v-else-if="launch.action === 'start' || launch.action === 'output'" :title="outputSummaryPath">{{ outputLocation }}</span>
                 </div>
               </div>
               <div class="launch-bar__actions">
-                <n-button quaternary class="launch-bar__reveal" :title="t('separate.openOutput')" @click="task.revealPath(currentTask?.outputs[0]?.path || normalizedOutputDir)">
+                <n-button quaternary class="launch-bar__reveal" :aria-label="t('separate.openOutput')" :title="t('separate.openOutput')" @click="task.revealPath(currentTask?.outputs[0]?.path || normalizedOutputDir)">
                   <template #icon><n-icon :component="OpenOutline" /></template>
                   {{ t('separate.openOutput') }}
                 </n-button>
-                <n-button type="primary" size="large" class="launch-bar__go" data-guide="start-separation" :loading="submittingJob" :disabled="!canStart" @click="start">
-                  <template #icon><n-icon :component="PlayOutline" /></template>
-                  {{ t('separate.startTask') }}
+                <n-button type="primary" size="large" class="launch-bar__go" data-section-entry data-guide="start-separation"
+                  :data-action="launch.action" :loading="submittingJob" :disabled="inputLocked || launch.action === 'wait'" @click="handleLaunch">
+                  <template #icon><n-icon :component="launchIcon" /></template>
+                  {{ launch.label }}
                 </n-button>
               </div>
             </footer>
@@ -3102,10 +3352,10 @@ async function retryFailedBatch() {
           <section class="settings-output">
             <div class="settings-subhead">
               <h3>{{ runMode === 'model' ? t('parameterEditor.runtimeGroup') : `${t('separate.audioQualityTitle')} · ${formatLabel}` }}</h3>
-              <span v-if="runMode === 'workflow'">{{ t(effectiveFormat !== 'm4a'
-                ? 'separate.workflowAudioQualityHint' : 'separate.audioQualityEditable') }}</span>
+              <span v-if="runMode === 'workflow'">{{ t(hasM4aOutput
+                ? 'separate.audioQualityEditable' : 'separate.workflowAudioQualityHint') }}</span>
             </div>
-            <div v-if="runMode === 'model' || effectiveFormat === 'm4a'" class="settings-list">
+            <div v-if="runMode === 'model' || hasM4aOutput" class="settings-list">
               <div v-if="runMode === 'model' && effectiveFormat === 'wav'" class="settings-row field-block" data-parameter-guide="wavBitDepth" :class="{ 'parameter-guide-target--active': guidedParameter?.id === 'wavBitDepth' }">
                 <label for="separate-wav-bit-depth">{{ t('audio.wavBitDepth') }}</label>
                 <AppSelect id="separate-wav-bit-depth" v-model:value="audioDraft.wavBitDepth" size="small" :label="t('audio.wavBitDepth')" :options="wavBitDepthOptions" :disabled="applyingParameters" />
@@ -3118,11 +3368,11 @@ async function retryFailedBatch() {
                 <label for="separate-mp3-bit-rate">{{ t('audio.mp3BitRate') }}</label>
                 <AppSelect id="separate-mp3-bit-rate" v-model:value="audioDraft.mp3BitRate" size="small" :label="t('audio.mp3BitRate')" :options="mp3BitRateOptions" :disabled="applyingParameters" />
               </div>
-              <div v-if="effectiveFormat === 'm4a'" class="settings-row field-block" data-parameter-guide="m4aBitRate" :class="{ 'parameter-guide-target--active': guidedParameter?.id === 'm4aBitRate' }">
+              <div v-if="hasM4aOutput" class="settings-row field-block" data-parameter-guide="m4aBitRate" :class="{ 'parameter-guide-target--active': guidedParameter?.id === 'm4aBitRate' }">
                 <label for="separate-m4a-bit-rate">{{ t('audio.m4aBitRate') }}</label>
                 <AppSelect id="separate-m4a-bit-rate" v-model:value="audioDraft.m4aBitRate" size="small" :label="t('audio.m4aBitRate')" :options="bitRateOptions" :disabled="applyingParameters" />
               </div>
-              <div v-if="effectiveFormat === 'm4a'" class="settings-row field-block" data-parameter-guide="m4aCodec" :class="{ 'parameter-guide-target--active': guidedParameter?.id === 'm4aCodec' }">
+              <div v-if="hasM4aOutput" class="settings-row field-block" data-parameter-guide="m4aCodec" :class="{ 'parameter-guide-target--active': guidedParameter?.id === 'm4aCodec' }">
                 <label for="separate-m4a-codec">{{ t('audio.m4aCodec') }}</label>
                 <AppSelect id="separate-m4a-codec" v-model:value="audioDraft.m4aCodec" size="small" :label="t('audio.m4aCodec')" :options="m4aCodecOptions" :disabled="applyingParameters" />
               </div>
@@ -3310,56 +3560,42 @@ async function retryFailedBatch() {
   min-height: 0;
   display: flex;
   flex-direction: column;
-  gap: 16px;
+  gap: 12px;
 }
 
 .console-topbar {
-  flex: 0 0 auto;
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  gap: 20px;
+  flex-wrap: wrap;
+  gap: 8px 20px;
 }
 
-.console-topbar__brand {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  min-width: 0;
-}
-
-.console-topbar__brand :deep(.app-brand-mark) {
-  transform-origin: center center;
-}
-
-.console-topbar__title {
-  display: grid;
-  gap: 1px;
-  min-width: 0;
-}
-
-.console-topbar__title h1 {
+.console-topbar h1 {
   margin: 0;
   font-size: 19px;
   font-weight: 600;
-  letter-spacing: -0.03em;
-  line-height: 1.15;
+  letter-spacing: -0.02em;
+  line-height: 1.2;
 }
 
-.console-topbar__title span {
-  font-size: 12px;
-  color: var(--on-surface-muted);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.console-topbar__controls {
-  display: flex;
+.console-topbar .mode-switch { margin-right: auto; }
+.section-jump {
+  display: inline-flex;
   align-items: center;
-  gap: 14px;
-  min-width: 0;
+  gap: 6px;
+  padding: 5px 7px;
+  background: transparent;
+  color: var(--on-surface-muted);
+  border: 0;
+  border-radius: 7px;
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
 }
+.section-jump:hover, .section-jump:focus-visible { background: var(--surface-2); color: var(--on-surface); }
+.section-jump kbd { border: 1px solid var(--outline-strong); padding: 0 4px; border-radius: 4px; font: inherit; }
+.section-jump .n-icon { font-size: 12px; }
+
 
 /* segmented mode switch */
 .mode-switch {
@@ -3382,8 +3618,6 @@ async function retryFailedBatch() {
   transition: color 160ms ease, background 200ms ease, box-shadow 200ms ease;
 }
 
-.mode-switch--compact { border-radius: 10px; }
-.mode-switch--compact :deep(.n-radio-button) { height: 26px; line-height: 26px; padding: 0 12px; border-radius: 7px; font-size: 12px; }
 .mode-switch :deep(.n-radio-group__splitor) { display: none; }
 .mode-switch :deep(.n-radio-button__state-border) { display: none; }
 
@@ -3408,11 +3642,29 @@ async function retryFailedBatch() {
 }
 
 .console__rail {
+  min-width: 0;
   min-height: 0;
   display: grid;
-  grid-template-rows: minmax(0, 1fr) auto;
-  gap: 12px;
+  grid-template-rows: minmax(0, 1fr) var(--divider-height) var(--output-height, auto);
 }
+
+.rail-divider {
+  display: grid;
+  place-items: center;
+  cursor: row-resize;
+  touch-action: none;
+  user-select: none;
+  border-radius: 6px;
+}
+.rail-divider::after {
+  content: '';
+  width: 40px;
+  height: 4px;
+  border-radius: 2px;
+  background: var(--outline-strong);
+}
+.rail-divider:is(:hover, :focus-visible, :active)::after { background: var(--primary); }
+.rail-divider:focus-visible { outline: 2px solid var(--primary); }
 
 .console__stage {
   min-height: 0;
@@ -3426,9 +3678,10 @@ async function retryFailedBatch() {
   min-height: 0;
   display: grid;
   grid-template-rows: auto minmax(0, 1fr);
-  gap: 14px;
-  padding: 17px 18px;
-  border-radius: 18px;
+  gap: 12px;
+  min-width: 0;
+  padding: 15px 16px;
+  border-radius: 15px;
   background: color-mix(in srgb, var(--surface-1) 78%, transparent);
   box-shadow:
     inset 0 0 0 1px color-mix(in srgb, var(--outline) 80%, transparent),
@@ -3437,40 +3690,21 @@ async function retryFailedBatch() {
 }
 
 .rail-card--output {
-  grid-template-rows: auto auto;
+  min-height: var(--output-min);
+  max-height: var(--output-max);
 }
 
-.rail-card__head {
+.rail-card__head, .rail-card__label {
   display: flex;
+  min-width: 0;
   align-items: center;
-  gap: 11px;
-  min-width: 0;
+  gap: 10px;
 }
-
-.rail-card__index {
-  flex: 0 0 auto;
-  width: 28px;
-  height: 28px;
-  display: grid;
-  place-items: center;
-  border-radius: 9px;
-  font-size: 11px;
-  font-weight: 600;
-  font-variant-numeric: tabular-nums;
-  color: var(--primary-strong);
-  background: var(--primary-soft);
-  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--primary-border) 40%, transparent);
-}
-
-.rail-card__label {
-  min-width: 0;
-  flex: 1;
-  display: grid;
-  gap: 1px;
-}
+.rail-card__label { flex: 1; }
 
 .rail-card__label strong {
-  font-size: 13.5px;
+  flex: none;
+  font-size: 15px;
   font-weight: 600;
   letter-spacing: -0.01em;
   overflow: hidden;
@@ -3479,7 +3713,7 @@ async function retryFailedBatch() {
 }
 
 .rail-card__label small {
-  font-size: 11px;
+  font-size: 12px;
   color: var(--on-surface-muted);
   overflow: hidden;
   text-overflow: ellipsis;
@@ -3501,21 +3735,17 @@ async function retryFailedBatch() {
   justify-content: flex-end;
 }
 
-.rail-card__clear {
-  color: var(--danger);
-  font-size: 11px;
-}
-
-.rail-card__more {
+.rail-card__clear, .rail-card__more {
   color: var(--on-surface-muted);
-  font-size: 11px;
+  font-size: 12px;
 }
-
+.rail-card__clear:hover { color: var(--danger); }
 .rail-card__body {
   min-height: 0;
+  min-width: 0;
   display: flex;
   flex-direction: column;
-  gap: 12px;
+  gap: 10px;
 }
 
 /* pick buttons */
@@ -3609,6 +3839,8 @@ async function retryFailedBatch() {
 
 .track-batch {
   display: flex;
+  max-height: 58px;
+  overflow: auto;
   flex-wrap: wrap;
   align-items: center;
   gap: 4px 12px;
@@ -3656,15 +3888,29 @@ button.dropzone__empty {
 .dropzone__empty strong { font-size: 13px; color: color-mix(in srgb, var(--on-surface) 72%, var(--on-surface-muted)); font-weight: 500; max-width: 240px; }
 
 /* output fields */
-.rail-card__body--output { gap: 14px; }
-
-.ofield { display: grid; gap: 7px; min-width: 0; }
-
+.rail-card__body--output {
+  gap: 9px;
+  overflow-y: auto;
+  scrollbar-width: thin;
+  overscroll-behavior: contain;
+}
+.rail-card__body--output > * { flex: none; }
+.ofield {
+  display: grid;
+  grid-template-columns: 60px minmax(0, 1fr);
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
 .ofield__label {
-  font-size: 11px;
+  font-size: 12px;
   color: var(--on-surface-muted);
   font-weight: 500;
+  line-height: 1.25;
 }
+.ofield--many { grid-template-columns: minmax(0, 1fr); }
+.ofield-row .ofield:last-child { grid-template-columns: max-content minmax(0, 1fr); }
+.ofield .output-directory-error { grid-column: 1 / -1; margin-top: 0; }
 
 .ofield__heading {
   display: flex;
@@ -3673,6 +3919,22 @@ button.dropzone__empty {
   justify-content: space-between;
   gap: 10px;
 }
+
+.stem-count {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 2px;
+  border: 0;
+  background: transparent;
+  font: inherit;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  color: var(--primary-strong);
+  white-space: nowrap;
+  cursor: pointer;
+}
+.stem-count:disabled { color: var(--on-surface-muted); cursor: default; }
 
 .stem-selection-actions {
   display: inline-flex;
@@ -3718,9 +3980,9 @@ button.dropzone__empty {
 
 .ofield-row {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.1fr);
   gap: 10px;
-  align-items: start;
+  align-items: center;
 }
 
 .dir-input {
@@ -3802,9 +4064,10 @@ button.dropzone__empty {
 }
 
 .ofield--stems .stem-chips {
+  min-width: 0;
   max-height: 108px;
   overflow-y: auto;
-  padding: 2px 4px 2px 0;
+  padding: 0;
   overscroll-behavior: contain;
   scrollbar-gutter: stable;
   scrollbar-width: thin;
@@ -3846,6 +4109,8 @@ button.dropzone__empty {
 }
 
 .stem-chips :deep(.n-checkbox) {
+  max-width: 100%;
+  overflow-wrap: anywhere;
   min-height: 28px;
   align-items: center;
   padding: 4px 10px 4px 8px;
@@ -3909,6 +4174,12 @@ button.dropzone__empty {
   background: color-mix(in srgb, var(--surface-2) 60%, transparent);
   box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--outline) 80%, transparent);
 }
+.launch-bar--review .launch-bar__glyph {
+  color: var(--warning);
+  background: color-mix(in srgb, var(--warning) 12%, var(--surface-2));
+  box-shadow: none;
+}
+.launch-bar--review .launch-bar__text span { color: var(--danger); }
 
 .launch-bar__text {
   min-width: 0;
@@ -3917,19 +4188,22 @@ button.dropzone__empty {
 }
 
 .launch-bar__text strong {
-  font-size: 13px;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  font-size: 14px;
   font-weight: 600;
   overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  overflow-wrap: anywhere;
 }
 .launch-bar--idle .launch-bar__text strong { color: var(--on-surface-muted); }
 
 .launch-bar__text span {
-  font-size: 11px;
+  font-size: 12px;
   color: var(--on-surface-muted);
-  overflow-wrap: anywhere;
-  white-space: normal;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   font-variant-numeric: tabular-nums;
 }
 
@@ -3967,6 +4241,8 @@ button.dropzone__empty {
     inset 0 1px 0 rgba(255,255,255,0.03),
     var(--shadow-panel);
 }
+
+.stage-view--ready { gap: 12px; padding: 15px 16px; border-radius: 15px; }
 
 .stage-view--running {
   box-shadow:
@@ -4009,20 +4285,8 @@ button.dropzone__empty {
   min-width: 0;
 }
 
-.stage-head__label > .n-icon {
-  flex: 0 0 auto;
-  width: 38px;
-  height: 38px;
-  display: grid;
-  place-items: center;
-  border-radius: 12px;
-  font-size: 19px;
-  color: var(--primary-strong);
-  background: color-mix(in srgb, var(--primary-soft) 40%, var(--surface-2));
-  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--primary-border) 34%, transparent);
-}
-
 .stage-head__label h2 {
+  flex: none;
   margin: 0;
   font-size: 16px;
   font-weight: 600;
@@ -4030,11 +4294,42 @@ button.dropzone__empty {
 }
 
 .stage-head__label p {
-  margin: 2px 0 0;
+  margin: 0;
   font-size: 12px;
   color: var(--on-surface-muted);
   line-height: 1.4;
 }
+.stage-head__label p:has(+ .model-locate) { flex: none; }
+
+.model-locate,
+.ensemble-review {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--primary-strong);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+.model-locate span {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.model-locate:hover span,
+.ensemble-review:hover span { text-decoration: underline; }
+.ensemble-review {
+  justify-self: start;
+  flex-wrap: wrap;
+  gap: 2px 10px;
+  min-height: 24px;
+}
+.ensemble-review strong { color: var(--on-surface); }
+.ensemble-review:disabled { cursor: default; }
 
 .target-pane {
   flex: 1 1 auto;
@@ -4116,42 +4411,31 @@ button.dropzone__empty {
 .target-toolbar {
   flex: 0 0 auto;
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 170px 170px auto;
+  grid-template-columns: minmax(0, 1fr) minmax(110px, 21%) minmax(118px, 22%);
   align-items: center;
   gap: 10px;
 }
 .target-toolbar--single { grid-template-columns: minmax(0, 1fr); }
 .target-toolbar__filter,
 .target-toolbar__sort { min-width: 0; }
-.target-toolbar__view { justify-self: end; }
 
+.target-pane--ensemble { gap: 10px; }
 .ensemble-summary-bar {
   display: grid;
   grid-template-columns: minmax(0, 1fr) auto;
   align-items: center;
   gap: 12px;
-  padding: 7px 10px;
-  border: 1px solid var(--outline);
-  border-radius: 7px;
-  background: var(--surface-2);
 }
-.ensemble-summary-bar__info { display: grid; gap: 2px; min-width: 0; }
-.ensemble-summary-bar__info strong { font-size: 12px; }
-.ensemble-summary-bar__info span,
+.ensemble-summary-bar__info { display: flex; align-items: center; flex-wrap: wrap; gap: 2px 16px; min-width: 0; }
+.ensemble-summary-bar__info > span,
 .ensemble-weights > span { color: var(--on-surface-muted); font-size: 12px; }
 .model-pagination {
   display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  min-height: 38px;
-  margin-top: 4px;
-  padding: 10px 4px 2px;
-  border-top: 1px solid color-mix(in srgb, var(--outline) 72%, transparent);
-  color: var(--on-surface-muted);
-  font-size: 11px;
+  justify-content: flex-end;
+  flex: none;
+  overflow-x: auto;
 }
-.model-pagination :deep(.n-pagination) { flex: 0 0 auto; }
+.model-pagination :deep(.n-pagination) { margin-left: auto; }
 .ensemble-config__fields { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 10px; }
 .ensemble-config__fields label { display: grid; gap: 5px; }
 .ensemble-config__fields label > span { color: var(--on-surface-muted); font-size: 12px; }
@@ -4229,7 +4513,7 @@ button.dropzone__empty {
 }
 .target-list--list {
   grid-template-columns: minmax(0, 1fr);
-  gap: 5px;
+  gap: 3px;
 }
 
 .target-list {
@@ -4310,22 +4594,36 @@ button.dropzone__empty {
 .workflow-target { height: 68px; min-width: 0; }
 .workflow-target--restricted,
 .workflow-target--restricted:hover {
+  cursor: pointer;
   opacity: 1;
   box-shadow: inset 0 0 0 1px var(--outline);
 }
+.workflow-target--restricted:hover { box-shadow: inset 0 0 0 1px var(--primary-border); }
 .workflow-target--restricted .target-row__unavailable {
-  color: var(--on-surface-muted);
-  background: var(--surface-2);
+  color: var(--primary-strong);
+  background: var(--primary-soft);
 }
 .workflow-target--restricted .target-row__issue { color: var(--on-surface-muted); }
 
-.target-row__radio {
+.target-row__radio,
+.target-row__check {
   flex: 0 0 auto;
   width: 16px;
   height: 16px;
   border-radius: 50%;
   box-shadow: inset 0 0 0 1.5px color-mix(in srgb, var(--on-surface-muted) 60%, transparent);
   transition: box-shadow 150ms ease, background 150ms ease;
+}
+.target-row__check {
+  display: grid;
+  place-items: center;
+  border-radius: 4px;
+  font-size: 14px;
+}
+.target-row--active .target-row__check {
+  background: var(--primary);
+  color: var(--surface-1);
+  box-shadow: none;
 }
 .target-row--active .target-row__radio {
   background: var(--primary);
@@ -4383,13 +4681,13 @@ button.dropzone__empty {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  padding: 2px 9px;
-  border-radius: 999px;
-  font-size: 10px;
-  color: color-mix(in srgb, var(--primary-strong) 74%, var(--on-surface-muted));
-  background: color-mix(in srgb, var(--primary-soft) 26%, var(--surface-2));
-  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--primary-border) 26%, transparent);
+  padding: 2px 7px;
+  border-radius: 7px;
+  font-size: 12px;
+  color: var(--on-surface-muted);
+  background: var(--surface-2);
 }
+.target-row--active .target-row__tag { color: var(--primary-strong); background: var(--primary-soft); }
 
 .target-row__desc {
   min-width: 0;
@@ -4416,7 +4714,7 @@ button.dropzone__empty {
 
 .target-row__usage {
   flex: 0 0 auto;
-  font-size: 11px;
+  font-size: 12px;
   color: var(--on-surface-muted);
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
@@ -4439,22 +4737,80 @@ button.dropzone__empty {
   text-align: left;
 }
 
-.target-list--list .target-row {
-  min-height: 48px;
-  padding: 8px 12px;
-  border-radius: 8px;
+.target-list--card .target-row {
+  position: relative;
+  min-height: 72px;
+  gap: 10px;
+  padding: 10px 12px;
 }
-
+.model-hint-anchor { position: absolute; inset: 0; pointer-events: none; }
+.target-list--card .target-row__body { gap: 5px; }
+.target-list--card .target-row__name { line-height: 20px; }
+.target-list--card .target-row__meta { gap: 9px; }
+.target-list--card .target-row__tag {
+  max-width: 68%;
+  padding-inline: 6px;
+  line-height: 18px;
+}
+.target-list--card .target-row--active .target-row__tag { background: var(--surface-1); }
+.target-list--models .target-row--active .target-row__tag--missing {
+  background: color-mix(in srgb, var(--danger) 10%, var(--surface-1));
+  color: var(--danger);
+}
+.target-list--card .target-row__desc {
+  font-size: 12px;
+  line-height: 18px;
+}
+.target-list--list .target-row {
+  min-height: 43px;
+  padding: 7px 11px;
+  border-radius: 8px;
+  background: transparent;
+  box-shadow: none;
+}
+.target-list--list .target-row:not(.target-row--active):hover {
+  background: color-mix(in srgb, var(--surface-2) 76%, transparent);
+}
+.target-list--models .target-row--active {
+  background: var(--primary-soft);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--primary) 58%, transparent);
+}
 .target-list--list .target-row__body {
-  grid-template-columns: minmax(160px, 0.9fr) minmax(180px, 1.1fr);
+  grid-template-columns: minmax(0, 1.28fr) minmax(246px, 1fr);
   align-items: center;
   gap: 4px 14px;
 }
-
 .target-list--list .target-row__name { font-size: 13px; }
-
-.target-list--list .target-row__meta { min-width: 0; }
-
+.target-list--models .target-row__name {
+  display: flex;
+  font-weight: 500;
+  letter-spacing: normal;
+}
+.target-list--models .target-row__name > span:first-child { overflow: hidden; text-overflow: ellipsis; }
+.target-list--list .target-row:is(:focus-visible, .target-row--active) .target-row__name {
+  display: block;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+/* Keep the version and extension together when the full name wraps. */
+.target-list--models .target-row__name > span + span {
+  flex: none;
+  display: inline-block;
+  max-width: 100%;
+}
+.target-list--models .target-row--active .target-row__name { font-weight: 600; }
+.target-list--list .target-row__meta {
+  display: grid;
+  grid-template-columns: minmax(100px, 1fr) minmax(65px, .85fr) max-content;
+  gap: 7px;
+}
+.target-list--list .target-row__tag {
+  justify-self: start;
+  max-width: 100%;
+  padding: 2px 6px;
+}
+.target-list--list .target-row__desc { font-size: 12px; }
+.target-list--list .target-row__usage { text-align: right; min-width: 42px; }
 .target-list--list .target-row__note {
   grid-column: 1 / -1;
   margin-top: 0;
@@ -4516,15 +4872,6 @@ button.dropzone__empty {
   gap: 12px;
 }
 
-.stage-head__controls {
-  flex: 0 0 auto;
-  display: flex;
-  align-items: center;
-  justify-content: flex-end;
-  gap: 8px;
-  margin-left: auto;
-}
-
 .stage-hero__top-actions {
   display: flex;
   align-items: center;
@@ -4549,11 +4896,6 @@ button.dropzone__empty {
   color: var(--primary-strong);
   background: var(--primary-soft);
   box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--primary-border) 50%, transparent);
-}
-.stage-badge--done {
-  color: color-mix(in srgb, var(--success) 84%, var(--on-surface));
-  background: color-mix(in srgb, var(--success) 14%, var(--surface-2));
-  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--success) 40%, transparent);
 }
 .stage-badge--failed {
   color: color-mix(in srgb, var(--danger) 84%, var(--on-surface));
@@ -4688,25 +5030,26 @@ button.dropzone__empty {
 /* result path / note */
 .stage-hero--result { justify-content: flex-start; gap: 14px; }
 
-.result-path {
+.completed-summary {
+  display: flex;
+  gap: 10px;
+  justify-content: space-between;
+  align-items: center;
+}
+.completed-summary__text { min-width: 0; }
+.completed-summary h2 {
   display: flex;
   align-items: center;
-  gap: 9px;
-  padding: 12px 14px;
-  border-radius: 13px;
-  background: color-mix(in srgb, var(--surface-2) 40%, transparent);
-  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--outline) 80%, transparent);
+  flex-wrap: wrap;
+  gap: 4px 7px;
+  font-size: 16px;
+  line-height: 1.4;
+  margin: 0;
 }
-.result-path .n-icon { flex: 0 0 auto; font-size: 16px; color: var(--primary-strong); }
-.result-path code {
-  flex: 1 1 auto;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  font-size: 12px;
-  color: color-mix(in srgb, var(--on-surface) 88%, var(--on-surface-muted));
-}
+.completed-summary .n-icon { color: var(--success); }
+.completed-summary h2 span { font-size: 13px; font-weight: 500; color: var(--on-surface-muted); }
+.completed-summary p { margin: 4px 0 0; font-size: 12px; text-overflow: ellipsis; white-space: nowrap; overflow: hidden; }
+.stage-hero h2.stage-badge { margin: 0; }
 
 .result-note {
   padding: 12px 14px;
@@ -4719,12 +5062,13 @@ button.dropzone__empty {
 }
 
 .result-preview-panel {
-  flex: 0 1 auto;
+  flex: 1 1 auto;
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 8px;
   min-height: 0;
-  max-height: 360px;
-  padding: 12px 14px;
+  grid-template-rows: auto minmax(0, 1fr);
+  padding: 10px 12px;
   overflow: hidden;
   border: 1px solid color-mix(in srgb, var(--outline) 80%, transparent);
   border-radius: 16px;
@@ -4782,7 +5126,9 @@ button.dropzone__empty {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  font-size: 12px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--on-surface-heading);
 }
 
 .preview-output-group__head span {
@@ -4792,6 +5138,7 @@ button.dropzone__empty {
 }
 
 .preview-track-list {
+  min-width: 0;
   min-height: 0;
   display: grid;
   align-content: start;
@@ -4804,9 +5151,8 @@ button.dropzone__empty {
   align-items: center;
   gap: 10px;
   padding: 8px 10px;
-  border: 1px solid color-mix(in srgb, var(--outline) 78%, transparent);
-  border-radius: 14px;
-  background: color-mix(in srgb, var(--surface-2) 44%, transparent);
+  border-radius: 8px;
+  background: var(--surface-2);
 }
 
 .preview-track__title {
@@ -4825,6 +5171,7 @@ button.dropzone__empty {
 
 .preview-track__title strong {
   font-size: 13px;
+  font-weight: 500;
 }
 
 .preview-track__title small {
@@ -4834,8 +5181,8 @@ button.dropzone__empty {
   border-radius: 999px;
   background: color-mix(in srgb, var(--primary-soft) 58%, transparent);
   color: var(--primary-strong);
-  font-size: 10px;
-  font-weight: 600;
+  font-size: 11px;
+  font-weight: 500;
 }
 
 .preview-track__slider {
@@ -5202,43 +5549,63 @@ button.dropzone__empty {
 }
 
 /* ============ Responsive ============ */
-@media (max-width: 1180px) {
-  .separate-page {
-    height: auto;
-  }
+@media (max-width: 1200px), (max-height: 760px) {
   .console {
-    grid-template-columns: minmax(0, 1fr);
+    grid-template-columns: clamp(360px, 35vw, 420px) minmax(0, 1fr);
+    gap: 12px;
   }
-  .console__rail {
-    grid-template-rows: none;
-    grid-auto-rows: auto;
-  }
-  .dropzone { min-height: 220px; }
-  .stage-view { min-height: 440px; }
-  .progress-ring-block { flex-direction: column; align-items: flex-start; gap: 18px; }
+  .rail-card, .stage-view--ready { padding: 12px; gap: 9px; }
+  .rail-card__head, .rail-card__label, .rail-card__actions { gap: 6px; }
+  .ofield { grid-template-columns: 54px minmax(0, 1fr); }
+  .ofield--many { grid-template-columns: minmax(0, 1fr); }
+  .target-toolbar { gap: 7px; }
+  .launch-bar__actions { gap: 4px; }
+  .launch-bar__go { min-width: 118px; }
+  .stage-empty { padding: 16px; overflow: auto; justify-content: safe center; }
 }
 
-@media (max-height: 720px) {
+@media (max-width: 1160px) {
+  .target-list--list .target-row__body { grid-template-columns: minmax(0, 1fr) 116px; }
+  .target-list--list .target-row__meta { grid-template-columns: minmax(0, 1fr); }
+  .target-list--list .target-row__usage, .target-list--list .target-row__desc, .launch-bar__glyph { display: none; }
+  .console-topbar { column-gap: 10px; }
+  .launch-bar { padding: 10px; gap: 8px; }
+  .launch-bar__go { padding-inline: 12px; }
+  .launch-bar__reveal :deep(.n-button__content) { display: none; }
+  .launch-bar__reveal :deep(.n-button__icon) { margin: 0; }
+  .launch-bar__reveal { padding: 0 8px; }
+  .stage-view--running, .stage-view--terminal { overflow-y: auto; }
+  .stage-view--failed .stage-hero { flex-shrink: 0; }
+  .preview-track {
+    grid-template-columns: minmax(0, .9fr) auto minmax(90px, 1fr) auto;
+    gap: 6px;
+    padding: 5px 8px;
+  }
+  .preview-track-list { gap: 5px; }
+  .stage-view--done { padding: 12px; gap: 10px; }
+  .completed-summary h2 { font-size: 15px; }
+  .stage-view--done .stage-actions { gap: 6px; }
+  .stage-view--done .stage-actions__primary { min-width: 0; }
+}
+
+@media (max-width: 929px) {
   .separate-page { height: auto; }
-  .console { min-height: 680px; }
+  .console { grid-template-columns: minmax(0, 1fr); }
+  .console__rail { grid-template-rows: 350px auto; gap: 12px; }
+  .rail-divider { display: none; }
+  .rail-card--output { max-height: none; }
+  .stage-view { min-height: 440px; }
+  .target-list { max-height: 450px; }
+  .progress-ring-block { flex-direction: column; align-items: flex-start; gap: 18px; }
+}
+@media (min-width: 930px) and (max-height: 590px) {
+  .console { min-height: 448px; }
 }
 
 @media (max-width: 640px) {
-  .stage-head { align-items: flex-start; flex-direction: column; }
-  .stage-head__controls { width: 100%; margin-left: 0; }
-  .model-mode-control { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .model-mode-control__tab { min-width: 0; }
-  .console-topbar {
-    flex-direction: column;
-    align-items: stretch;
-    gap: 12px;
-  }
-  .console-topbar__controls {
-    justify-content: space-between;
-  }
-  .ofield-row {
-    grid-template-columns: minmax(0, 1fr);
-  }
+  .console-topbar { gap: 6px; }
+  .mode-switch :deep(.n-radio-button) { padding: 0 8px; }
+  .ofield-row { grid-template-columns: minmax(0, 1fr); }
   .naming-grid,
   .token-grid {
     grid-template-columns: minmax(0, 1fr);
@@ -5256,7 +5623,6 @@ button.dropzone__empty {
   .target-toolbar {
     grid-template-columns: minmax(0, 1fr);
   }
-  .target-toolbar__view { justify-self: start; }
   .target-list--list .target-row__body {
     grid-template-columns: minmax(0, 1fr);
     gap: 3px;
@@ -5288,8 +5654,5 @@ button.dropzone__empty {
   }
   .stage-badge__dot { animation: none; }
   .progress-ring { transition: none; }
-  .console-topbar__brand:hover :deep(.app-brand-mark) {
-    animation: none;
-  }
 }
 </style>

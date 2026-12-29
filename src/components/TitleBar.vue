@@ -273,7 +273,9 @@ onUnmounted(() => {
 <template>
   <header v-if="!isMacOS" class="title-bar">
     <div class="title-brand" data-tauri-drag-region @mousedown.left="startDrag">
-      <AppBrandMark :size="22" variant="compact" />
+      <div class="title-logo">
+        <AppBrandMark :size="22" variant="compact" />
+      </div>
       <div class="brand-copy">
         <strong>{{ t('app.name') }}</strong>
         <span>{{ pageTitle }}</span>

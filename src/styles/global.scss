@@ -309,16 +309,25 @@ a { color: inherit; text-decoration: none; }
   user-select: none;
 }
 
-.title-brand .app-brand-mark {
+/* Keep hover outside WebView2's native drag region. Mousedown still bubbles to startDrag. */
+.title-logo {
+  -webkit-app-region: no-drag;
+  display: grid;
+  padding: 4px;
+  margin: -4px;
+}
+
+.title-logo .app-brand-mark {
+  pointer-events: none;
   will-change: transform, filter;
   transform-origin: center center;
 }
 
-.title-brand:hover .app-brand-mark {
+.title-logo:hover .app-brand-mark {
   animation: title-brand-jelly 780ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
-.title-brand:hover .app-brand-mark__image {
+.title-logo:hover .app-brand-mark__image {
   filter:
     drop-shadow(0 1px 1px rgba(255,255,255,0.08))
     drop-shadow(0 10px 20px color-mix(in srgb, var(--primary) 20%, transparent));
@@ -349,7 +358,7 @@ a { color: inherit; text-decoration: none; }
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .title-brand:hover .app-brand-mark {
+  .title-logo:hover .app-brand-mark {
     animation: none;
   }
 }
@@ -421,8 +430,9 @@ a { color: inherit; text-decoration: none; }
 
 /* ===== Side Navigation ===== */
 .side-nav {
+  --nav-inset: 7px;
   border-right: 1px solid color-mix(in srgb, var(--outline) 58%, transparent);
-  padding: 12px 7px 14px;
+  padding: 12px var(--nav-inset) 14px;
   display: flex;
   flex-direction: column;
   gap: 4px;
@@ -430,6 +440,8 @@ a { color: inherit; text-decoration: none; }
   background: color-mix(in srgb, var(--surface) 72%, transparent);
   backdrop-filter: blur(24px) saturate(1.1);
 }
+
+.side-nav:lang(en) { --nav-inset: 4px; }
 
 .side-nav__main,
 .side-nav__bottom {
@@ -459,8 +471,8 @@ a { color: inherit; text-decoration: none; }
   justify-content: center;
   gap: 1px;
   color: var(--on-surface-muted);
-  font-size: 9px;
-  letter-spacing: 0.01em;
+  font-size: 11px;
+  line-height: 1.35;
   transition: color 160ms ease, background 160ms ease, box-shadow 160ms ease, transform 160ms ease;
   cursor: pointer;
   border: none;
@@ -469,6 +481,7 @@ a { color: inherit; text-decoration: none; }
   font-family: inherit;
   position: relative;
 }
+.nav-item:lang(en) { font-size: 10px; }
 .nav-item:hover {
   background: color-mix(in srgb, var(--surface-2) 56%, transparent);
   color: var(--on-surface);
@@ -499,7 +512,7 @@ a { color: inherit; text-decoration: none; }
 
 .dark-theme .nav-item.active::before {
   position: absolute;
-  left: -7px;
+  left: calc(-1 * var(--nav-inset));
   width: 2px;
   height: 20px;
   border-radius: 999px;
@@ -510,14 +523,6 @@ a { color: inherit; text-decoration: none; }
 
 .nav-item--utility {
   height: 48px;
-}
-
-.nav-item--debug:not(.active) {
-  color: color-mix(in srgb, var(--on-surface-muted) 72%, transparent);
-}
-
-.nav-item--debug:not(.active):hover {
-  color: var(--on-surface-muted);
 }
 
 .nav-icon {

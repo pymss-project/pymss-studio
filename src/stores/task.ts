@@ -2250,6 +2250,7 @@ export const useTaskStore = defineStore('task', () => {
     )
     const additions = entries.flatMap(entryFiles)
     if (additions.length) {
+      discardInputClear()
       inputEntries.value = [...inputEntries.value, ...entries]
       probeMissingVideos(additions)
     }
@@ -2307,10 +2308,10 @@ export const useTaskStore = defineStore('task', () => {
           const metadata = await invoke<{ audioTracksByPath?: Record<string, AudioTrackInfo[]>; audioTrackErrorsByPath?: Record<string, string>; audioTrackSelectionSupported?: boolean }>('get_audio_metadata', { payload: { paths } })
           if (runtimeGeneration !== audioTrackRuntimeGeneration) continue
           const supported = metadata?.audioTrackSelectionSupported === true
-          audioTrackSelectionSupported.value = supported
           for (const [path, generation] of batch) {
             const current = audioTrackProbeCurrentGeneration.get(path) === generation
             if (!current) continue
+            audioTrackSelectionSupported.value = supported
             const tracks = metadata?.audioTracksByPath?.[path] || []
             const error = metadata?.audioTrackErrorsByPath?.[path]
             retryableAudioTrackProbes.delete(path)
@@ -2389,6 +2390,20 @@ export const useTaskStore = defineStore('task', () => {
     probeMissingVideos(inputFiles.value)
   }, { flush: 'sync' })
 
+  const blockingInputPaths = computed(() => {
+    if (!usesInputTracks.value || !hasVideoInput.value) return []
+    // Worker failures retry on submission. Only file errors and confirmed empty
+    // selections require a user action before the job can start.
+    const blocked = new Set<string>()
+    for (const path of Object.keys(audioTrackProbeErrors.value)) {
+      if (!retryableAudioTrackProbes.has(path)) blocked.add(path)
+    }
+    for (const [path, tracks] of Object.entries(inputTrackSelection.value)) {
+      if (!tracks.length && inputAudioTracks.value[path]?.length) blocked.add(path)
+    }
+    return blocked.size ? inputFiles.value.filter(path => blocked.has(path)) : []
+  })
+
   const audioTrackLanguages = computed(() => {
     // A language toggle applies to the entire list. Pending or failed probes could
     // otherwise select that language again when their tracks become available.
@@ -2415,7 +2430,59 @@ export const useTaskStore = defineStore('task', () => {
     clearAudioTrackInputState(entryFiles(entry))
   }
 
+  function snapshotInputs() {
+    return {
+      entries: inputEntries.value,
+      runtime: audioTrackRuntimeGeneration,
+      selection: { ...inputTrackSelection.value },
+      tracks: { ...inputAudioTracks.value },
+      errors: { ...audioTrackProbeErrors.value },
+      retryable: new Set(retryableAudioTrackProbes),
+      // An unfinished request must never regain ownership of a restored path.
+      completed: [...audioTrackProbeCurrentGeneration].filter(([path]) => audioTrackProbeState.value[path] !== 'loading'),
+    }
+  }
+
+  const clearedInputs = shallowRef<ReturnType<typeof snapshotInputs> | null>(null)
+  let inputClearTimer: ReturnType<typeof setTimeout> | null = null
+  const canUndoInputClear = computed(() => clearedInputs.value !== null && !inputEntries.value.length
+    && !scanningInput.value && !submittingJob.value)
+
+  function discardInputClear() {
+    if (inputClearTimer !== null) clearTimeout(inputClearTimer)
+    inputClearTimer = null
+    clearedInputs.value = null
+  }
+  onScopeDispose(discardInputClear)
+
+  function clearInputsWithUndo() {
+    if (submittingJob.value) return
+    if (!inputEntries.value.length) return cancelInputScan()
+    const snapshot = snapshotInputs()
+    clearInputFiles()
+    clearedInputs.value = snapshot
+    inputClearTimer = setTimeout(discardInputClear, 8000)
+  }
+
+  function undoInputClear() {
+    const snapshot = clearedInputs.value
+    if (!snapshot || !canUndoInputClear.value) return false
+    discardInputClear()
+    inputEntries.value = snapshot.entries
+    inputTrackSelection.value = snapshot.selection
+    if (snapshot.runtime === audioTrackRuntimeGeneration) {
+      inputAudioTracks.value = snapshot.tracks
+      audioTrackProbeErrors.value = snapshot.errors
+      for (const path of Object.keys(snapshot.errors)) audioTrackProbeState.value[path] = 'failed'
+      for (const path of snapshot.retryable) retryableAudioTrackProbes.add(path)
+      for (const [path, generation] of snapshot.completed) audioTrackProbeCurrentGeneration.set(path, generation)
+    }
+    probeMissingVideos(inputFiles.value)
+    return true
+  }
+
   function clearInputFiles(paths?: string[]) {
+    discardInputClear()
     if (!paths) {
       cancelInputScan()
       const removed = inputFiles.value
@@ -3194,6 +3261,7 @@ export const useTaskStore = defineStore('task', () => {
     audioTrackProbeState,
     audioTrackProbeErrors,
     audioTrackSelectionSupported,
+    blockingInputPaths,
     audioTrackLanguages,
     setAudioTrackLanguage,
     retryAudioTrackProbe,
@@ -3252,6 +3320,9 @@ export const useTaskStore = defineStore('task', () => {
     removeInputEntry,
     removeInputFile,
     clearInputFiles,
+    clearInputsWithUndo,
+    canUndoInputClear,
+    undoInputClear,
     revealPath,
     trashPaths,
     trashResultPaths,

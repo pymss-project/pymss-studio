@@ -1,7 +1,9 @@
+import { comfyLinksToLitegraph } from '@/litegraph/graphAdapter'
 import {
   detectWorkflowFormat,
   hasInvalidSimpleStructure,
   isWorkflowSaveNodeType,
+  normalizeAdvancedSaveWidgets,
   normalizeGraphWorkflowDefinition,
 } from '@/workflows/formats'
 import { stripWorkflowMetadata } from '@/workflows/metadata'
@@ -77,31 +79,30 @@ export function getWorkflowDefinitionIssue(
   return 'invalid-format'
 }
 
+function simpleStepOutputCount(step: Record<string, unknown>): number {
+  if (!isRecord(step.save)) return 0
+  // pymss skips false/null/empty targets and counts each saved stem once.
+  return Object.values(step.save).filter((target) => {
+    if (Array.isArray(target)) return target.some(item => String(item || '').trim())
+    if (typeof target === 'string') return Boolean(target.trim())
+    return Boolean(target)
+  }).length
+}
+
+function simpleEnsembleOutputCount(definition: Record<string, unknown>): number {
+  if (!Array.isArray(definition.ensembles)) return 0
+  return definition.ensembles.filter(value => (
+    isRecord(value) && value.save !== false && value.save != null && Boolean(String(value.save).trim())
+  )).length
+}
+
 export function countWorkflowSaveOutputs(definition: Record<string, unknown>, saveNodeTypes?: ReadonlySet<string>): number {
   const format = detectWorkflowFormat(definition)
   if (format === 'simple') {
-    const stepOutputs = (definition.steps as unknown[]).reduce<number>((total, value) => {
-      if (!isRecord(value) || !isRecord(value.save)) return total
-      // pymss skips false/null/empty save targets. Count only entries that
-      // produce at least one directory so the validation state matches the
-      // worker's actual output behaviour.
-      const outputCount = Object.values(value.save).filter((target) => {
-        if (target === null || target === undefined || target === false) return false
-        if (Array.isArray(target)) return target.some(item => String(item || '').trim())
-        if (typeof target === 'string') return Boolean(target.trim())
-        return Boolean(target)
-      }).length
-      return total + outputCount
-    }, 0)
-    const ensembleOutputs = (Array.isArray(definition.ensembles) ? definition.ensembles : [])
-      .filter(value => (
-        isRecord(value)
-        && value.save !== false
-        && value.save !== null
-        && value.save !== undefined
-        && Boolean(String(value.save).trim())
-      )).length
-    return stepOutputs + ensembleOutputs
+    const stepOutputs = (definition.steps as unknown[]).reduce<number>((total, value) => (
+      total + (isRecord(value) ? simpleStepOutputCount(value) : 0)
+    ), 0)
+    return stepOutputs + simpleEnsembleOutputCount(definition)
   }
   if (format === 'graph') {
     return (definition.nodes as unknown[]).filter(value => (
@@ -109,6 +110,73 @@ export function countWorkflowSaveOutputs(definition: Record<string, unknown>, sa
     )).length
   }
   return 0
+}
+
+function savedFormat(value: unknown, defaultFormat: string): string | null {
+  if (value != null && typeof value !== 'string') return null
+  return (nonEmptyString(value) || defaultFormat.trim()).toLowerCase() || null
+}
+
+function graphSaveFormat(
+  node: Record<string, unknown>,
+  defaultFormat: string,
+  linkedFormats: ReadonlySet<string>,
+): string | null {
+  switch (node.type) {
+    case 'SaveAudio': return 'flac'
+    case 'SaveAudioMP3': return 'mp3'
+    case 'SaveAudioOpus': return 'opus'
+    case 'pymss_save_audio':
+    case 'SaveAudioAdvanced': break
+    default: return null
+  }
+  if (linkedFormats.has(String(node.id))) return null
+  if (Array.isArray(node.inputs) && node.inputs.some(input => (
+    isRecord(input) && input.link != null && (input.name === 'output_format' || input.name === 'format')
+  ))) return null
+
+  const widgets = Array.isArray(node.widgets_values) ? node.widgets_values : []
+  if (node.type === 'pymss_save_audio') return savedFormat(widgets[0], defaultFormat)
+
+  // The format combo may be packed with its quality setting.
+  const combo = normalizeAdvancedSaveWidgets(widgets)[1]
+  const codec = Array.isArray(combo) ? combo[0] : isRecord(combo) ? combo.format : combo
+  return savedFormat(codec, 'flac')
+}
+
+/** Read saved codecs in definition order. One runtime-dependent writer makes the summary unknown. */
+export function workflowOutputFormats(
+  definition: Record<string, unknown>,
+  defaultFormat: string,
+  saveNodeTypes?: ReadonlySet<string>,
+): string[] | null {
+  const formats = new Set<string>()
+  const format = detectWorkflowFormat(definition)
+  if (format === 'simple') {
+    for (const step of definition.steps as unknown[]) {
+      if (!isRecord(step) || !simpleStepOutputCount(step)) continue
+      const codec = savedFormat(step.output_format, defaultFormat)
+      if (!codec) return null
+      formats.add(codec)
+    }
+    if (simpleEnsembleOutputCount(definition)) {
+      const codec = savedFormat(null, defaultFormat)
+      if (!codec) return null
+      formats.add(codec)
+    }
+  } else if (format === 'graph') {
+    // Both configurable audio writers use input slot 2 for their format.
+    const links = Array.isArray(definition.links) ? definition.links : []
+    const linkedFormats = new Set(comfyLinksToLitegraph(links)
+      .filter(link => link.target_slot === 2).map(link => String(link.target_id)))
+    for (const node of definition.nodes as unknown[]) {
+      if (!isRecord(node) || !isWorkflowSaveNodeType(node.type, saveNodeTypes)) continue
+      const codec = graphSaveFormat(node, defaultFormat, linkedFormats)
+      if (!codec) return null
+      formats.add(codec)
+    }
+  }
+  return [...formats]
 }
 
 function materializeSimpleDefaults(

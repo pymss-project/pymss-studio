@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict'
 import { describe, test } from 'node:test'
 import { buildModelCategoryOptionsFromModels, getModelCategoryLabel, hasModelCategoryOption, matchesModelCategory } from '../src/utils/modelCategory.ts'
-import { matchesModelQuery } from '../src/utils/modelSearch.ts'
+import { buildModelCardNames } from '../src/utils/modelName.ts'
+import { matchesModelQuery, modelArchitectureLabel } from '../src/utils/modelSearch.ts'
 import { matchesModelSource, retainAvailableModelNames } from '../src/utils/modelSource.ts'
 import { compareModelDefaultOrder, compareModelPublicationOrder } from '../src/utils/modelSort.ts'
 
@@ -71,6 +72,31 @@ describe('Model categories', () => {
       const options = buildModelCategoryOptionsFromModels(rows, locale, labels)
       assert.deepEqual(options.map(option => option.value), ['', 'vocal', 'instrumental', 'karaoke', 'music_stems', 'unknown'])
     }
+  })
+})
+
+describe('Separation model cards', () => {
+  test('only unambiguous weight extensions are omitted, including across pages and filters', () => {
+    const names = ['mix_v1.ckpt', 'mix_v2.PTH', 'mix_v2.ckpt', 'room_13.7432', 'custom', 'custom.th']
+    const labels = buildModelCardNames(names.map(name => ({ name })))
+    assert.deepEqual(names.map(name => labels.get(name)), ['mix_v1', ...names.slice(1)])
+  })
+
+  test('a shortened name cannot reuse another model’s full filename', () => {
+    const names = ['mix.ckpt', 'mix.pth', 'mix.ckpt.pth', 'solo.v1.th']
+    for (const order of [names, [...names].reverse()]) {
+      const labels = buildModelCardNames(order.map(name => ({ name })))
+      assert.deepEqual(names.map(name => labels.get(name)), ['mix.ckpt', 'mix.pth', 'mix.ckpt.pth', 'solo.v1'])
+    }
+  })
+
+  test('architecture labels and original identifiers both match a search', () => {
+    const mel = { architecture: 'mel_band_roformer' }
+    assert.equal(modelArchitectureLabel(mel), 'Mel-Band RoFormer')
+    assert.equal(matchesModelQuery(mel, 'mel-band roformer'), true)
+    assert.equal(matchesModelQuery(mel, 'mel_band_roformer'), true)
+    assert.equal(modelArchitectureLabel({ modelType: 'bs_roformer' }), 'BS-RoFormer')
+    assert.equal(modelArchitectureLabel({ architecture: 'CustomNet_v2' }), 'CustomNet_v2')
   })
 })
 

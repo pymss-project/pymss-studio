@@ -7,7 +7,7 @@
  */
 import { LiteGraph, LGraphNode, LGraphCanvas, type LGraphNode as LGraphNodeType } from '@comfyorg/litegraph'
 import { NODE_SPECS, BUILTIN_SPECS, NodeSpec, WidgetSpec, PORT } from './nodeSpecs'
-import { comfySeparationNodeType, isWorkflowSeparationNodeType, normalizeGraphBatch } from '../workflows/formats'
+import { comfySeparationNodeType, isWorkflowSeparationNodeType, normalizeAdvancedSaveWidgets, normalizeGraphBatch } from '../workflows/formats'
 import { isWorkflowInferenceConsumer, isWorkflowParameterNode, workflowModelName } from '../workflows/inferencePolicy'
 import { setGraphNodeInferenceOverrides } from './graphAdapter'
 import {
@@ -175,14 +175,9 @@ function normalizeBuiltinWidgetLayout(spec: NodeSpec, info: any) {
     next = ['audio', values[0]]
   } else if (spec.type === 'SaveAudioOpus' && values.length === 1) {
     next = ['audio', values[0]]
-  } else if (spec.type === 'SaveAudioAdvanced' && values.length >= 5) {
-    const format = String(values[0] || 'flac').toLowerCase()
-    const quality = format === 'mp3'
-      ? values[4] || '320k'
-      : format === 'opus'
-        ? '128k'
-        : ''
-    next = ['audio', format, quality]
+  } else if (spec.type === 'SaveAudioAdvanced') {
+    const normalized = normalizeAdvancedSaveWidgets(values)
+    if (normalized !== values) next = normalized
   } else if (spec.type === 'AudioConcat' && values.length === 1) {
     const direction = String(values[0] || '').toLowerCase()
     if (direction === 'front' || direction === 'back') {

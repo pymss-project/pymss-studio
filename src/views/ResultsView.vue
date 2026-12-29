@@ -540,10 +540,36 @@ function isExpanded(id: string) {
 }
 
 function toggleExpanded(id: string) {
-  if (!isExpanded(id) && keyword.value) detailPages.value.delete(id)
-  expandedIds.value = isExpanded(id)
-    ? expandedIds.value.filter((item) => item !== id)
-    : [...expandedIds.value, id]
+  if (isExpanded(id)) {
+    expandedIds.value = expandedIds.value.filter((item) => item !== id)
+    return
+  }
+  if (keyword.value) detailPages.value.delete(id)
+  ensureExpanded(id)
+  if (matches.value.get(id) != null) void scrollToFileMatch(id)
+}
+
+function confirmSearch(event: KeyboardEvent) {
+  if (event.isComposing || event.keyCode === 229) return
+  const group = filteredResults.value.find(item => matches.value.get(item.id) != null)
+  if (!group) return
+  ensureItemPage(group.id)
+  detailPages.value.delete(group.id)
+  ensureExpanded(group.id)
+  void scrollToFileMatch(group.id)
+}
+
+async function scrollToFileMatch(id: string) {
+  const query = keyword.value
+  await nextTick()
+  const row = document.getElementById(resultCardId({ id }))
+  const collapse = row?.querySelector('.result-row__collapse')
+  if (!collapse) return
+
+  // The collapse clips its contents until the height transition finishes.
+  await Promise.allSettled(collapse.getAnimations().map(animation => animation.finished))
+  if (keyword.value !== query || !isExpanded(id) || !collapse.isConnected) return
+  collapse.querySelector('.result-detail-card--match')?.scrollIntoView({ block: 'nearest' })
 }
 
 function ensureExpanded(id: string) {
@@ -701,6 +727,7 @@ function formatDurationMs(value: number | undefined) {
         v-model:value="search"
         class="results-toolbar__search"
         clearable
+        @keydown.enter="confirmSearch"
         :placeholder="t('results.searchPlaceholder')"
       >
         <template #prefix><n-icon :component="SearchOutline" /></template>

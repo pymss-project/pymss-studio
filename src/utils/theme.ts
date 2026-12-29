@@ -6,6 +6,7 @@ export type ThemeAccent = 'blue' | 'pink' | 'sky' | 'teal'
 
 type ThemePalette = {
   primary: string
+  buttonPrimary?: string
   primaryStrong: string
   primarySoft: string
   primarySofter: string
@@ -169,6 +170,8 @@ const THEME_PALETTES: Record<ThemeAccent, { light: ThemePalette; dark: ThemePale
     },
     light: {
       primary: '#238c7b',
+      // White labels need a darker fill than the accent used for controls.
+      buttonPrimary: '#1e8272',
       primaryStrong: '#156f61',
       primarySoft: 'rgba(35, 140, 123, 0.18)',
       primarySofter: 'rgba(35, 140, 123, 0.08)',
@@ -312,6 +315,10 @@ export function getThemeOverrides(
     },
     Button: {
       borderRadius: '11px',
+      ...(tokens.buttonPrimary ? {
+        colorPrimary: tokens.buttonPrimary,
+        borderPrimary: `1px solid ${tokens.buttonPrimary}`,
+      } : {}),
       textColor: tokens.onSurface,
       color: tokens.surface2,
       borderColor: tokens.outline,

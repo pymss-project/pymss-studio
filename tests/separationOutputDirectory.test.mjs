@@ -988,6 +988,149 @@ test('cancelled pickers and superseded scans cannot change a newer selection or 
   assert.deepEqual(task.inputFiles, ['D:/next/ok.wav', 'D:/last/ok.wav'])
 })
 
+test('input clear undo restores ordered folders, choices and completed probes across modes', async () => {
+  storage()
+  const task = await newStore()
+  const files = ['D:/A/main.mkv', 'D:/A/bad.mkv', 'D:/A/mono.mp4']
+  const calls = []
+  const tracks = [{ index: 1 }, { index: 2 }]
+  window.__TAURI_INTERNALS__ = {
+    metadata: { currentWindow: { label: 'main' } },
+    async invoke(command, args) {
+      if (command === 'scan_media_paths') return {
+        files, warnings: [], sources: [scanSource('D:/A', 'directory', [0, 1, 2])],
+      }
+      if (command !== 'get_audio_metadata') return
+      calls.push(args.payload.paths)
+      return { audioTrackSelectionSupported: true, audioTracksByPath: { [files[0]]: tracks },
+        audioTrackErrorsByPath: { [files[1]]: 'bad media' } }
+    },
+  }
+  await task.addPaths(['D:/A'])
+  await new Promise(resolve => setImmediate(resolve))
+  task.moveInputEntry(1, 0)
+  task.inputTrackSelection[files[0]] = [2]
+  const entries = task.inputEntries
+  task.clearInputsWithUndo()
+  assert.deepEqual(task.inputFiles, [])
+  assert.deepEqual(task.inputTrackSelection, {})
+  assert.deepEqual(task.audioTrackProbeErrors, {})
+  task.separateRunMode = 'workflow'
+  assert.equal(task.undoInputClear(), true)
+  assert.equal(task.undoInputClear(), false)
+  task.separateRunMode = 'model'
+  await new Promise(resolve => setImmediate(resolve))
+  assert.deepEqual(task.inputEntries, entries)
+  assert.deepEqual(task.inputFiles, [...files, 'D:/Audio/song.wav'])
+  assert.deepEqual(task.inputAudioTracks[files[0]], tracks)
+  assert.deepEqual(task.inputTrackSelection[files[0]], [2])
+  assert.equal(task.audioTrackProbeState[files[1]], 'failed')
+  assert.equal(task.audioTrackProbeErrors[files[1]], 'bad media')
+  assert.deepEqual(calls, [files])
+})
+
+test('input clear undo respects scan and submission locks and expires on replacement or ordinary clear', async () => {
+  storage()
+  const task = await newStore()
+  const scan = Promise.withResolvers()
+  window.__TAURI_INTERNALS__ = {
+    metadata: { currentWindow: { label: 'main' } },
+    async invoke(command) { if (command === 'scan_media_paths') return scan.promise },
+  }
+  task.submittingJob = true
+  task.clearInputsWithUndo()
+  assert.equal(task.inputFiles.length, 1)
+  task.submittingJob = false
+  const stale = task.addPaths(['D:/old'])
+  task.clearInputsWithUndo()
+  assert.equal(task.scanningInput, false)
+  assert.equal(task.canUndoInputClear, true)
+  const next = task.addPaths(['D:/next'])
+  assert.equal(task.canUndoInputClear, false)
+  assert.equal(task.undoInputClear(), false)
+  scan.resolve({ files: [], sources: [], warnings: [] })
+  assert.equal(await stale, null)
+  await next
+  task.submittingJob = true
+  assert.equal(task.undoInputClear(), false)
+  task.submittingJob = false
+  assert.equal(task.canUndoInputClear, true)
+  task.addInputFiles(['D:/new.wav'])
+  assert.equal(task.undoInputClear(), false)
+  assert.deepEqual(task.inputFiles, ['D:/new.wav'])
+  task.removeInputEntry('D:/new.wav')
+  assert.equal(task.canUndoInputClear, false)
+  task.addInputFiles(['D:/submitted.wav'])
+  task.clearInputFiles(task.inputFiles)
+  assert.equal(task.undoInputClear(), false)
+  task.addInputFiles(['D:/another.wav'])
+  task.clearInputsWithUndo()
+  task.clearInputFiles()
+  assert.equal(task.undoInputClear(), false)
+})
+
+test('input clear undo expires after eight seconds and is released on disposal', async t => {
+  storage()
+  const task = await newStore()
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  try {
+    task.clearInputsWithUndo()
+    t.mock.timers.tick(7999)
+    assert.equal(task.canUndoInputClear, true)
+    t.mock.timers.tick(1)
+    assert.equal(task.canUndoInputClear, false)
+    assert.equal(task.undoInputClear(), false)
+    task.addInputFiles(['D:/next.wav'])
+    task.clearInputsWithUndo()
+    task.$dispose()
+    assert.equal(task.canUndoInputClear, false)
+  } finally {
+    t.mock.timers.reset()
+  }
+})
+
+test('input clear undo requeues unfinished probes and refreshes metadata after a runtime change', async () => {
+  storage()
+  const task = await newStore()
+  const path = 'D:/movie.mkv'
+  const stale = Promise.withResolvers()
+  const fresh = Promise.withResolvers()
+  let calls = 0
+  window.__TAURI_INTERNALS__ = {
+    metadata: { currentWindow: { label: 'main' } },
+    async invoke(command) {
+      if (command !== 'get_audio_metadata') return
+      if (++calls === 1) return stale.promise
+      if (calls === 2) return fresh.promise
+      return { audioTrackSelectionSupported: true, audioTracksByPath: { [path]: [{ index: 2 }, { index: 3 }] } }
+    },
+  }
+  task.addInputFiles([path])
+  await new Promise(resolve => setImmediate(resolve))
+  task.clearInputsWithUndo()
+  assert.equal(task.undoInputClear(), true)
+  stale.resolve({ audioTrackSelectionSupported: false, audioTrackErrorsByPath: { [path]: 'stale' } })
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(calls, 2)
+  assert.equal(task.audioTrackSelectionSupported, null)
+  assert.equal(task.audioTrackProbeState[path], 'loading')
+  fresh.resolve({ audioTrackSelectionSupported: true, audioTracksByPath: { [path]: [{ index: 1 }, { index: 2 }] } })
+  await new Promise(resolve => setImmediate(resolve))
+  task.inputTrackSelection[path] = [2]
+  task.clearInputsWithUndo()
+  useAppStore().envInfo = { platform: 'win32', pymssVersion: '2.4.0' }
+  task.ensembleEnabled = true
+  assert.equal(task.undoInputClear(), true)
+  assert.deepEqual(task.inputAudioTracks, {})
+  assert.deepEqual(task.inputTrackSelection[path], [2])
+  assert.equal(calls, 2)
+  task.ensembleEnabled = false
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(calls, 3)
+  assert.deepEqual(task.inputAudioTracks[path], [{ index: 2 }, { index: 3 }])
+  assert.deepEqual(task.inputTrackSelection[path], [2])
+})
+
 test('workflow and ensemble modes defer video probes and resume only unseen paths', async () => {
   storage()
   const task = await newStore()
@@ -1524,6 +1667,7 @@ test('submission batches transient probe retries and leaves file errors for manu
   }
   task.addInputFiles(videos)
   await new Promise(resolve => setTimeout(resolve, 0))
+  assert.deepEqual(task.blockingInputPaths, [videos[64]])
   await assert.rejects(task.startSeparation(), /separate.audioTrackProbeFailedForFile/)
   assert.deepEqual(calls, [videos.slice(0, 64), videos.slice(64), videos.slice(0, 64)])
   assert.deepEqual(task.audioTrackProbeState, { [videos[64]]: 'failed' })
@@ -1552,6 +1696,7 @@ test('submission retries a transient metadata failure once and clears its error'
   await new Promise(resolve => setTimeout(resolve, 0))
   assert.equal(task.audioTrackProbeState[path], 'failed')
   assert.match(task.audioTrackProbeErrors[path], /RUNTIME_BUSY/)
+  assert.deepEqual(task.blockingInputPaths, [])
   await assert.rejects(task.startSeparation(), /separate.audioTrackProbeFailedForFile/)
   assert.equal(calls, 2)
   assert.equal(task.tasks.length, 0)
@@ -1561,6 +1706,47 @@ test('submission retries a transient metadata failure once and clears its error'
   assert.deepEqual(created.tasks[0].audioTracks, [1, 2])
   assert.equal(task.audioTrackProbeState[path], undefined)
   assert.equal(task.audioTrackProbeErrors[path], undefined)
+})
+
+test('blocking video inputs follow source order, mode, selection and explicit retry', async () => {
+  storage()
+  const task = await newStore()
+  task.clearInputFiles()
+  const [empty, broken, audio] = ['D:/a.mp4', 'D:/b.mkv', 'D:/c.wav']
+  let probes = 0
+  window.__TAURI_INTERNALS__ = {
+    metadata: { currentWindow: { label: 'main' } },
+    async invoke(command) {
+      if (command !== 'get_audio_metadata') return true
+      probes++
+      return {
+        audioTrackSelectionSupported: true,
+        audioTracksByPath: { [empty]: [{ index: 1 }, { index: 2 }] },
+        audioTrackErrorsByPath: probes === 1 ? { [broken]: 'Invalid media' } : {},
+      }
+    },
+  }
+  task.addInputFiles([empty, broken, audio])
+  await new Promise(resolve => setImmediate(resolve))
+  assert.deepEqual(task.blockingInputPaths, [broken])
+  task.inputTrackSelection[empty] = []
+  assert.deepEqual(task.blockingInputPaths, [empty, broken])
+  task.moveInputEntry(1, 0)
+  assert.deepEqual(task.blockingInputPaths, [broken, empty])
+  task.ensembleEnabled = true
+  assert.deepEqual(task.blockingInputPaths, [])
+  task.separateRunMode = 'workflow'
+  task.ensembleEnabled = false
+  assert.deepEqual(task.blockingInputPaths, [])
+  task.separateRunMode = 'model'
+  assert.deepEqual(task.blockingInputPaths, [broken, empty])
+  assert.equal(probes, 1)
+  task.retryAudioTrackProbe(broken)
+  await new Promise(resolve => setImmediate(resolve))
+  assert.deepEqual(task.blockingInputPaths, [empty])
+  task.inputTrackSelection[empty] = [2]
+  assert.deepEqual(task.blockingInputPaths, [])
+  assert.equal(probes, 2)
 })
 
 test('file metadata errors require an explicit retry and duplicate retry clicks do not enqueue extra work', async () => {

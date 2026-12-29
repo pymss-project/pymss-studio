@@ -27,6 +27,7 @@ const {
   mergeSimpleInferenceParams,
   prepareWorkflowDefinitionForRun,
   resolveWorkflowRuntimeDefaults,
+  workflowOutputFormats,
 } = await vite.ssrLoadModule('/src/workflows/runtimeDefinition.ts')
 const {
   applyGraphDefaultWidgets,
@@ -534,6 +535,7 @@ test('simple editor round-trips Ensemble nodes and validates their connections',
   cleanupSimpleDraft(draft)
   assert.equal(draft.steps[2].input, 'blend.Vocals')
   assert.equal(countWorkflowSaveOutputs(definition), 1)
+  assert.deepEqual(workflowOutputFormats(definition, 'M4A'), ['m4a'])
   assert.deepEqual(analyzeSimpleWorkflow(definition), { editable: true, reasonCodes: [] })
 
   const invalidAlgorithm = structuredClone(definition)
@@ -729,6 +731,7 @@ test('audio processing-only workflows save and reopen without inserting a separa
   const definition = buildSimpleWorkflowDefinition(draft)
   assert.equal(getWorkflowDefinitionIssue(definition), null)
   assert.equal(countWorkflowSaveOutputs(definition), 1)
+  assert.deepEqual(workflowOutputFormats(definition, 'M4A'), ['m4a'])
   assert.deepEqual(analyzeSimpleWorkflow(definition), { editable: true, reasonCodes: [] })
   assert.deepEqual(buildSimpleWorkflowDefinition(hydrateSimpleWorkflow(definition)), definition)
   assert.equal(getWorkflowDefinitionIssue({ ...definition, version: 2 }), 'invalid-definition')
@@ -1006,6 +1009,67 @@ test('simple inference precedence is defaults, step use_tta, then step inference
     mergeSimpleInferenceParams({ enable_tta: true }, { enable_tta: true }, false),
     { enable_tta: true },
   )
+})
+
+test('graph summary prefers explicit codecs and inherits only for blank widgets', () => {
+  const source = { nodes: [{ type: 'pymss_save_audio', widgets_values: ['WAV', 'Default'] }] }
+  assert.deepEqual(workflowOutputFormats(source, 'flac'), ['wav'])
+  source.nodes.push({ type: 'pymss_save_audio', widgets_values: ['  '] }, { type: 'pymss_save_audio' })
+  const before = structuredClone(source)
+  assert.deepEqual(workflowOutputFormats(source, 'FLAC'), ['wav', 'flac'])
+  assert.deepEqual(source, before)
+  assert.deepEqual(workflowOutputFormats({ nodes: [{ type: 'LoadAudio' }] }, 'wav'), [])
+})
+
+test('built-in writers use their own formats and advanced combo values', () => {
+  const nodes = ['SaveAudio', 'SaveAudioMP3', 'SaveAudioOpus'].map(type => ({ type }))
+  assert.deepEqual(workflowOutputFormats({ nodes }, 'wav'), ['flac', 'mp3', 'opus'])
+  const advanced = widgets_values => workflowOutputFormats({ nodes: [{ type: 'SaveAudioAdvanced', widgets_values }] }, 'wav')
+  assert.deepEqual(advanced([]), ['flac'])
+  assert.deepEqual(advanced(['audio', 'MP3', 'V0']), ['mp3'])
+  assert.deepEqual(advanced(['audio', ['opus', '128k']]), ['opus'])
+  assert.deepEqual(advanced(['audio', { format: 'mp3' }]), ['mp3'])
+})
+
+test('legacy SaveAudioAdvanced uses the same format in the summary and the worker payload', () => {
+  const source = { nodes: [{ type: 'SaveAudioAdvanced', widgets_values: ['mp3', '44100', 'FLOAT', 'PCM_24', '192k'] }] }
+  const before = structuredClone(source)
+  const defaults = { device: 'cpu', outputFormat: 'wav' }
+  const prepared = prepareWorkflowDefinitionForRun(source, defaults)
+  assert.deepEqual(prepared.nodes[0].widgets_values, ['audio', 'mp3', '192k'])
+  assert.deepEqual(workflowOutputFormats(source, defaults.outputFormat), ['mp3'])
+  assert.deepEqual(workflowOutputFormats(prepared, defaults.outputFormat), ['mp3'])
+  assert.deepEqual(prepareWorkflowDefinitionForRun(prepared, defaults), prepared)
+  assert.deepEqual(source, before)
+})
+
+test('dynamic format links and registered writers make the entire summary unknown', () => {
+  const save = { id: 2, type: 'pymss_save_audio', widgets_values: ['wav'] }
+  const nodes = [save, { type: 'custom.python_writer' }]
+  assert.equal(workflowOutputFormats({ nodes }, 'flac', new Set(['custom.python_writer'])), null)
+  assert.equal(workflowOutputFormats({ nodes, links: [[1, 1, 0, 2, 2, 'COMBO']] }, 'flac'), null)
+  assert.deepEqual(workflowOutputFormats({ nodes, links: [[1, 1, 0, 2, 1, 'STRING']] }, 'flac'), ['wav'])
+  for (const [type, name] of [['pymss_save_audio', 'output_format'], ['SaveAudioAdvanced', 'format']]) {
+    assert.equal(workflowOutputFormats({ nodes: [save, { type, inputs: [{ name, link: 0 }] }] }, 'flac'), null)
+  }
+})
+
+test('simple formats skip unsaved steps and inherit defaults for saved processing outputs', () => {
+  const definition = simpleFixture()
+  definition.steps[0].output_format = ' MP3 '
+  definition.steps[0].save = { vocals: ['mix', 'alternate'] }
+  definition.steps[1].output_format = 'wav'
+  definition.steps[1].save = { clean: false, noise: ['', null] }
+  definition.ensembles = [{ save: false }]
+  assert.deepEqual(workflowOutputFormats(definition, 'flac'), ['mp3'])
+  definition.ensembles.push({ save: 'Default' })
+  assert.deepEqual(workflowOutputFormats(definition, 'flac'), ['mp3', 'flac'])
+  definition.steps[0].output_format = ' '
+  assert.deepEqual(workflowOutputFormats(definition, 'FLAC'), ['flac'])
+  definition.ensembles = []
+  assert.deepEqual(workflowOutputFormats(definition, 'flac'), ['flac'])
+  definition.steps[0].save = {}
+  assert.deepEqual(workflowOutputFormats(definition, 'flac'), [])
 })
 
 test('graph runtime preparation preserves node formats and fills missing values', () => {

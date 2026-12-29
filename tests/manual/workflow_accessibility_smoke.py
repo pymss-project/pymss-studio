@@ -482,11 +482,13 @@ with sync_playwright() as playwright:
           const settings=useSettingsStore();settings.startupOnboardingSeen=true;settings.locale='zh-CN';settings.animationsEnabled=false
           useBeginnerGuideStore().end('skipped')
           const task = useTaskStore()
+          task.separateTemporaryOutputDir = /^win/i.test(navigator.platform) ? 'C:/Outputs' : '/tmp/outputs'
           task.clearInputFiles()
           task.addInputFiles([['C:','音频','one.wav'].join(String.fromCharCode(92)),'C:/two.wav','C:/three.wav'])
           window.inputTask=task
         }""")
         expect(page.locator('.file-chip')).to_have_count(3)
+        expect(page.locator('.output-directory-error')).to_have_count(0)
         expect(page.locator('.file-order-controls')).to_have_count(0)
 
         def drag_first_input_to_third():
@@ -505,6 +507,35 @@ with sync_playwright() as playwright:
         checks.append('main input list has no added order controls and preserves pointer drag ordering')
 
         original = page.evaluate('inputTask.inputFiles')
+        modes = page.locator('[data-guide="separation-modes"] .n-radio-button')
+        expect(modes).to_have_count(3)
+        modes.last.click()
+        expect(page.locator('.target-toolbar--single')).to_be_visible()
+        modes.nth(1).click()
+        assert page.evaluate('[inputTask.separateRunMode, inputTask.ensembleEnabled]') == ['model', True]
+        modes.first.click()
+        assert page.evaluate('[inputTask.separateRunMode, inputTask.ensembleEnabled]') == ['model', False]
+        expect(page.locator('[data-guide="task-queue"]')).to_have_count(1)
+        page.locator('.rail-card__clear').click()
+        expect(page.locator('.file-chip')).to_have_count(0)
+        page.locator('.rail-card__undo').click()
+        assert page.evaluate('inputTask.inputFiles') == original
+        checks.append('one mode switch preserves the batch and manual clear can restore its order')
+
+        divider = page.locator('.rail-divider')
+        output_panel = page.locator('.rail-card--output')
+        initial_height = output_panel.evaluate('el => el.offsetHeight')
+        divider.press('ArrowUp')
+        resized = output_panel.evaluate('el => el.offsetHeight')
+        assert resized > initial_height
+        page.evaluate("location.hash = '#/results'")
+        expect(page.locator('.results-page')).to_be_visible()
+        page.evaluate("location.hash = '#/'")
+        expect(divider).to_have_attribute('aria-valuenow', str(resized))
+        divider.dblclick()
+        expect(divider).to_have_attribute('aria-valuenow', str(initial_height))
+        checks.append('input and output panel heights persist across pages and reset on double click')
+
         paths = [f'C:/source/{i}.wav' for i in range(55)]
         page.evaluate('paths => { inputTask.clearInputFiles(); inputTask.addInputFiles(paths) }', paths)
         rows = page.locator('.file-chip')
@@ -551,12 +582,139 @@ with sync_playwright() as playwright:
         expect(members).to_have_count(0)
         page.locator('.folder-toggle').press('Enter')
         expect(members).to_have_count(25)
-        page.locator('.folder-filters input').fill('sub/1999')
+        page.evaluate('paths => inputTask.addInputFiles(paths)', paths[:15])
+        expect(rows).to_have_count(16)
+        first_file = rows.nth(1).locator('.file-chip__handle')
+
+        def begin_folder_drag():
+            first_file.evaluate("el => el.scrollIntoView({block: 'center'})")
+            handle = first_file.bounding_box()
+            page.mouse.move(handle['x'] + 7, handle['y'] + 15)
+            page.mouse.down()
+            page.mouse.move(handle['x'] + 7, handle['y'] + 9, steps=3)
+            expect(members).to_have_count(0)
+
+        begin_folder_drag()
+        page.mouse.up()
+        assert page.evaluate('inputTask.inputFiles.slice(2000)') == paths[:15]
+        checks.append('collapsing a preceding folder during a short drag preserves the submitted order')
+
+        page.set_viewport_size({'width': 1280, 'height': 840})
+        page.locator('.folder-toggle').click()
+        expect(members).to_have_count(25)
+        begin_folder_drag()
+        target = rows.nth(5).bounding_box()
+        page.mouse.move(target['x'] + 50, target['y'] + target['height'] / 2, steps=12)
+        expect(page.locator('.file-chip--target')).to_have_attribute('data-path', paths[4])
+        page.mouse.up()
+        assert page.evaluate('inputTask.inputFiles.slice(2000)') == paths[1:5] + paths[:1] + paths[5:15]
+        page.set_viewport_size({'width': 1680, 'height': 1050})
+        checks.append('after folder collapse the highlighted row and drop order follow the pointer')
+
+        page.locator('.folder-toggle').click()
+        expect(members).to_have_count(25)
+        page.locator('.file-list').evaluate('el => { el.scrollTop = 640 }')
+        expect(page.locator('.folder-toggle')).to_be_in_viewport()
+        search = page.locator('.folder-filters input')
+        expect(search).to_have_count(0)
+        expect(page.locator('.folder-pager')).to_be_visible()
+        page.locator('.folder-search').click()
+        expect(search).to_be_focused()
+        search.fill('sub/1999')
         expect(members).to_have_count(1)
-        assert page.evaluate('inputTask.inputFiles.length') == 2000
+        expect(search).to_be_in_viewport()
+        expect(members).to_be_in_viewport()
+        assert page.evaluate('inputTask.inputFiles.length') == 2015
         members.locator('.file-chip__remove').click()
         expect(members).to_have_count(0)
-        assert page.evaluate('inputTask.inputFiles.at(-1)') == 'C:/session/sub/1998.wav'
+        assert page.evaluate('inputTask.inputFiles[1998]') == 'C:/session/sub/1998.wav'
+        search.fill('')
+        page.evaluate('inputTask.clearInputFiles(inputTask.inputFiles.slice(26))')
+        expect(search).to_be_visible()
+        page.evaluate('inputTask.removeInputFile(inputTask.inputFiles[25])')
+        expect(search).to_be_visible()
+        page.locator('.folder-search').click()
+        expect(search).to_have_count(0)
+        page.locator('.folder-search').click()
+        expect(search).to_be_focused()
+        search.fill('sub/0008')
+        expect(members).to_have_count(1)
+        search.press('Escape')
+        expect(search).to_have_count(0)
+        expect(members).to_have_count(25)
+        page.evaluate('inputTask.clearInputFiles(inputTask.inputFiles.slice(9))')
+        page.set_viewport_size({'width': 1280, 'height': 840})
+        expect(members.last).to_be_in_viewport(ratio=0.99)
+        page.set_viewport_size({'width': 980, 'height': 680})
+        expect(page.locator('.launch-bar__go')).to_be_in_viewport(ratio=1)
+        expect(members.nth(4)).to_be_in_viewport(ratio=0.99)
+        page.set_viewport_size({'width': 1680, 'height': 1050})
+        checks.append('small folders use on-demand search and the compact desktop keeps the launch button visible')
+        page.evaluate("""() => {
+          const folder = inputTask.inputEntries[0]
+          const videos = ['first', 'second', 'third'].map(name => `${folder.path}/${name}.mkv`)
+          inputTask.inputEntries = [{...folder, files: [...videos, ...folder.files]}]
+          for (const path of videos) {
+            inputTask.inputAudioTracks[path] = [1, 2].map(index => ({index, title: `Track ${index}`, language: 'en', channels: 2}))
+            inputTask.inputTrackSelection[path] = []
+          }
+        }""")
+        expect(members).to_have_count(12)
+        first_video = members.first
+        first_video.locator('.audio-track-picker__toggle').click()
+        tracks = first_video.locator('.n-checkbox')
+        tracks.first.click()
+        expect(members).to_have_count(12)
+        tracks.last.click()
+        assert page.evaluate("inputTask.inputTrackSelection['C:/session/first.mkv']") == [1, 2]
+        checks.append('ordinary track editing allows consecutive selections without switching to another issue')
+
+        file_filter = page.get_by_role('combobox', name='筛选文件')
+        file_filter.click()
+        page.get_by_role('option', name='多音轨', exact=True).click()
+        page.locator('.folder-search').click()
+        search.fill('second')
+        expect(members).to_have_count(1)
+        members.locator('.file-chip__remove').click()
+        expect(search).to_have_value('second')
+        expect(file_filter).to_contain_text('多音轨')
+        expect(members).to_have_count(0)
+        checks.append('removing an issue during a search preserves the query and multiple-track filter')
+
+        page.locator('.issue-button').click()
+        expect(members).to_have_count(1)
+        members.locator('.file-chip__remove').press('Enter')
+        expect(members).to_have_count(10)
+        expect(page.locator('.folder-toggle')).to_be_focused()
+        page.keyboard.press('Enter')
+        assert page.evaluate('inputTask.inputFiles.length') == 10
+        checks.append('removing the last filtered issue returns focus to the folder and protects remaining files')
+
+        page.locator('.folder-toggle').click()
+        file_filter.click()
+        page.get_by_role('option', name='多音轨', exact=True).click()
+        expect(members).to_have_count(1)
+        members.locator('.file-chip__remove').press('Enter')
+        expect(members).to_have_count(9)
+        expect(page.locator('.folder-toggle')).to_be_focused()
+        page.keyboard.press('Enter')
+        assert page.evaluate('inputTask.inputFiles.length') == 9
+        checks.append('removing the last multitrack video cannot arm removal of a newly visible audio file')
+
+        page.evaluate("""() => {
+          const folder = inputTask.inputEntries[0]
+          const video = `${folder.path}/last.mkv`
+          inputTask.inputEntries = [{...folder, files: [video]}, {kind: 'file', path: 'C:/keep.wav'}]
+          inputTask.inputAudioTracks[video] = [1, 2].map(index => ({index, title: `Track ${index}`, language: 'en', channels: 2}))
+          inputTask.inputTrackSelection[video] = []
+        }""")
+        page.locator('.issue-button').click()
+        members.locator('.file-chip__remove').press('Enter')
+        expect(page.locator('.file-list')).to_be_focused()
+        page.keyboard.press('Enter')
+        assert page.evaluate('inputTask.inputFiles') == ['C:/keep.wav']
+        checks.append('removing the entire issue folder cannot arm removal of the remaining loose file')
+
         page.evaluate('paths => { inputTask.clearInputFiles(); inputTask.addInputFiles(paths) }', original)
         checks.append('large folders open one page at a time and filtering preserves the full selection until removal')
 
@@ -654,6 +812,32 @@ with sync_playwright() as playwright:
         tta_guide.get_by_role('button', name='下一步', exact=True).click()
         expect(demo.locator('.parameter-field-guide[data-parameter="batch_size"]')).to_be_visible()
         checks.append('resuming the beginner guide at TTA displays the control and advances to batch size')
+
+        page.get_by_role('button', name='退出演示', exact=True).click()
+        expect(page.locator('.tutorial-data-host iframe')).to_have_count(0)
+        page.evaluate("location.hash = '#/results'")
+        expect(page.locator('.results-page')).to_be_visible()
+        page.evaluate('''async () => {
+          const { useTaskStore } = await import('/src/stores/task.ts')
+          useTaskStore().tasks = Array.from({ length: 50 }, (_, i) => ({
+            id: `result-${i}`, jobId: 'batch', batchIndex: i, status: 'done', model: 'Model A',
+            createdAt: i + 1, updatedAt: i + 2, input: `C:/takes/clip-${i}.wav`, output: 'C:/out',
+            files: [`${i}.wav`], outputs: [{ stem: 'vocals', path: `C:/out/${i}.wav` }], logs: [],
+          }))
+        }''')
+        search = page.locator('.results-toolbar__search input')
+        search.fill('clip-49.wav')
+        match = page.locator('.result-detail-card--match')
+        expect(match).to_have_count(0)
+        search.press('Enter')
+        expect(match).to_contain_text('clip-49.wav')
+        expect(match).to_be_in_viewport()
+        row = page.locator('.result-row__main')
+        row.click()
+        expect(match).to_have_count(0)
+        row.click()
+        expect(match).to_be_in_viewport()
+        checks.append('confirmed searches and manual expansion bring the matching file into view')
 
         assert not errors, errors
         (output / 'results.json').write_text(json.dumps({'checks': checks, 'errors': errors}, ensure_ascii=False, indent=2), encoding='utf-8')
