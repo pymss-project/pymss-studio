@@ -3,6 +3,7 @@ from __future__ import annotations
 import inspect
 import os
 import shutil
+import tempfile
 import threading
 import time
 import traceback
@@ -11,6 +12,8 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
+
+import yaml
 
 from worker_file_publish import publish_file_once
 from worker_models import (
@@ -23,6 +26,7 @@ from worker_models import (
     effective_source_for,
     get_any_model_entry,
     is_user_model_entry,
+    list_catalog_models,
     model_root,
     model_path_for,
     model_to_dict,
@@ -64,8 +68,24 @@ def _catalog_size_and_hash(entry: Any, relpath: str) -> tuple[int | None, str]:
     return (size if isinstance(size, int) and size > 0 else None), getattr(entry, "sha256", "") or ""
 
 
+def _validate_config_link(path: Path) -> None:
+    if path.is_symlink() and (not path.is_file() or not path.stat().st_size):
+        raise OSError(f"Model configuration symlink must point to a non-empty file: {path}")
+
+
 def _can_reuse_file(pymss_download: Any, entry: Any, relpath: str, dest: Path,
-                    size: int | None, digest: str, *, verify: bool, endpoint: str | None) -> bool:
+                    size: int | None, digest: str, *, verify: bool, endpoint: str | None, force: bool = False) -> bool:
+    if relpath == getattr(entry, "config_relpath", None) and dest.is_file() and dest.stat().st_size:
+        if not force or dest.is_symlink():
+            return True
+        # A force download can repair a truncated config, but must preserve valid local edits.
+        try:
+            document = yaml.compose(dest.read_text(encoding="utf-8"), Loader=yaml.BaseLoader)
+        except (UnicodeError, yaml.YAMLError):
+            return False
+        return isinstance(document, yaml.MappingNode) and bool(document.value)
+    if force:
+        return False
     secondary = bool(getattr(entry, "relpath", None)) and relpath != entry.relpath
     if verify and endpoint is None and size is None and not digest and not secondary:
         return False
@@ -87,6 +107,10 @@ def _download_file_index(pymss_download: Any, entry: Any, files: list[tuple[str,
                          timeout: int, proxy: str | None, task_id: str | None,
                          verify_remote: bool = False,
                          file_index: Any = _UNFETCHED_FILE_INDEX) -> Any:
+    # Check before resolving a remote index or transferring the (usually much larger) weights.
+    for relpath, dest in files:
+        if relpath == getattr(entry, "config_relpath", None):
+            _validate_config_link(dest)
     if not verify or endpoint is not None:
         return None
     if file_index is not _UNFETCHED_FILE_INDEX:
@@ -104,13 +128,19 @@ def _download_file_index(pymss_download: Any, entry: Any, files: list[tuple[str,
 
 def _expected_file_metadata(pymss_download: Any, entry: Any, relpath: str, index: Any, *,
                             verify: bool, endpoint: str | None) -> tuple[Any, Any]:
+    if not verify or endpoint is not None:
+        return pymss_download._expected_size_and_hash(relpath, None)
     size, digest = pymss_download._expected_size_and_hash(relpath, index)
-    if verify and endpoint is None:
-        local_size, local_digest = _catalog_size_and_hash(entry, relpath)
-        size = size if size is not None else local_size
-        if not digest and local_digest:
-            digest = local_digest
-    return size, digest
+    if relpath == getattr(entry, "config_relpath", None):
+        # A newer remote YAML and the catalog can describe different revisions.
+        if size is not None or digest:
+            return size, digest
+        size = getattr(entry, "config_size_bytes", 0)
+        return (size if type(size) is int and size > 0 else None), getattr(entry, "config_sha256", "") or ""
+    local_size, local_digest = _catalog_size_and_hash(entry, relpath)
+    if not digest and local_digest:
+        digest = local_digest
+    return (size if size is not None else local_size), digest
 
 
 def _download_file_with_aria2_env(
@@ -175,6 +205,78 @@ def _stage_catalog_config(parent: Path) -> Iterator[Path]:
                 raise
 
 
+def _catalog_config_entries(directory: str):
+    seen: set[Path] = set()
+    for entry in list_catalog_models(supported=True):
+        if effective_source_for(entry) != "catalog" or not entry.config_sha256 or not entry.legacy_config_sha256:
+            continue
+        path = config_path_for(entry, directory)
+        if path is not None and path not in seen:
+            seen.add(path)
+            yield entry, path
+
+
+def cmd_prepare_catalog_configs(payload: dict[str, Any]) -> int:
+    """Fetch updates under shared runtime access, without changing any installed YAML."""
+    from pymss import model_download
+
+    if not hasattr(model_download, "prepare_catalog_config"):
+        emit("catalog_configs_prepared", {"unsupported": True})
+        return 0
+    directory = str(model_root(payload.get("modelDir") or None))
+    source = payload.get("source") or "modelscope"
+    proxy = effective_proxy_url()
+    prepare_pymss_download(model_download, None, download_method="urllib")
+    pending = {}
+    counts = {"updated": 0, "custom": 0, "current": 0, "failed": 0}
+    consecutive_failures = 0
+    for entry, path in _catalog_config_entries(directory):
+        if not path.is_file():
+            continue
+        try:
+            status, original = model_download.prepare_catalog_config(
+                entry, directory, payload["stagingDir"], source=source, proxy=proxy,
+            )
+        except (OSError, model_download.DownloadError) as exc:
+            counts["failed"] += 1
+            _emit_download_log(None, "warning", f"Configuration update failed for {entry.name}: {exc}")
+            consecutive_failures += 1
+            if consecutive_failures >= 3:
+                counts["interrupted"] = True
+                break
+            continue
+        if status == "prepared":
+            consecutive_failures = 0
+            pending[entry.config_relpath] = original
+        elif status in counts:
+            counts[status] += 1
+    emit("catalog_configs_prepared", {**counts, "pending": pending, "directory": directory})
+    return 0
+
+
+def cmd_sync_catalog_configs(payload: dict[str, Any]) -> int:
+    """Only the local commit phase runs with exclusive access."""
+    from pymss import model_download
+
+    plan = payload["plan"]
+    pending = plan.pop("pending")
+    directory = plan.pop("directory")
+    for entry, path in _catalog_config_entries(directory):
+        original = pending.pop(entry.config_relpath, None)
+        if not original:
+            continue
+        try:
+            with catalog_config_operation(path):
+                status = model_download.publish_catalog_config(entry, directory, payload["stagingDir"], original)
+        except (OSError, model_download.DownloadError) as exc:
+            _emit_download_log(None, "warning", f"Configuration publication failed for {entry.name}: {exc}")
+            status = "failed"
+        plan[status if status in plan else "failed"] += 1
+    plan["failed"] += len(pending)
+    emit("catalog_configs_synced", plan)
+    return 0
+
+
 def ensure_catalog_config(entry: Any, model_dir: str | None, source: str) -> None:
     """Fetch only the catalog YAML when the user asks to read inherited parameters."""
     if is_user_model_entry(entry) or not entry.config_relpath:
@@ -183,6 +285,7 @@ def ensure_catalog_config(entry: Any, model_dir: str | None, source: str) -> Non
     if path is None:
         return
     with catalog_config_operation(path) as revision_path:
+        _validate_config_link(path)
         if path.is_file():
             return
         revision = catalog_config_revision(revision_path)
@@ -243,10 +346,13 @@ def download_studio_model(
         expected_size, expected_sha256 = _expected_file_metadata(
             pymss_download, entry, relpath, index, verify=verify, endpoint=endpoint,
         )
-        if not force and _can_reuse_file(pymss_download, entry, relpath, dest, expected_size,
-                                         expected_sha256, verify=verify, endpoint=endpoint):
+        if _can_reuse_file(pymss_download, entry, relpath, dest, expected_size,
+                           expected_sha256, verify=verify, endpoint=endpoint, force=force):
             skipped.append(str(dest))
             continue
+        if force and relpath == getattr(entry, "config_relpath", None) and dest.is_file() and dest.stat().st_size:
+            with tempfile.NamedTemporaryFile(dir=dest.parent, prefix=dest.name + ".", suffix=".bak", delete=False) as backup:
+                backup.write(dest.read_bytes())
         download_kwargs: dict[str, Any] = {"timeout": timeout}
         download_file_params = inspect.signature(download_file).parameters
         if "progress_callback" in download_file_params:
@@ -509,8 +615,8 @@ def cmd_download_model(payload: dict[str, Any]) -> int:
                 pymss_model_download, entry, relpath, index, verify=True, endpoint=endpoint,
             )
             expected_sizes[str(dest)] = int(expected_size or 0)
-            if not force and _can_reuse_file(pymss_model_download, entry, relpath, dest, expected_size,
-                                             expected_sha256, verify=True, endpoint=endpoint):
+            if _can_reuse_file(pymss_model_download, entry, relpath, dest, expected_size,
+                               expected_sha256, verify=True, endpoint=endpoint, force=force):
                 already_done.add(str(dest))
                 if not expected_sizes[str(dest)]:
                     expected_sizes[str(dest)] = dest.stat().st_size

@@ -106,8 +106,14 @@ pub(crate) fn runtime_release_requested(root: &Path) -> bool {
         .and_then(|metadata| metadata.modified())
         .is_ok_and(|modified| modified.elapsed().is_ok_and(|age| age < RUNTIME_RELEASE_TTL))
 }
+
 pub(crate) const MIGRATION: &str = ".pymss-cli-migration.lock";
 pub(crate) const MODELS: &str = ".pymss-cli-models.lock";
+
+/// Keep the selected model directory stable without blocking other readers.
+pub(crate) fn model_directory_reader(settings: &Path) -> AppResult<File> {
+    resource(settings, MIGRATION, false)
+}
 
 #[cfg(target_os = "macos")]
 pub(crate) fn installed_application(target: &Path, exclusive: bool) -> AppResult<File> {
@@ -191,6 +197,19 @@ pub(crate) fn application(root: &Path, exclusive: bool) -> AppResult<Option<File
 #[cfg(test)]
 mod inference_tests {
     use super::*;
+
+    #[test]
+    fn config_sync_excludes_directory_migration_but_allows_cli_readers() {
+        let tmp = tempfile::tempdir().unwrap();
+        let settings = tmp.path();
+        {
+            let _sync = model_directory_reader(settings).unwrap();
+            let _cli = model_directory_reader(settings).unwrap();
+            assert!(resource(settings, MIGRATION, true).is_err());
+        }
+        let _migration = resource(settings, MIGRATION, true).unwrap();
+        assert!(model_directory_reader(settings).is_err());
+    }
 
     #[test]
     fn only_managed_cpu_environments_can_skip_auto_device_leases() {

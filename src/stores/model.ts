@@ -12,6 +12,7 @@ import { matchesModelQuery } from '@/utils/modelSearch'
 import { matchesModelCategory } from '@/utils/modelCategory'
 import { MODEL_LIBRARY_PAGE_SIZES, normalizePageSize } from '@/utils/pagination'
 import { matchesModelSource, type ModelSourceFilter } from '@/utils/modelSource'
+import i18n from '@/i18n'
 import { useAppStore } from '@/stores/app'
 import { registerWindowCloseGuard } from '@/utils/windowCloseGuards'
 import { inferenceChunkSizeIssue, normalizeInferenceParamMeta, type InferenceParamMeta } from '@/features/inference/sampleStep'
@@ -478,6 +479,7 @@ export const useModelStore = defineStore('model', () => {
   /** Models waiting for a free slot in a batch download, in start order. Not persisted. */
   const downloadQueue = ref<string[]>([])
   const downloadsClosing = ref(false)
+  const syncingConfigs = ref(false)
   const deleteTasks = ref<Record<string, DeleteTask>>({})
   const deleteTaskIndex = ref<Record<string, string>>({})
   const pendingModelDeletions = ref(new Map<string, number>())
@@ -510,6 +512,19 @@ export const useModelStore = defineStore('model', () => {
     progress: 0,
     message: '',
   })
+
+  const customModelWrites = ref(0)
+  const modelDirectoryBusy = computed(() => syncingConfigs.value || downloadQueue.value.length > 0
+    || batchDeleteState.value.active || residualCleanupState.value.active
+    || customImportState.value.status === 'importing' || customModelWrites.value > 0
+    || Object.values(deleteTasks.value).some(task => !isDeleteTaskTerminal(task))
+    || Object.values(downloadTasks.value).some(task => isActiveDownloadStatus(task.status)))
+
+  function assertModelWritable() {
+    if (syncingConfigs.value || useSettingsStore().isModelDirMigrating) {
+      throw new Error(i18n.global.t('models.modelWriteBlocked'))
+    }
+  }
 
   let saveTimer: ReturnType<typeof setTimeout> | null = null
   let persistErrorReported = false
@@ -1244,7 +1259,32 @@ export const useModelStore = defineStore('model', () => {
     }
   }
 
+  async function syncCatalogConfigs() {
+    const settings = useSettingsStore()
+    if (modelDirectoryBusy.value || settings.isModelDirMigrating) throw new Error('RUNTIME_BUSY')
+    syncingConfigs.value = true
+    try {
+      const result = await invoke<{
+        unsupported?: boolean; interrupted?: boolean; updated: number; custom: number; failed: number
+      }>('sync_catalog_configs', { payload: { modelDir: settings.modelDir || null, source: settings.downloadSource } })
+      if (result.updated) {
+        modelInferenceRevision.value++
+        await loadModels()
+        await loadModelStorageSummary({ force: true })
+      }
+      return result
+    } finally {
+      syncingConfigs.value = false
+      pumpDownloadQueue()
+    }
+  }
+
   async function downloadModel(name: string, force = false): Promise<boolean> {
+    if (syncingConfigs.value) {
+      enqueueBatchDownload([name])
+      return false
+    }
+    assertModelWritable()
     removeQueuedDownload(name)
     if (downloadsClosing.value) return false
     const app = useAppStore()
@@ -1384,7 +1424,7 @@ export const useModelStore = defineStore('model', () => {
 
   /** Starts queued downloads while slots are free. */
   function pumpDownloadQueue() {
-    if (downloadsClosing.value) return
+    if (downloadsClosing.value || syncingConfigs.value) return
     while (downloadQueue.value.length) {
       const activeCount = Object.values(downloadTasks.value).filter((task) => isActiveDownloadStatus(task.status)).length
       const { start } = takeQueuedDownloads(downloadQueue.value, activeCount, BATCH_DOWNLOAD_CONCURRENCY)
@@ -1403,6 +1443,7 @@ export const useModelStore = defineStore('model', () => {
 
   /** Queues models for download. Returns how many were added. */
   function enqueueBatchDownload(names: string[]) {
+    if (useSettingsStore().isModelDirMigrating) return 0
     const before = downloadQueue.value.length
     downloadQueue.value = enqueueDownloads(downloadQueue.value, names, (name) => !canQueueDownload(name))
     const added = downloadQueue.value.length - before
@@ -1421,6 +1462,7 @@ export const useModelStore = defineStore('model', () => {
   watch(downloadTasks, () => pumpDownloadQueue(), { deep: true })
 
   async function deleteModel(name: string, source: 'single' | 'batch' = 'single') {
+    assertModelWritable()
     const existingTask = deleteTasks.value[name]
     if (existingTask && !isDeleteTaskTerminal(existingTask)) {
       throw new Error('Model deletion already in progress')
@@ -1591,6 +1633,7 @@ export const useModelStore = defineStore('model', () => {
   }
 
   async function deleteStorageModels(targets: ModelStorageDeleteTarget[]) {
+    assertModelWritable()
     // Keep every target reserved until its deletion settles, including targets waiting their turn.
     for (const target of targets) {
       if (target.kind !== 'catalog') continue
@@ -1675,6 +1718,7 @@ export const useModelStore = defineStore('model', () => {
   }
 
   async function cleanupModelResidualFiles() {
+    assertModelWritable()
     const settings = useSettingsStore()
     const taskId = `cleanup_residual_${Date.now()}`
     residualCleanupState.value = {
@@ -1780,6 +1824,7 @@ export const useModelStore = defineStore('model', () => {
       message: '',
     }
     try {
+      assertModelWritable()
       // The configured model directory travels with the request: copies must land beside the
       // catalog models, and the worker's PYMSS_MODEL_DIR only ever holds the default location.
       await invoke('start_custom_model_import', {
@@ -1811,21 +1856,29 @@ export const useModelStore = defineStore('model', () => {
     customImportState.value = { taskId: '', name: '', status: 'idle', stage: '', progress: 0, message: '' }
   }
 
+  async function writeCustomModel<T>(command: string, payload: Record<string, unknown>) {
+    assertModelWritable()
+    customModelWrites.value++
+    try {
+      const result = await invoke<T>(command, { payload })
+      await loadModels()
+      return result
+    } finally {
+      customModelWrites.value--
+    }
+  }
+
   async function removeCustomModel(name: string, deleteFiles = false) {
     const settings = useSettingsStore()
-    const result = await invoke<CustomModelRemoval>('unregister_custom_model', {
-      payload: { name, deleteFiles, modelDir: settings.modelDir || null },
+    return writeCustomModel<CustomModelRemoval>('unregister_custom_model', {
+      name, deleteFiles, modelDir: settings.modelDir || null,
     })
-    await loadModels()
-    return result
   }
 
   async function relinkCustomModel(name: string, modelPath: string, configPath?: string | null) {
-    const result = await invoke<{ name: string }>('relink_custom_model', {
-      payload: { name, modelPath, configPath: configPath || null },
+    return writeCustomModel<{ name: string }>('relink_custom_model', {
+      name, modelPath, configPath: configPath || null,
     })
-    await loadModels()
-    return result
   }
 
   // Freeze before other close guards can release runtime waits or download slots.
@@ -1888,6 +1941,9 @@ export const useModelStore = defineStore('model', () => {
     deleteTasks,
     modelStorageSummary,
     storageLoading,
+    syncingConfigs,
+    modelDirectoryBusy,
+    syncCatalogConfigs,
     batchDeleteState,
     residualCleanupState,
     customImportState,

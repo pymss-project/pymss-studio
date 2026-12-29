@@ -89,6 +89,7 @@ const {
   deleteTasks,
   modelStorageSummary,
   storageLoading,
+  syncingConfigs,
   modelPreferences,
   batchDeleteState,
   residualCleanupState,
@@ -391,7 +392,7 @@ const storageModels = computed<StorageListItem[]>(() => {
 
 const allStorageModelsByKey = computed(() => new Map(allStorageModels.value.map(item => [item.selectionKey, item])))
 const storageSelection = computed(() => new Set(selectedStorageModels.value))
-const storageBusy = computed(() => storageLoading.value || batchDeleteState.value.active || residualCleanupState.value.active)
+const storageBusy = computed(() => syncingConfigs.value || storageLoading.value || batchDeleteState.value.active || residualCleanupState.value.active)
 const selectableStorageModels = computed(() => storageModels.value.filter(item => canSelectStorageItem(item) || storageSelection.value.has(item.selectionKey)))
 const storageVisibleKeys = computed(() => new Set(storageModels.value.map(item => item.selectionKey)))
 const allStorageSelected = computed(() => selectableStorageModels.value.length > 0 && selectableStorageModels.value.every(item => storageSelection.value.has(item.selectionKey)))
@@ -1691,6 +1692,7 @@ async function downloadModel(model: ModelEntry, event?: MouseEvent) {
   try {
     const started = await modelStore.downloadModel(model.name)
     if (started) message.success(t('models.downloadStarted'))
+    else if (isQueuedDownload(model.name)) message.info(t('models.batchDownloadQueued', { count: 1 }))
   } catch (err) {
     message.error(err instanceof Error ? err.message : String(err))
   }
@@ -1731,6 +1733,10 @@ function confirmBatchDownload() {
     positiveText: t('common.confirm'),
     negativeText: t('common.cancel'),
     onPositiveClick: () => {
+      if (settings.isModelDirMigrating) {
+        message.warning(t('models.modelWriteBlocked'))
+        return
+      }
       if (settings.modelDir !== directory) {
         message.warning(t('models.batchDirectoryChanged'))
         return
@@ -1807,6 +1813,10 @@ watch(downloadTasks, (value) => {
 
 function confirmDeleteModel(model: ModelEntry) {
   if (isDeletingModel(model.name)) return
+  if (syncingConfigs.value || settings.isModelDirMigrating) {
+    message.warning(t('models.modelWriteBlocked'))
+    return
+  }
   dialog.warning({
     title: t('models.deleteConfirmTitle'),
     content: t('models.deleteConfirmContent'),
@@ -1901,6 +1911,36 @@ async function refreshStorage(force = true) {
   } catch (err) {
     storageError.value = t('models.storageRefreshFailed', { detail: errorText(err) })
   }
+}
+
+function confirmConfigSync() {
+  if (storageBusy.value) return
+  dialog.warning({
+    title: t('models.syncConfigs'),
+    content: t('models.syncConfigsConfirm'),
+    positiveText: t('models.syncConfigs'),
+    negativeText: t('common.cancel'),
+    onPositiveClick: async () => {
+      if (storageBusy.value || taskStore.runningTasks.length) {
+        message.warning(t('models.syncConfigsBusy'))
+        return
+      }
+      try {
+        const result = await modelStore.syncCatalogConfigs()
+        if (result.unsupported) {
+          message.warning(t('models.syncConfigsUnsupported'))
+          return
+        }
+        const summary = t(result.interrupted ? 'models.syncConfigsInterrupted' : 'models.syncConfigsResult', result)
+        if (result.failed) message.warning(summary)
+        else message.success(summary)
+      } catch (error) {
+        const detail = errorText(error)
+        if (detail.includes('RUNTIME_BUSY')) message.warning(t('models.syncConfigsBusy'))
+        else message.error(detail)
+      }
+    },
+  })
 }
 
 function openModelDir() {
@@ -2899,6 +2939,9 @@ watch(() => route.query.parameters, async value => {
             <code :title="modelStorageSummary?.modelDir || modelDir || settings.modelDir">{{ modelStorageSummary?.modelDir || modelDir || settings.modelDir || '?' }}</code>
             <n-button size="small" quaternary :loading="storageLoading" :disabled="storageBusy" @click="refreshStorage()">
               <template #icon><n-icon :component="RefreshOutline" /></template>{{ t('models.storageRefresh') }}
+            </n-button>
+            <n-button v-if="!isTutorialFrame()" size="small" quaternary :loading="syncingConfigs" :disabled="storageBusy" @click="confirmConfigSync">
+              {{ t('models.syncConfigs') }}
             </n-button>
             <n-button size="small" quaternary @click="openModelDir">
               <template #icon><n-icon :component="FolderOpenOutline" /></template>{{ t('models.openModelDir') }}
@@ -4094,6 +4137,7 @@ watch(() => route.query.parameters, async value => {
 
 .storage-dir {
   display: flex;
+  flex-wrap: wrap;
   gap: 8px;
   align-items: center;
   min-width: 0;

@@ -20,10 +20,13 @@ else:
     import _bootstrap as _worker_test_bootstrap
 
 from worker_download import (
+    _expected_file_metadata,
     _make_pymss_progress_adapter,
     _pymss_reports_progress,
     _watch_download_progress,
     cmd_download_model,
+    cmd_prepare_catalog_configs,
+    cmd_sync_catalog_configs,
     download_studio_model,
     ensure_catalog_config,
     files_for_studio_model,
@@ -31,6 +34,7 @@ from worker_download import (
 )
 from worker_models import (
     CATALOG_CONFIG_STAGING_PREFIX,
+    ModelEntry,
     _scan_root_file_sizes,
     catalog_config_staging_lock,
     cmd_cleanup_model_residual_files,
@@ -63,6 +67,12 @@ class WorkflowConfigDownloadTest(unittest.TestCase):
         self.assertTrue(self.config.is_file())
         self.assertFalse(self.weights.exists())
         self.download.assert_called_once()
+
+    def test_config_only_download_rejects_dangling_link_before_transfer(self):
+        with mock.patch.object(Path, "is_symlink", lambda path: path == self.config):
+            with self.assertRaisesRegex(OSError, "symlink"):
+                ensure_catalog_config(self.entry, str(self.directory), "modelscope")
+        self.download.assert_not_called()
 
     def test_failed_transfer_and_concurrent_install_do_not_overwrite_config(self):
         self.download.side_effect = OSError("offline")
@@ -178,6 +188,125 @@ class WorkflowConfigDownloadTest(unittest.TestCase):
             self.assertEqual(cmd_cleanup_model_residual_files({"modelDir": str(model_root)}), 0)
         self.assertEqual(emit.call_args.args[1]["deleted"], [str(config)])
         self.assertFalse(config.exists())
+
+
+class ConfigSyncTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(mock.patch("worker_models._debug_dir", return_value=self.root / "debug"))
+        self.emit = self.enterContext(mock.patch("worker_download.emit"))
+        self.enterContext(mock.patch("worker_download.effective_proxy_url", return_value=""))
+        self.sdk = ModuleType("pymss.model_download")
+        self.sdk.DownloadError = RuntimeError
+        self.enterContext(mock.patch.dict(sys.modules, {"pymss": SimpleNamespace(model_download=self.sdk)}))
+        self.payload = {"modelDir": str(self.root), "source": "huggingface", "stagingDir": str(self.root / "staging")}
+
+    def entry(self, name, path, **fields):
+        return ModelEntry.from_dict({
+            "name": name, "relpath": name + ".ckpt", "config_relpath": path, "supported": True,
+            "config_sha256": "a" * 64, "config_size_bytes": 128, "legacy_config_sha256": ["b" * 64], **fields,
+        })
+
+    def test_old_runtime_reports_unsupported_without_downloading(self):
+        self.assertEqual(cmd_prepare_catalog_configs(self.payload), 0)
+        self.emit.assert_called_once_with("catalog_configs_prepared", {"unsupported": True})
+
+    def test_explicit_sync_skips_debug_and_missing_entries_and_deduplicates_paths(self):
+        entries = [self.entry("a", "shared.yaml"), self.entry("b", "shared.yaml"), self.entry("c", "missing.yaml"),
+                   self.entry("d", "local.yaml"), self.entry("e", "debug.yaml", debug_source="debug"),
+                   self.entry("f", "offline.yaml"), self.entry("g", "old.yaml", legacy_config_sha256=[])]
+        for entry in entries:
+            if entry.name != "c":
+                (self.root / entry.config_relpath).write_text("inference: {batch_size: 4}", encoding="utf-8")
+        self.sdk.prepare_catalog_config = mock.Mock(side_effect=[("prepared", "b" * 64), ("custom", None), OSError("offline")])
+        self.sdk.publish_catalog_config = mock.Mock(return_value="updated")
+        with mock.patch("worker_download.list_catalog_models", return_value=entries):
+            self.assertEqual(cmd_prepare_catalog_configs(self.payload), 0)
+            plan = self.emit.call_args.args[1]
+            self.assertEqual(plan["pending"], {"shared.yaml": "b" * 64})
+            self.sdk.publish_catalog_config.assert_not_called()
+            self.assertEqual(cmd_sync_catalog_configs({**self.payload, "plan": plan}), 0)
+        self.sdk.publish_catalog_config.assert_called_once_with(entries[0], str(self.root), self.payload["stagingDir"], "b" * 64)
+        self.assertEqual([call.args[0].name for call in self.sdk.prepare_catalog_config.call_args_list], ["a", "d", "f"])
+        self.assertEqual(self.sdk.prepare_catalog_config.call_args.kwargs, {"source": "huggingface", "proxy": ""})
+        self.emit.assert_called_with("catalog_configs_synced", {"updated": 1, "custom": 1, "current": 0, "failed": 1})
+
+    def test_connection_failures_stop_before_the_entire_catalog_times_out(self):
+        entries = [self.entry(str(i), f"{i}.yaml") for i in range(12)]
+        for entry in entries:
+            (self.root / entry.config_relpath).write_bytes(b"local")
+        self.sdk.prepare_catalog_config = mock.Mock(side_effect=self.sdk.DownloadError("timeout"))
+        with mock.patch("worker_download.list_catalog_models", return_value=entries):
+            self.assertEqual(cmd_prepare_catalog_configs(self.payload), 0)
+        plan = self.emit.call_args.args[1]
+        self.assertTrue(plan["interrupted"])
+        self.assertEqual(plan["pending"], {})
+        self.assertEqual(plan["failed"], 3)
+        self.assertEqual(self.sdk.prepare_catalog_config.call_count, 3)
+
+    def test_config_download_metadata_respects_verification_endpoint_and_remote_index(self):
+        entry = self.entry("model", "model.yaml")
+        self.sdk._expected_size_and_hash = lambda key, index: (index or {}).get(key, (None, ""))
+        def expected(*, verify=True, endpoint=None, index=None):
+            return _expected_file_metadata(self.sdk, entry, entry.config_relpath, index, verify=verify, endpoint=endpoint)
+
+        index = {entry.config_relpath: (72, "f" * 64)}
+        self.assertEqual(expected(), (128, "a" * 64))
+        self.assertEqual(expected(verify=False), (None, ""))
+        self.assertEqual(expected(endpoint="https://custom.test"), (None, ""))
+        self.assertEqual(expected(index=index), index[entry.config_relpath])
+        entry = self.entry("model", "model.yaml", config_size_bytes=-1, legacy_config_sha256="a" * 64)
+        self.assertEqual(expected(), (None, "a" * 64))
+        self.assertEqual(entry.legacy_config_sha256, ())
+
+    def test_force_repairs_only_malformed_config_and_keeps_original(self):
+        entry = self.entry("model", "model.yaml")
+        path = self.root / entry.config_relpath
+        path.write_bytes(b"inference: [")
+        self.sdk.remote_url = mock.Mock(return_value="https://example.test/model.yaml")
+        self.sdk._expected_size_and_hash = mock.Mock(return_value=(None, ""))
+        self.sdk._download_file = mock.Mock(side_effect=lambda url, dest, *args, **kw: dest.write_bytes(b"inference: {}"))
+        for force in (False, True, True):
+            download_studio_model(self.sdk, entry.name, [(entry.config_relpath, path)], entry=entry, force=force)
+            if not force:
+                self.sdk._download_file.assert_not_called()
+        self.sdk._download_file.assert_called_once()
+        self.assertEqual(path.read_bytes(), b"inference: {}")
+        self.assertEqual([file.read_bytes() for file in self.root.glob("*.bak")], [b"inference: ["])
+
+    def test_unusable_config_link_blocks_even_forced_downloads_before_weights(self):
+        entry = self.entry("model", "model.yaml")
+        path = self.root / entry.config_relpath
+        files = [(entry.relpath, self.root / entry.relpath), (entry.config_relpath, path)]
+        self.sdk._expected_size_and_hash = mock.Mock(return_value=(None, ""))
+        self.sdk.remote_url = mock.Mock(return_value="https://example.test/model")
+        self.sdk._download_file = mock.Mock()
+        with mock.patch.object(Path, "is_symlink", lambda dest: dest == path):
+            with self.assertRaisesRegex(OSError, "symlink"):
+                download_studio_model(self.sdk, entry.name, files, entry=entry)
+            path.touch()
+            with self.assertRaisesRegex(OSError, "symlink"):
+                download_studio_model(self.sdk, entry.name, files, entry=entry, force=True, file_index=None)
+            self.sdk._download_file.assert_not_called()
+            path.write_bytes(b"local")
+            result = download_studio_model(self.sdk, entry.name, files, entry=entry, force=True)
+            self.assertEqual(result["skipped"], [str(path)])
+            self.sdk._download_file.assert_called_once()
+
+    def test_new_configuration_uses_catalog_hash_and_existing_edits_are_preserved(self):
+        entry = self.entry("model", "model.yaml")
+        path = self.root / entry.config_relpath
+        self.sdk._expected_size_and_hash = mock.Mock(return_value=(None, ""))
+        self.sdk.remote_url = mock.Mock(return_value="https://example.test/model.yaml")
+        self.sdk._download_file = mock.Mock()
+        def download(force):
+            return download_studio_model(self.sdk, entry.name, [(entry.config_relpath, path)], entry=entry, force=force)
+        download(False)
+        self.assertEqual(self.sdk._download_file.call_args.args[1:], (path, 128, "a" * 64))
+        path.write_text("inference: {batch_size: 8}", encoding="utf-8")
+        for force in (False, True):
+            self.assertEqual(download(force)["skipped"], [str(path)])
+        self.sdk._download_file.assert_called_once()
 
 
 class EffectiveProxyUrlTest(unittest.TestCase):

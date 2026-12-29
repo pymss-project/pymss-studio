@@ -20,7 +20,7 @@ import {
   SCALE_FACTOR_MIN,
   SCALE_FACTOR_STEP,
 } from '@/utils/appZoom'
-import { normalizeLocaleSetting, setLocale, type LocaleSetting } from '@/i18n'
+import i18n, { normalizeLocaleSetting, setLocale, type LocaleSetting } from '@/i18n'
 import { isTauriRuntime, loadAppStore, saveAppStore } from '@/utils/appStore'
 import { isMainTaskOwner } from '@/utils/taskOwner'
 import { requestEditorExportPreference, type EditorExportPreference } from '@/features/editor/bootstrap'
@@ -625,6 +625,11 @@ export const useSettingsStore = defineStore('settings', () => {
     }
   }
 
+  async function ensureModelDirectoryIdle() {
+    const { useModelStore } = await import('@/stores/model')
+    if (useModelStore().modelDirectoryBusy) throw new Error(i18n.global.t('settings.modelDirChangeBlocked'))
+  }
+
   async function prepareModelDirChange(targetDir: string) {
     const payload = normalizePrepareModelDirChangePayload(await invoke<PrepareModelDirChangePayload>('prepare_model_dir_change', {
       payload: {
@@ -637,6 +642,8 @@ export const useSettingsStore = defineStore('settings', () => {
       return { outcome: 'noop' as const, payload }
     }
 
+    // A config sync or download can start while the target directory is being checked.
+    await ensureModelDirectoryIdle()
     if (payload.fileCount <= 0) {
       await applyModelDirWithoutMigration(payload.targetModelDir)
       return { outcome: 'switched' as const, payload }
@@ -661,6 +668,7 @@ export const useSettingsStore = defineStore('settings', () => {
   }
 
   async function confirmModelDirMigration() {
+    await ensureModelDirectoryIdle()
     const preparation = modelDirMigrationState.value.preparation
     if (!preparation) {
       throw new Error('No model directory migration is pending confirmation')

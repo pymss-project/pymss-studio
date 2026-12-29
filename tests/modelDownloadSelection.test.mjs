@@ -6,10 +6,11 @@ import ts from 'typescript'
 import { parse } from 'vue/compiler-sfc'
 import { computed, h, nextTick, reactive, ref, watch } from 'vue'
 import { BATCH_DOWNLOAD_CONCURRENCY, isActiveDownloadStatus } from '../src/utils/downloadQueue.ts'
+import { TERMINAL_TASK_STATUSES } from '../src/features/tasks/lifecycle.ts'
 import { applyLibraryIntent, resolveParameters } from '../src/features/inference/parameters.ts'
 
 const source = ts.createSourceFile('models.ts', parse(readFileSync(new URL('../src/views/ModelsView.vue', import.meta.url), 'utf8')).descriptor.scriptSetup.content, ts.ScriptTarget.Latest, true)
-const functions = new Set(['isDeletingModel', 'isDownloadSelectable', 'isQueuedDownload', 'canSelectBatchModel', 'canEditModelParameters',
+const functions = new Set(['confirmConfigSync', 'confirmDeleteModel', 'isDeletingModel', 'isDownloadSelectable', 'isQueuedDownload', 'canSelectBatchModel', 'canEditModelParameters',
   'toggleBatchSelectMode', 'isBatchSelected', 'setBatchSelected', 'selectBatchPage', 'selectBatchFiltered', 'clearBatchSelection',
   'resetBatchRange', 'selectBatchModel',
   'handleModelCardClick', 'confirmBatchDownload', 'openBatchEditor', 'closeBatchEditor', 'buildBatchPreview', 'applyBatch',
@@ -64,7 +65,7 @@ function environment(t) {
     findModelEntry: name => modelStore.models.find(model => model.name === name), selectModel: model => opened.push(model.name),
     resolutionOf: model => model?.inferenceParamMeta?.resolution,
     finishBatchDragSelection() { finishedDrags++ }, window: { getSelection: () => null },
-    settings: reactive({ modelDir: '/models' }), dialog: { info: options => { confirmation = options } },
+    settings: reactive({ modelDir: '/models' }), dialog: { info: options => { confirmation = options }, warning: options => { confirmation = options } },
     t: (key, args = {}) => key + ':' + JSON.stringify(args), formatBytes: bytes => String(bytes),
     message: Object.fromEntries(['success', 'info', 'warning', 'error'].map(level => [level, text => messages.push({ level, text })])),
     studioLog: { error() {} },
@@ -251,4 +252,38 @@ test('successful parameter application closes the editor but keeps multi-selecti
   assert.equal(h.view.showBatchEditor.value, false)
   assert.equal(h.view.batchSelectMode.value, true)
   assert.deepEqual(selected(h), ['downloaded'])
+})
+
+test('configuration confirmation rechecks queued tasks and allows terminal history', async t => {
+  const h = environment(t)
+  const taskSource = ts.createSourceFile('task.ts', readFileSync(new URL('../src/stores/task.ts', import.meta.url), 'utf8'), ts.ScriptTarget.Latest, true)
+  const store = taskSource.statements.find(statement => ts.isVariableStatement(statement)
+    && statement.declarationList.declarations.some(item => item.name.getText(taskSource) === 'useTaskStore'))
+  const running = store.declarationList.declarations[0].initializer.arguments[1].body.statements.find(statement =>
+    ts.isVariableStatement(statement) && statement.declarationList.declarations.some(item => item.name.getText(taskSource) === 'runningTasks'))
+  const tasks = ref([])
+  const runningTasks = vm.runInNewContext(`${running.getText(taskSource)}; runningTasks`, {
+    computed, tasks, TERMINAL_STATUSES: TERMINAL_TASK_STATUSES,
+  })
+  h.state.taskStore = reactive({ runningTasks })
+  h.state.storageBusy = ref(false)
+  let calls = 0
+  h.modelStore.syncCatalogConfigs = async () => { calls++; return { updated: 0 } }
+  h.view.confirmConfigSync()
+  tasks.value.push({ status: 'queued' })
+  await h.confirmation().onPositiveClick()
+  assert.equal(calls, 0)
+  assert.match(h.messages.at(-1).text, /models.syncConfigsBusy/)
+  tasks.value = TERMINAL_TASK_STATUSES.map(status => ({ status }))
+  h.view.confirmConfigSync()
+  await h.confirmation().onPositiveClick()
+  assert.equal(calls, 1)
+})
+
+test('single deletion warns before opening a confirmation during configuration sync', t => {
+  const h = environment(t)
+  h.state.syncingConfigs = ref(true)
+  h.view.confirmDeleteModel(h.models.find(model => model.name === 'downloaded'))
+  assert.equal(h.confirmation(), undefined)
+  assert.match(h.messages.at(-1).text, /models.modelWriteBlocked/)
 })

@@ -225,6 +225,7 @@ fn main() {
             commands::app_cmd::list_audio_files,
             commands::app_cmd::list_editor_projects,
             commands::app_cmd::list_models,
+            commands::app_cmd::sync_catalog_configs,
             commands::app_cmd::debug_catalog_info,
             commands::app_cmd::debug_catalog_save,
             commands::app_cmd::debug_catalog_reset,

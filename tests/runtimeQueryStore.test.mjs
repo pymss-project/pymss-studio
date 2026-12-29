@@ -32,7 +32,9 @@ const vite = await createServer({
         return `
           let loadModels = async () => undefined
           export function __setLoadModelsForTest(next) { loadModels = next }
-          export function useModelStore() { return { loadModels, loadModelStorageSummary: async () => undefined } }
+          let modelDirectoryBusy = false
+          export function __setModelDirectoryBusyForTest(value) { modelDirectoryBusy = value }
+          export function useModelStore() { return { modelDirectoryBusy, loadModels, loadModelStorageSummary: async () => undefined } }
         `
       }
       if (!normalized.endsWith('/src/utils/events.ts')) return null
@@ -58,7 +60,7 @@ const { useUpdateAvailability } = await vite.ssrLoadModule('/src/composables/use
 const { buildDiagnosticChecks } = await vite.ssrLoadModule('/src/utils/diagnostics.ts')
 const { useSettingsStore } = await vite.ssrLoadModule('/src/stores/settings.ts')
 const { __setRegisterWorkerEventsForTest } = await vite.ssrLoadModule('/src/utils/events.ts')
-const { __setLoadModelsForTest } = await vite.ssrLoadModule('/src/stores/model.ts')
+const { __setLoadModelsForTest, __setModelDirectoryBusyForTest } = await vite.ssrLoadModule('/src/stores/model.ts')
 const { runtimeGpuStatus, runtimeGpuReportForEnvironment } = await vite.ssrLoadModule('/src/utils/runtime.ts')
 
 function installTauriInvoke(invoke) {
@@ -2668,4 +2670,29 @@ test('a rejected conflict response allows a retry until the migration advances',
   await second
   assert.equal(settings.modelDirMigrationState.status, 'running')
   assert.equal(settings.modelDirMigrationState.resolvingConflict, false)
+})
+
+test('directory switches recheck model downloads and configuration sync after scanning and before migration', async t => {
+  t.after(() => __setModelDirectoryBusyForTest(false))
+  const operations = []
+  let fileCount = 0
+  appStore(async cmd => {
+    operations.push(cmd)
+    if (cmd === 'prepare_model_dir_change') {
+      if (!fileCount) __setModelDirectoryBusyForTest(true)
+      return { currentModelDir: 'C:/Models', targetModelDir: 'D:/Models', fileCount }
+    }
+  })
+  const settings = useSettingsStore()
+  settings.modelDir = 'C:/Models'
+  await assert.rejects(settings.prepareModelDirChange('D:/Models'))
+  assert.equal(settings.modelDir, 'C:/Models')
+  __setModelDirectoryBusyForTest(false)
+  fileCount = 1
+  assert.equal((await settings.prepareModelDirChange('D:/Models')).outcome, 'confirm')
+  __setModelDirectoryBusyForTest(true)
+  await assert.rejects(settings.confirmModelDirMigration())
+  assert.equal(settings.modelDirMigrationState.status, 'confirm')
+  assert.equal(settings.modelDir, 'C:/Models')
+  assert.ok(!operations.includes('start_model_dir_migration'))
 })

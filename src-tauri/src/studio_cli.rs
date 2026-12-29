@@ -275,6 +275,7 @@ fn uses_accelerator(args: &[OsString], cpu_only: bool) -> bool {
 fn access_for_args(args: &[OsString]) -> (bool, bool) {
     match command_words(args) {
         (Some("register" | "unregister"), _) => (false, true),
+        (Some("sync-config"), _) => (true, true),
         (Some("install" | "uninstall"), _)
         | (Some("ops"), Some("prepare-python"))
         | (
@@ -399,7 +400,7 @@ fn run(args: Vec<OsString>, linux_resources: Option<PathBuf>) -> AppResult<ExitS
         root.canonicalize().ok(),
         studio_paths::bundled_runtime_envs_from(resource, dir),
     );
-    let _migration = cli_access::resource(&data.join("settings"), cli_access::MIGRATION, false)?;
+    let _migration = cli_access::model_directory_reader(&data.join("settings"))?;
     let settings = read_settings(&data)?;
     let resources = resource.into_iter().flat_map(studio_paths::resource_roots);
     let helper = if studio_paths::is_development_executable() {
@@ -636,6 +637,7 @@ mod tests {
                 (true, false),
             ),
             (&["--plugin-store", "/binding", "register"], (false, true)),
+            (&["sync-config", "model"], (true, true)),
             (
                 &["plugins", "--plugin-store=/binding", "list"],
                 (false, false),

@@ -65,6 +65,9 @@ class ModelEntry:
     sort_key: str = ""
     author: str = ""
     publish_date: str = ""
+    config_size_bytes: int = 0
+    config_sha256: str = ""
+    legacy_config_sha256: tuple[str, ...] = ()
 
     @property
     def stem(self) -> str:
@@ -78,6 +81,7 @@ class ModelEntry:
     def from_dict(cls, data: dict[str, Any]) -> "ModelEntry":
         author = data.get("author")
         publish_date = data.get("publish_date")
+        legacy = data.get("legacy_config_sha256")
         return cls(
             name=data["name"],
             aliases=tuple(data.get("aliases", ())),
@@ -87,6 +91,9 @@ class ModelEntry:
             unsupported_reason=data.get("unsupported_reason", ""),
             relpath=data["relpath"],
             config_relpath=data.get("config_relpath", ""),
+            config_size_bytes=int(data.get("config_size_bytes") or 0),
+            config_sha256=data.get("config_sha256") or "",
+            legacy_config_sha256=tuple(legacy) if isinstance(legacy, (list, tuple)) else tuple(),
             auxiliary_relpaths=tuple(data.get("auxiliary_relpaths", ())),
             size_bytes=int(data.get("size_bytes", 0)),
             sha256=data.get("sha256", ""),
@@ -301,6 +308,8 @@ def _entry_to_catalog_dict(entry: ModelEntry) -> dict[str, Any]:
         "unsupported_reason": entry.unsupported_reason,
         "relpath": entry.relpath,
         "config_relpath": entry.config_relpath,
+        **({"config_size_bytes": entry.config_size_bytes, "config_sha256": entry.config_sha256,
+            "legacy_config_sha256": list(entry.legacy_config_sha256)} if entry.config_sha256 else {}),
         "auxiliary_relpaths": list(entry.auxiliary_relpaths),
         "size_bytes": entry.size_bytes,
         "sha256": entry.sha256,

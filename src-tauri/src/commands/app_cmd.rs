@@ -311,6 +311,48 @@ pub async fn list_models(app: AppHandle, payload: Option<Value>) -> AppResult<Va
     run_worker_with_payload(&app, "list_models", payload)
 }
 
+// Only hold the staging slot during sync. Inference never needs this lock.
+fn with_config_staging(
+    state: &AppState,
+    run: impl FnOnce(&Path) -> AppResult<Value>,
+) -> AppResult<Value> {
+    let mut slot = state.config_staging.try_lock().map_err(|_| {
+        AppError::Worker("RUNTIME_BUSY: A model configuration update is in progress.".into())
+    })?;
+    let staging = match slot.take() {
+        Some(dir) => dir,
+        None => tempfile::Builder::new().prefix("pymss-config-").tempdir()?,
+    };
+    let result = run(staging.path());
+    if matches!(&result, Err(AppError::Worker(message)) if message.starts_with("RUNTIME_BUSY")) {
+        // Keep only the files for the next user-initiated sync. Rebuild its plan from disk.
+        *slot = Some(staging);
+    }
+    result
+}
+
+#[tauri::command]
+pub async fn sync_catalog_configs(app: AppHandle, payload: Value) -> AppResult<Value> {
+    tauri::async_runtime::spawn_blocking(move || {
+        // Keep the same directory through both the network transfer and publication.
+        #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+        let _directory = crate::cli_access::model_directory_reader(&storage::settings_dir(&app)?)?;
+        with_config_staging(&app.state::<AppState>(), |staging| {
+            let request = serde_json::json!({
+                "stagingDir": staging, "modelDir": payload.get("modelDir"), "source": payload.get("source"),
+            });
+            let plan = run_worker_with_payload(&app, "prepare_catalog_configs", Some(request))?;
+            if !plan["pending"].as_object().is_some_and(|pending| !pending.is_empty()) {
+                return Ok(plan);
+            }
+            let publish = serde_json::json!({"stagingDir": staging, "plan": plan});
+            run_worker_with_payload(&app, "sync_catalog_configs", Some(publish))
+        })
+    })
+        .await
+        .map_err(|error| AppError::Worker(format!("Model configuration update failed: {error}")))?
+}
+
 #[tauri::command]
 pub async fn debug_catalog_info(app: AppHandle) -> AppResult<Value> {
     run_worker_with_payload(&app, "debug_catalog_info", None)
@@ -3929,6 +3971,31 @@ mod tests {
     use super::*;
     use std::fs;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn config_sync_reuses_staging_only_after_runtime_contention() {
+        let state = AppState::new();
+        let busy = with_config_staging(&state, |dir| {
+            fs::write(dir.join("model.yaml"), b"config")?;
+            Err(AppError::Worker("RUNTIME_BUSY: inference".into()))
+        });
+        assert!(busy.is_err());
+        let mut path = PathBuf::new();
+        with_config_staging(&state, |dir| {
+            path = dir.to_owned();
+            assert_eq!(fs::read(dir.join("model.yaml"))?, b"config");
+            assert!(with_config_staging(&state, |_| panic!("overlapping sync")).is_err());
+            Ok(Value::Null)
+        })
+        .unwrap();
+        assert!(!path.exists());
+        let error = with_config_staging(&state, |dir| {
+            path = dir.to_owned();
+            Err(AppError::Worker("invalid configuration".into()))
+        });
+        assert!(error.is_err());
+        assert!(!path.exists());
+    }
 
     #[test]
     fn cancel_shared_worker_unregisters_completed_items_without_cancelling_them() {

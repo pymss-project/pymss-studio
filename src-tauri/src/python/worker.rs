@@ -442,7 +442,7 @@ fn acquire_runtime_access<'a>(
     command: &str,
 ) -> AppResult<Option<RuntimeAccessGuard<'a>>> {
     let installing_plugins = command == "install_plugin";
-    let updating = matches!(command, "update_runtime_core" | "manage_plugin" | "manage_optional_package" | "activate_runtime" | "delete_runtime" | "install_runtime" | "rollback_runtime" | "recover_runtime" | "runtime_gpu_probe" | "install_external_runtime" | "remove_external_runtime");
+    let updating = matches!(command, "sync_catalog_configs" | "update_runtime_core" | "manage_plugin" | "manage_optional_package" | "activate_runtime" | "delete_runtime" | "install_runtime" | "rollback_runtime" | "recover_runtime" | "runtime_gpu_probe" | "install_external_runtime" | "remove_external_runtime");
     let inference = !installing_plugins && !updating && matches!(command, "infer" | "infer_workflow" | "run_operation");
     if !updating && matches!(command, "health" | "network_diagnostics" | "plugin_source_info" | "runtime_core_versions") {
         return Ok(None);
@@ -499,6 +499,7 @@ fn query_timeout(command: &str) -> Option<std::time::Duration> {
         "runtime_env_sizes" => 180 + 180,
         // Legacy ROCm plans and recovery may also run the 180-second Python probe.
         "runtime_install_plan" => 210,
+        "prepare_catalog_configs" => 180,
         "audio_metadata" => 90,
         "runtime_hardware_inventory" => 90,
         "runtime_gpu_probe_report" => 15,
@@ -588,7 +589,7 @@ fn acquire_worker_runtime_access(app: &AppHandle, command: &str, payload: &Value
         if matches!(
             command,
             "import_custom_model" | "unregister_custom_model" | "relink_custom_model"
-                | "remap_custom_model_paths" | "cleanup_model_residual_files"
+                | "remap_custom_model_paths" | "cleanup_model_residual_files" | "sync_catalog_configs"
         ) {
             guard.external.push(Arc::new(resource(&storage::settings_dir(app)?, MODELS, true)?));
         }
@@ -2587,6 +2588,21 @@ mod tests {
         assert!(super::requires_background_result("run_operation"));
         assert!(super::requires_background_result("manage_plugin"));
         assert!(!super::requires_background_result("list_operations"));
+    }
+
+    #[test]
+    fn config_sync_excludes_inference_and_model_downloads() {
+        let access = std::sync::Mutex::new(super::RuntimeAccess::default());
+        for command in ["infer", "infer_workflow", "download_model"] {
+            let user = super::acquire_runtime_access(&access, command).unwrap();
+            let prepare = super::acquire_runtime_access(&access, "prepare_catalog_configs").unwrap();
+            drop(prepare);
+            assert!(super::acquire_runtime_access(&access, "sync_catalog_configs").is_err());
+            drop(user);
+            let sync = super::acquire_runtime_access(&access, "sync_catalog_configs").unwrap();
+            assert!(super::acquire_runtime_access(&access, command).is_err());
+            drop(sync);
+        }
     }
 
     #[test]

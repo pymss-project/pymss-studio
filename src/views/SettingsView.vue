@@ -188,7 +188,6 @@ const {
   updateChannel,
   updateSource,
 } = storeToRefs(settings)
-const { downloadTasks } = storeToRefs(modelStore)
 const { activeWorkerTasks } = storeToRefs(task)
 const deviceOptions = computed(() => settings.deviceOptions(app.envInfo))
 const themeAccentOptions = computed(() =>
@@ -1477,11 +1476,9 @@ const dataDirEntries = computed(() => [
   { key: 'settings.settingsDir', value: settingsDir.value, fallback: 'settings' },
   { key: 'settings.logsDir', value: logsDir.value, fallback: 'logs' },
 ])
-const hasActiveModelDirUsage = computed(() => {
-  const hasRunningWorkerTask = activeWorkerTasks.value.length > 0
-  const hasDownloadingModel = Object.values(downloadTasks.value).some((item) => ['preparing', 'downloading'].includes(item.status))
-  return hasRunningWorkerTask || hasDownloadingModel || isModelDirMigrating.value
-})
+const hasActiveModelDirUsage = computed(() =>
+  activeWorkerTasks.value.length > 0 || modelStore.modelDirectoryBusy || isModelDirMigrating.value,
+)
 const currentResolvedLanguageLabel = computed(() =>
   currentLocale.value === 'en'
     ? t('settings.languageEnglish')
@@ -3176,7 +3173,7 @@ onMounted(async () => {
       <template #footer>
         <div class="migration-dialog__footer">
           <n-button @click="closeModelDirMigrationDialog">{{ t('common.cancel') }}</n-button>
-          <n-button type="primary" :disabled="!!modelDirMigrationState.preparation?.diskInsufficient" @click="confirmModelDirMigration">{{ t('settings.modelDirMigrationStart') }}</n-button>
+          <n-button type="primary" :disabled="hasActiveModelDirUsage || !!modelDirMigrationState.preparation?.diskInsufficient" @click="confirmModelDirMigration">{{ t('settings.modelDirMigrationStart') }}</n-button>
         </div>
       </template>
     </n-modal>

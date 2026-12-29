@@ -19,6 +19,7 @@ pub struct AppState {
     pub terminal_tasks: Mutex<HashSet<String>>,
     pub migrations: Arc<Mutex<HashMap<String, SharedMigrationSession>>>,
     pub proxy_settings: Mutex<ProxySettings>,
+    pub config_staging: Mutex<Option<tempfile::TempDir>>,
 }
 
 impl AppState {
@@ -28,6 +29,7 @@ impl AppState {
             cancelled_tasks: Mutex::new(HashSet::new()),
             terminal_tasks: Mutex::new(HashSet::new()),
             migrations: Arc::new(Mutex::new(HashMap::new())),
+            config_staging: Mutex::new(None),
             proxy_settings: Mutex::new(ProxySettings {
                 mode: "system".into(),
                 ..ProxySettings::default()

@@ -2759,6 +2759,34 @@ test('a catalog refresh cannot restore stale metadata after a concurrent config 
   assert.deepEqual(model.selectedInfo.missingPaths, [])
 })
 
+test('sync replaces cached batch defaults without overwriting model library preferences', async () => {
+  storage()
+  await newStore()
+  const model = useModelStore()
+  const original = model.selectedInfo.inferenceParamMeta.resolution
+  let batch = 4
+  window.__TAURI_INTERNALS__ = { async invoke(command) {
+    if (command === 'sync_catalog_configs') {
+      batch = 1
+      return { updated: 2, failed: 0, custom: 0 }
+    }
+    if (command === 'get_model_storage_summary' || command === 'save_app_store') return {}
+    assert.equal(command, 'list_models')
+    const resolution = { ...original, defaults: { ...original.defaults, batch_size: batch }, fingerprint: 'batch-' + batch }
+    return { categories: [], categoriesCn: {}, modelDir: 'D:/Models', models: ['model-a', 'model-b'].map(name => ({
+      name, downloaded: true, supported: true, defaultInferenceParamsSource: 'config',
+      inferenceParamMeta: { resolution }, defaultInferenceParams: resolution.defaults,
+    })) }
+  } }
+  model.modelInferenceOverrides['model-b'] = { batch_size: 6 }
+  await model.loadModels()
+  assert.equal(model.getModelBaseInferenceDefaults('model-a').batch_size, 4)
+  await model.syncCatalogConfigs()
+  assert.deepEqual(model.models.map(item => model.getModelBaseInferenceDefaults(item.name).batch_size), [1, 1])
+  assert.deepEqual(model.models.map(item => item.defaultInferenceParams.batch_size), [1, 6])
+  assert.equal(model.selectedInfo.inferenceParamMeta.resolution.defaults.batch_size, 1)
+})
+
 test('a catalog refresh keeps a completed model download when only the weights were missing', async () => {
   storage()
   await newStore()

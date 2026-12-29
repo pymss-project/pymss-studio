@@ -4,7 +4,7 @@ import test from 'node:test'
 import vm from 'node:vm'
 import { randomUUID } from 'node:crypto'
 import ts from 'typescript'
-import { nextTick, ref, watch } from 'vue'
+import { computed, nextTick, ref, watch } from 'vue'
 import { BATCH_DOWNLOAD_CONCURRENCY, enqueueDownloads, isActiveDownloadStatus, takeQueuedDownloads } from '../src/utils/downloadQueue.ts'
 import { registerWindowCloseGuard, runWindowCloseGuards } from '../src/utils/windowCloseGuards.ts'
 
@@ -12,7 +12,7 @@ const source = ts.createSourceFile('model.ts', readFileSync(new URL('../src/stor
 const declaration = source.statements.find(statement => ts.isVariableStatement(statement)
   && statement.declarationList.declarations.some(item => item.name.getText(source) === 'useModelStore'))
 const body = declaration.declarationList.declarations[0].initializer.arguments[1].body
-const names = new Set(['handleWorkerEvent', 'downloadModel', 'cancelDownload', 'deleteModel', 'deleteStorageModels', 'deleteToolModel', 'updateStorageSummaryAfterDelete', 'isDeleteTaskTerminal', 'isModelDeletionPending', 'canQueueDownload',
+const names = new Set(['syncCatalogConfigs', 'assertModelWritable', 'writeCustomModel', 'cleanupModelResidualFiles', 'importCustomModel', 'removeCustomModel', 'relinkCustomModel', 'handleWorkerEvent', 'downloadModel', 'cancelDownload', 'deleteModel', 'deleteStorageModels', 'deleteToolModel', 'updateStorageSummaryAfterDelete', 'isDeleteTaskTerminal', 'isModelDeletionPending', 'canQueueDownload',
   'pumpDownloadQueue', 'enqueueBatchDownload', 'removeQueuedDownload', 'clearDownloadQueue'])
 const functions = body.statements.filter(statement => ts.isFunctionDeclaration(statement) && names.has(statement.name?.text))
 assert.equal(functions.length, names.size)
@@ -22,13 +22,16 @@ assert.ok(pendingDeletions)
 const downloadsClosing = body.statements.find(statement => ts.isVariableStatement(statement)
   && statement.declarationList.declarations.some(item => item.name.getText(source) === 'downloadsClosing'))
 assert.ok(downloadsClosing)
+const directoryState = body.statements.filter(statement => ts.isVariableStatement(statement)
+  && statement.declarationList.declarations.some(item => ['customModelWrites', 'modelDirectoryBusy'].includes(item.name.getText(source))))
+assert.equal(directoryState.length, 2)
 const queueWatch = body.statements.find(statement => ts.isExpressionStatement(statement)
   && statement.getText(source).startsWith('watch(downloadTasks,') && statement.getText(source).includes('pumpDownloadQueue'))
 assert.ok(queueWatch)
 const closeGuards = body.statements.filter(statement => ts.isExpressionStatement(statement) && ts.isCallExpression(statement.expression)
   && statement.expression.expression.getText(source) === 'registerWindowCloseGuard')
 assert.ok(closeGuards.length)
-const code = ts.transpileModule([pendingDeletions, downloadsClosing, ...functions, queueWatch, ...closeGuards].map(statement => statement.getText(source)).join('\n'), {
+const code = ts.transpileModule([pendingDeletions, downloadsClosing, ...directoryState, ...functions, queueWatch, ...closeGuards].map(statement => statement.getText(source)).join('\n'), {
   compilerOptions: { target: ts.ScriptTarget.ES2022 },
 }).outputText
 const flush = async () => { for (let i = 0; i < 6; i++) { await nextTick(); await new Promise(resolve => setImmediate(resolve)) } }
@@ -36,7 +39,7 @@ const flush = async () => { for (let i = 0; i < 6; i++) { await nextTick(); awai
 function environment(t) {
   const calls = [], stops = [], waiting = new Map()
   const state = {
-    Error, ref, crypto: { randomUUID }, BATCH_DOWNLOAD_CONCURRENCY, enqueueDownloads, isActiveDownloadStatus, takeQueuedDownloads,
+    i18n: { global: { t: key => key } }, syncingConfigs: ref(false), Error, computed, ref, crypto: { randomUUID }, BATCH_DOWNLOAD_CONCURRENCY, enqueueDownloads, isActiveDownloadStatus, takeQueuedDownloads,
     models: ref(['a', 'b', 'c', 'd'].map(name => ({ name, supported: true, downloaded: false, source: 'catalog' }))),
     downloadTasks: ref({}), downloadQueue: ref([]), deleteTasks: ref({}), deleteTaskIndex: ref({}),
     downloadStates: ref({}), downloadErrors: ref({}), downloadTaskIndex: ref({}),
@@ -53,7 +56,7 @@ function environment(t) {
     watchSingleDeleteTask() {}, finalizeDeletedModel() {}, clearDeleteTask: name => { delete state.deleteTasks.value[name] },
     studioLog: { warn() {} }, appendLog: (logs, record) => [...logs, record],
   }
-  const store = vm.runInNewContext(`${code}\n({${[...names].join(',')}})`, state)
+  const store = vm.runInNewContext(`${code}\n({modelDirectoryBusy, ${[...names].join(',')}})`, state)
   t.after(() => stops.forEach(stop => stop()))
   return { state, store, calls, close: runWindowCloseGuards, finishDeletion: (name, error) => error
     ? waiting.get(name).reject(error) : waiting.get(name).resolve({ resultModelInfo: null }),
@@ -420,4 +423,117 @@ test('a worker acknowledged after window cleanup is cancelled again instead of e
   assert.equal(await starting, false)
   assert.equal(cancellations, 2)
   assert.equal(h.state.downloadTasks.value.a.status, 'cancelled')
+})
+
+for (const failed of [false, true]) {
+  test(`downloads wait for configuration sync and resume after ${failed ? 'failure' : 'success'}`, async t => {
+    const h = environment(t)
+    const wait = Promise.withResolvers()
+    const invoke = h.state.invoke
+    h.state.invoke = (command, args) => command === 'sync_catalog_configs' ? wait.promise : invoke(command, args)
+    assert.equal(h.store.modelDirectoryBusy.value, false)
+    const sync = h.store.syncCatalogConfigs()
+    assert.equal(h.store.modelDirectoryBusy.value, true)
+    assert.equal(h.store.enqueueBatchDownload(['a', 'b']), 2)
+    await h.store.downloadModel('c')
+    await flush()
+    assert.deepEqual(h.started(), [])
+    assert.deepEqual(Array.from(h.state.downloadQueue.value), ['a', 'b', 'c'])
+    if (failed) {
+      wait.reject(new Error('RUNTIME_BUSY'))
+      await assert.rejects(sync, /RUNTIME_BUSY/)
+    } else {
+      wait.resolve({ updated: 0 })
+      await sync
+    }
+    await flush()
+    assert.deepEqual(h.started(), ['a', 'b'])
+    assert.deepEqual(Array.from(h.state.downloadQueue.value), ['c'])
+    assert.equal(h.state.syncingConfigs.value, false)
+  })
+}
+
+test('migration blocks model writes and queued or active downloads block configuration sync', async t => {
+  const h = environment(t)
+  const settings = h.state.useSettingsStore()
+  h.state.useSettingsStore = () => settings
+  settings.isModelDirMigrating = true
+  await assert.rejects(h.store.syncCatalogConfigs(), /RUNTIME_BUSY/)
+  await assert.rejects(h.store.deleteModel('a'), /models.modelWriteBlocked/)
+  await assert.rejects(h.store.downloadModel('a'), /models.modelWriteBlocked/)
+  assert.equal(h.store.enqueueBatchDownload(['a']), 0)
+  assert.equal(h.state.downloadQueue.value.length, 0)
+  settings.isModelDirMigrating = false
+  h.state.downloadQueue.value = ['a']
+  await assert.rejects(h.store.syncCatalogConfigs(), /RUNTIME_BUSY/)
+  h.state.downloadQueue.value = []
+  h.state.downloadTasks.value.a = { status: 'preparing' }
+  await assert.rejects(h.store.syncCatalogConfigs(), /RUNTIME_BUSY/)
+  assert.equal(h.calls.length, 0)
+})
+
+test('directory changes and sync wait for single deletion, tool batches, cleanup and imports', async t => {
+  const h = environment(t)
+  const assertBusy = async () => {
+    assert.equal(h.store.modelDirectoryBusy.value, true)
+    await assert.rejects(h.store.syncCatalogConfigs(), /RUNTIME_BUSY/)
+  }
+  await h.store.deleteModel('a')
+  await assertBusy()
+  for (const status of ['done', 'error', 'cancelled']) {
+    h.state.deleteTasks.value.a.status = status
+    assert.equal(h.store.modelDirectoryBusy.value, false)
+  }
+  h.state.batchDeleteState.value.active = true
+  await assertBusy()
+  h.state.batchDeleteState.value.active = false
+  await h.store.cleanupModelResidualFiles()
+  await assertBusy()
+  h.store.handleWorkerEvent({ type: 'model_residual_cleanup_done', taskId: h.state.residualCleanupState.value.taskId, payload: {} })
+  assert.equal(h.store.modelDirectoryBusy.value, false)
+  await h.store.importCustomModel({ name: 'local' })
+  await assertBusy()
+  h.state.customImportState.value.status = 'success'
+  assert.equal(h.store.modelDirectoryBusy.value, false)
+  assert.ok(!h.calls.some(call => call.command === 'sync_catalog_configs'))
+})
+
+test('configuration sync rejects conflicting writes before reserving targets or removing queued downloads', async t => {
+  const h = environment(t)
+  const wait = Promise.withResolvers()
+  const invoke = h.state.invoke
+  h.state.invoke = (command, args) => command === 'sync_catalog_configs' ? wait.promise : invoke(command, args)
+  const syncing = h.store.syncCatalogConfigs()
+  h.store.enqueueBatchDownload(['a'])
+  for (const write of [
+    () => h.store.deleteModel('a'),
+    () => h.store.deleteStorageModels([{ kind: 'catalog', id: 'a', name: 'a' }]),
+    () => h.store.deleteStorageModels([{ kind: 'tool', id: 'asr1', name: 'ASR', tool: 'asr' }]),
+    () => h.store.cleanupModelResidualFiles(),
+    () => h.store.importCustomModel({ name: 'local' }),
+    () => h.store.removeCustomModel('local', true),
+    () => h.store.relinkCustomModel('local', 'weights'),
+  ]) await assert.rejects(write(), /models.modelWriteBlocked/)
+  assert.deepEqual(h.calls, [])
+  assert.deepEqual(Array.from(h.state.downloadQueue.value), ['a'])
+  assert.equal(h.state.batchDeleteState.value.active, false)
+  assert.equal(h.state.residualCleanupState.value.active, false)
+  wait.resolve({ updated: 0 })
+  await syncing
+  await flush()
+  assert.deepEqual(h.started(), ['a'])
+})
+
+test('custom model changes keep the directory busy until success or failure', async t => {
+  const h = environment(t)
+  h.state.loadModels = async () => {}
+  const wait = Promise.withResolvers()
+  h.state.invoke = command => command === 'unregister_custom_model' ? wait.promise : Promise.reject(new Error('relink failed'))
+  const removing = h.store.removeCustomModel('local', true)
+  await assert.rejects(h.store.syncCatalogConfigs(), /RUNTIME_BUSY/)
+  await assert.rejects(h.store.relinkCustomModel('other', 'weights'), /relink failed/)
+  assert.equal(h.store.modelDirectoryBusy.value, true)
+  wait.resolve({ deletedFiles: true })
+  assert.equal((await removing).deletedFiles, true)
+  assert.equal(h.store.modelDirectoryBusy.value, false)
 })

@@ -154,6 +154,12 @@ def run_command(command: str, payload: dict) -> int:
     if command == "cleanup_model_residual_files":
         from worker_models import cmd_cleanup_model_residual_files
         return cmd_cleanup_model_residual_files(payload)
+    if command == "prepare_catalog_configs":
+        from worker_download import cmd_prepare_catalog_configs
+        return cmd_prepare_catalog_configs(payload)
+    if command == "sync_catalog_configs":
+        from worker_download import cmd_sync_catalog_configs
+        return cmd_sync_catalog_configs(payload)
     if command == "download_model":
         from worker_download import cmd_download_model
         return cmd_download_model(payload)
