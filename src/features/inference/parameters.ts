@@ -250,7 +250,8 @@ export function applyLibraryIntent(metadata: ParameterResolutionMetadata, librar
   if (intent.chunkMilliseconds !== undefined && typeof resolved.parameters.overlap_size === 'number') next.overlap_size = resolved.parameters.overlap_size
   if (intent.chunkMilliseconds !== undefined || intent.overlapBasisPoints !== undefined) delete next.num_overlap
   for (const key of Object.keys(next)) {
-    if (next[key] !== metadata.defaults[key]) continue
+    // An explicitly saved batch stays pinned even if the model default changes later.
+    if (key === 'batch_size' || next[key] !== metadata.defaults[key]) continue
     if (key === 'overlap_size') {
       // The original overlap can still be an override when a different chunk changes its ratio.
       const { overlap_size: _overlap, ...withoutOverlap } = next

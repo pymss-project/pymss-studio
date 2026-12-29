@@ -160,6 +160,29 @@ class InferenceParameterCompatibilityTests(unittest.TestCase):
         self.assertEqual(separator_type.call_args.kwargs["inference_params"], {"overlap_size": 441000})
         self.assertEqual(payload["inferenceParams"], {})
 
+    def test_legacy_task_uses_integral_registered_batch_unless_explicitly_overridden(self) -> None:
+        entry = types.SimpleNamespace(inference_params={"batch_size": 6.0})
+        resolved = {
+            "entry": entry, "model_type": "bs_roformer",
+            "model_path": str(self.root / "model.ckpt"), "config_path": str(self.config_path),
+        }
+        separator = mock.Mock()
+        with (
+            mock.patch.object(worker_infer, "_resolve_separator_device", return_value=("cpu", [0], "CPU")),
+            mock.patch.object(worker_infer, "_studio_separator_type", return_value=separator),
+            mock.patch.object(worker_infer, "_resolve_studio_model", return_value=resolved),
+            mock.patch.object(worker_infer, "emit"),
+        ):
+            for params, expected in [({}, 6), ({"batch_size": 1}, 1)]:
+                worker_infer._prepare_separator(
+                    payload={"model": "fixture", "download": False, "output": str(self.root / "output"),
+                             "inferenceParamsVersion": 2, "inferenceParams": params},
+                    task_id="separation-1", logger=mock.Mock(), progress_callback=None,
+                )
+                batch = separator.call_args.kwargs["inference_params"]["batch_size"]
+                self.assertIs(type(batch), int)
+                self.assertEqual(batch, expected)
+
     def test_catalog_target_override_reaches_separator_without_affecting_user_models(self) -> None:
         name = "model_mel_band_roformer_ep_0_sdr_11.4805.ckpt"
         weights = self.root / "model.ckpt"
@@ -289,7 +312,7 @@ class InferenceParameterCompatibilityTests(unittest.TestCase):
 
 
 VR_BUILTIN_DEFAULTS = {
-    "batch_size": 2, "window_size": 512, "aggression": 5, "enable_post_process": False,
+    "batch_size": 1, "window_size": 512, "aggression": 5, "enable_post_process": False,
     "post_process_threshold": 0.2, "high_end_process": False, "normalize": False,
 }
 
@@ -409,10 +432,37 @@ class ParameterResolutionMetadataTests(_ModelFilesMixin, unittest.TestCase):
         self.assertNotIn("overlap_size", resolution["defaults"])
         self.assertEqual(resolution["capabilities"]["overlap_size"]["kind"], "unknown")
 
+    def test_vr_tracks_the_active_kernel_without_importing_torch(self):
+        self.make_files({"inference": {"batch_size": 6}}, "vr")
+        for legacy, expected, source in [(True, 2, "runtime-default"), (False, 6, "model-config")]:
+            with self.subTest(legacy=legacy), mock.patch.object(worker_inference_snapshot, "legacy_vr_runtime", return_value=legacy):
+                metadata = self.resolution()
+                self.assertEqual(metadata["defaults"]["batch_size"], expected)
+                self.assertEqual(metadata["defaultSources"]["batch_size"], source)
+                self.assertEqual(worker_models.load_parameter_resolution("vr", self.config_path, self.weights), metadata)
+                registered = worker_models.load_parameter_resolution("vr", self.config_path, self.weights, registered_batch=3)
+                self.assertEqual(registered["defaults"]["batch_size"], 3)
+                self.assertEqual(registered["defaultSources"]["batch_size"], "model-config")
+
+    @mock.patch.object(worker_inference_snapshot, "legacy_vr_runtime", return_value=False)
+    def test_missing_batch_uses_kernel_default_and_explicit_model_batch_survives(self, _legacy) -> None:
+        for family in ("bs_roformer", "htdemucs", "vr"):
+            for settings, expected, source in (({}, 1, "runtime-default"), ({"batch_size": 4}, 4, "model-config")):
+                with self.subTest(family=family, settings=settings):
+                    self.make_files({"inference": settings}, family)
+                    resolution = self.resolution()
+                    self.assertEqual(resolution["defaults"]["batch_size"], expected)
+                    self.assertEqual(resolution["defaultSources"]["batch_size"], source)
+                    self.assertEqual(resolution["capabilities"]["batch_size"]["kind"], "free")
+                    self.assertEqual(worker_models.resolve_default_inference_params(
+                        types.SimpleNamespace(model_type=family), self.weights, self.config_path,
+                    )["batch_size"], expected)
+
     def test_vr_uses_builtin_runtime_defaults_and_keeps_zero_strength(self) -> None:
         self.make_files(None, "vr")
         resolution = self.resolution()
-        self.assertEqual(resolution["defaults"], VR_BUILTIN_DEFAULTS)
+        expected_batch = 2 if worker_inference_snapshot.legacy_vr_runtime() else 1
+        self.assertEqual(resolution["defaults"], {**VR_BUILTIN_DEFAULTS, "batch_size": expected_batch})
         self.assertEqual((resolution["sampleRate"], resolution["sampleRateSource"]), (44100, "sdk:vr"))
         for key in ("chunk_size", "overlap_size", "standardize"):
             self.assertEqual(resolution["capabilities"][key]["kind"], "unsupported")
@@ -505,6 +555,44 @@ class ResolvedInferenceSnapshotTests(_ModelFilesMixin, unittest.TestCase):
         with self.assertRaisesRegex(InferenceParameterError, message):
             self.prepare(payload, separator_type)
         separator_type.assert_not_called()
+
+    def test_registered_batch_is_frozen_for_separation_and_ensemble_even_with_unknown_architecture(self):
+        from worker_inference_constraints import InferenceParameterError
+
+        self.model_type = "torchseg"
+        entry = types.SimpleNamespace(model_type=self.model_type, source="user", inference_params={"batch_size": 4})
+        resolved = {"entry": entry, "model_type": self.model_type, "model_path": str(self.weights),
+                    "config_path": str(self.config_path)}
+        for config in ("inference: {batch_size: 1}", "inference: {}"):
+            self.config_path.write_text(config, encoding="utf-8")
+            entry.inference_params["batch_size"] = 4
+            metadata = worker_models.resolve_inference_param_meta(entry, self.config_path, model_path=self.weights)
+            resolution = metadata["resolution"]
+            self.assertEqual(resolution["defaults"]["batch_size"], 4)
+            self.assertEqual(resolution["capabilities"]["batch_size"]["kind"], "unknown")
+            payload = self.payload(resolution["defaults"], fingerprint=resolution["fingerprint"], mode="model")
+            factory = worker_workflows._workflow_snapshot_factory({"resolvedInferences": {"test-model": payload["resolvedInference"]}})
+            separator = mock.Mock()
+            with (
+                mock.patch.object(worker_infer, "_resolve_studio_model", return_value=resolved),
+                mock.patch.object(worker_infer, "_resolve_separator_device", return_value=("cpu", [0], "CPU")),
+                mock.patch.object(worker_infer, "_studio_separator_type", return_value=separator),
+                mock.patch.object(worker_infer, "emit"),
+            ):
+                def run():
+                    worker_infer._prepare_separator(payload=payload, task_id="t", logger=mock.Mock(), progress_callback=None)
+
+                run()
+                factory(model_name="test-model")
+                self.assertEqual(separator.call_args.kwargs["inference_params"]["batch_size"], 4)
+                self.assertEqual(separator.from_model_name.call_args.kwargs["inference_params"]["batch_size"], 4)
+                entry.inference_params["batch_size"] = 8
+                updated = worker_models.resolve_inference_param_meta(entry, self.config_path, model_path=self.weights)
+                self.assertNotEqual(updated["resolution"]["fingerprint"], resolution["fingerprint"])
+                with self.assertRaisesRegex(InferenceParameterError, "fingerprint mismatch"):
+                    run()
+                with self.assertRaisesRegex(InferenceParameterError, "fingerprint mismatch"):
+                    factory(model_name="test-model")
 
     def test_frozen_parameters_reach_the_separator_verbatim_including_zero_overlap(self) -> None:
         parameters = {**self.resolution()["defaults"], "chunk_size": 441000, "overlap_size": 0, "normalize": True}

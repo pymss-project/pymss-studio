@@ -638,7 +638,8 @@ export const useModelStore = defineStore('model', () => {
     const previousSource = modelInferenceBaseSources.value[name]
     const canUpgradeFallback = previousSource === 'runtime_fallback' && source === 'config'
     const canFillMissingDefaults = Boolean(!modelInferenceBaseDefaults.value[name] && defaults)
-    if (modelInferenceBaseKnown.value[name] && !canUpgradeFallback && !canFillMissingDefaults) return
+    const batchChanged = source === 'config' && defaults?.batch_size !== modelInferenceBaseDefaults.value[name]?.batch_size
+    if (modelInferenceBaseKnown.value[name] && !canUpgradeFallback && !canFillMissingDefaults && !batchChanged) return
     modelInferenceBaseKnown.value = { ...modelInferenceBaseKnown.value, [name]: true }
     modelInferenceBaseSources.value = { ...modelInferenceBaseSources.value, [name]: source }
     if (defaults) {

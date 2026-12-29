@@ -1604,7 +1604,7 @@ def _workflow_snapshot_factory(payload: dict[str, Any]) -> Any:
     if snapshots is None or "workflowParameters" in payload:
         return _workflow_separator_factory
     from worker_inference_constraints import InferenceParameterError
-    from worker_inference_snapshot import validate_snapshot_payload
+    from worker_inference_snapshot import registered_batch_size, validate_snapshot_payload
 
     if not isinstance(snapshots, dict) or not snapshots:
         raise InferenceParameterError("resolvedInferences must contain model snapshots")
@@ -1628,6 +1628,7 @@ def _workflow_snapshot_factory(payload: dict[str, Any]) -> Any:
         parameters = _snapshot_runtime_params(
             snapshot, model_type=resolved.get("model_type"),
             config_path=resolved.get("config_path"), model_path=resolved.get("model_path"),
+            registered_batch=registered_batch_size(resolved.get("entry")),
         )
         kwargs["inference_params"] = parameters
         kwargs["use_tta"] = snapshot["useTta"]

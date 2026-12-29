@@ -20,7 +20,10 @@ from worker_platform import description as platform_description
 import yaml
 
 from worker_inference_constraints import InferenceParameterError, chunk_size_constraint
-from worker_inference_snapshot import build_parameter_resolution
+from worker_inference_snapshot import (
+    DEFAULT_BATCH_SIZE, DEMIX_TRACK_TYPES, VR_BUILTIN_DEFAULTS, build_parameter_resolution, registered_batch_size,
+    vr_batch_default,
+)
 from worker_protocol import WORKER_VERSION, _as_bool, _as_float, _as_int, debug_log, emit, emit_error, import_available
 from worker_runtime_lock import RuntimeLockBusy, runtime_lock
 
@@ -757,6 +760,7 @@ def resolve_inference_param_meta(
     try:
         resolution = build_parameter_resolution(
             model_type, config, config_path=config_path if config is not None else None, model_path=model_path,
+            registered_batch=registered_batch_size(entry),
         )
     except Exception:
         resolution = None
@@ -769,6 +773,7 @@ def load_parameter_resolution(
     model_type: str | None,
     config_path: str | Path | None,
     model_path: str | Path | None,
+    registered_batch: int | None = None,
 ) -> dict[str, Any] | None:
     """Execution-side twin of the metadata path: same YAML loader, builder and fingerprint."""
     auto = model_type == "auto"
@@ -790,6 +795,7 @@ def load_parameter_resolution(
             model_type = detect_model_type(config)
         return build_parameter_resolution(
             model_type, config, config_path=path if config is not None else None, model_path=model_path,
+            registered_batch=registered_batch,
         )
     except Exception as exc:
         raise InferenceParameterError(f"Inference parameter metadata could not be resolved: {exc}") from exc
@@ -846,17 +852,10 @@ def resolve_default_inference_params(
 
     if not config_path or not config_path.is_file():
         if model_type == "vr":
-            return {
-                "batch_size": 2,
-                "window_size": 512,
-                "aggression": 5,
-                "enable_post_process": False,
-                "post_process_threshold": 0.2,
-                "high_end_process": False,
-                "normalize": False,
-            }
+            batch, _ = vr_batch_default({}, registered_batch_size(entry))
+            return {**VR_BUILTIN_DEFAULTS, "batch_size": batch}
         return {
-            "batch_size": 1,
+            "batch_size": DEFAULT_BATCH_SIZE,
             "overlap_size": 0,
             "chunk_size": 0,
             "normalize": False,
@@ -873,15 +872,14 @@ def resolve_default_inference_params(
     audio = audio if isinstance(audio, dict) else {}
 
     if model_type == "vr":
-        batch_size = _as_int(inference.get("batch_size"))
+        batch_size, _ = vr_batch_default(inference, registered_batch_size(entry))
         window_size = _as_int(inference.get("window_size"))
         aggression = _as_int(inference.get("aggression"))
         enable_post_process = _as_bool(inference.get("enable_post_process"))
         post_process_threshold = _as_float(inference.get("post_process_threshold"))
         high_end_process = _as_bool(inference.get("high_end_process"))
 
-        if batch_size is not None:
-            defaults["batch_size"] = batch_size
+        defaults["batch_size"] = batch_size
         if window_size is not None:
             defaults["window_size"] = window_size
         if aggression is not None:
@@ -895,6 +893,8 @@ def resolve_default_inference_params(
         return defaults
 
     batch_size = _as_int(inference.get("batch_size"))
+    if "batch_size" not in inference and (model_type in DEMIX_TRACK_TYPES or model_type == "htdemucs"):
+        batch_size = DEFAULT_BATCH_SIZE
     overlap_size = _as_int(inference.get("overlap_size"))
     num_overlap = _as_int(inference.get("num_overlap"))
     # Match pymss's MSST compatibility: inference settings override audio defaults.
@@ -983,6 +983,9 @@ def model_to_dict(entry: Any, model_dir: str | None = None, include_local_state:
         config_target_instrument = resolved_target or config_target_instrument
     default_inference_params = resolve_default_inference_params(entry, model_path, config_path, config_data)
     inference_param_meta = resolve_inference_param_meta(entry, config_path, config_data, model_path)
+    resolved_defaults = inference_param_meta.get("resolution", {}).get("defaults", {})
+    if "batch_size" in resolved_defaults:
+        default_inference_params["batch_size"] = resolved_defaults["batch_size"]
     default_inference_params_source = "config" if config_path and config_path.is_file() else "runtime_fallback"
     result = {
         "name": str(getattr(entry, "name", "") or ""),
@@ -1456,15 +1459,14 @@ def cmd_model_info(payload: dict[str, Any]) -> int:
     if isinstance(target, dict):
         model_path, config_path = target.get("modelPath"), target.get("configPath")
         model_type = target.get("modelType")
+        entry = None
         if target.get("modelName"):
             from pymss.user_models import get_user_model_entry
 
             entry = get_user_model_entry(target["modelName"])
             model_path, config_path = model_path_for(entry), config_path_for(entry)
             model_type = model_type or entry.model_type
-        resolution = load_parameter_resolution(
-            model_type, config_path, model_path,
-        )
+        resolution = load_parameter_resolution(model_type, config_path, model_path, registered_batch_size(entry))
         emit("model_info", {"resolution": resolution})
         return 0
     model_name = payload.get("model")

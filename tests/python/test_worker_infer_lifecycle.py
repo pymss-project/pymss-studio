@@ -148,7 +148,7 @@ class InferenceLifecycleTests(unittest.TestCase):
 
         self.pymss.MSSeparator = SeparatorBase
         with mock.patch.dict(sys.modules, {"pymss": self.pymss}), \
-                mock.patch("worker_infer_accel.optimize_separator_inference", return_value={"autoBatchSize": None, "winSdpaGuardCount": 0}), \
+                mock.patch("worker_infer_accel.optimize_separator_inference", return_value={"winSdpaGuardCount": 0}), \
                 mock.patch("worker_rocm.configure_rocm_runtime"), \
                 mock.patch("worker_rocm.run_rocm_inference", side_effect=lambda action, *_args: action()):
             separator_type = worker_infer._studio_separator_type()

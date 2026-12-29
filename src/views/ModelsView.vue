@@ -49,6 +49,7 @@ import {
   type CustomParameterIntent,
   type NativeParameters,
   type ParameterResolutionMetadata,
+  type ParameterSource,
 } from '@/features/inference/parameters'
 import ModelProgressBlock from '@/components/ModelProgressBlock.vue'
 import ModelCategorySelect from '@/components/ModelCategorySelect.vue'
@@ -151,7 +152,13 @@ const inferenceEditorBlocked = computed(() => !inferenceEditorMeta.value
 
 /* ---- Batch parameter editing ---- */
 type BatchRowStatus = 'ok' | 'unchanged' | 'ineligible' | 'loading' | 'loadFailed' | 'metadataMissing' | 'invalid' | 'notApplicable'
-type BatchChange = { key: string; before: number | boolean | undefined; after: number | boolean | undefined }
+type BatchChange = {
+  key: string
+  before: number | boolean | undefined
+  after: number | boolean | undefined
+  beforeSource?: ParameterSource
+  afterSource?: ParameterSource
+}
 type BatchPreviewRow = {
   name: string
   status: BatchRowStatus
@@ -1318,12 +1325,16 @@ function buildBatchRow(name: string, intent: CustomParameterIntent, kind: BatchP
     try { profile = applyLibraryIntent(metadata, library, intent) }
     catch { return { ...row, status: 'invalid', fields: [] } }
   }
-  const before = resolveParameters(metadata, library, 'model', {}).parameters
+  const before = resolveParameters(metadata, library, 'model', {})
   const after = resolveParameters(metadata, profile, 'model', {})
   if (after.issues.length) return { ...row, status: 'invalid', fields: [...new Set(after.issues.map(issue => issue.key))] }
-  const keys = new Set([...Object.keys(before), ...Object.keys(after.parameters)])
+  const keys = new Set([...Object.keys(before.parameters), ...Object.keys(after.parameters)])
   for (const key of keys) {
-    if (before[key] !== after.parameters[key]) row.changes.push({ key, before: before[key], after: after.parameters[key] })
+    const change = { key, before: before.parameters[key], after: after.parameters[key] }
+    if (change.before !== change.after) row.changes.push(change)
+    else if (key === 'batch_size' && before.sources[key] !== after.sources[key]) {
+      row.changes.push({ ...change, beforeSource: before.sources[key], afterSource: after.sources[key] })
+    }
   }
   row.profile = profile
   if (!row.changes.length && sameNativeProfile(profile, library)) row.status = 'unchanged'
@@ -2613,8 +2624,8 @@ watch(() => route.query.parameters, async value => {
                   <tbody>
                     <tr v-for="change in row.changes" :key="change.key">
                       <td><code>{{ change.key }}</code></td>
-                      <td>{{ formatNativeValue(change.key, change.before, row.sampleRate) }}</td>
-                      <td>{{ formatNativeValue(change.key, change.after, row.sampleRate) }}</td>
+                      <td>{{ formatNativeValue(change.key, change.before, row.sampleRate) }} <small v-if="change.beforeSource">{{ t(`parameterEditor.source.${change.beforeSource}`) }}</small></td>
+                      <td>{{ formatNativeValue(change.key, change.after, row.sampleRate) }} <small v-if="change.afterSource">{{ t(`parameterEditor.source.${change.afterSource}`) }}</small></td>
                     </tr>
                   </tbody>
                 </table>

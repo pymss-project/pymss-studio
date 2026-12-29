@@ -90,6 +90,21 @@ function parameterMeta(rate = 44100, chunk = 573300): ParameterResolutionMetadat
 }
 
 describe('explicit inference parameter sources', () => {
+  it('keeps an explicit batch equal to the default until the library draft is reset', () => {
+    const meta = parameterMeta()
+    assert.deepEqual(applyLibraryIntent(meta, undefined, { normalize: true }), { normalize: true })
+    const saved = applyLibraryIntent(meta, undefined, { batchSize: 1 })
+    assert.deepEqual(saved, { batch_size: 1 })
+    assert.deepEqual(applyLibraryIntent(meta, saved, { normalize: true }), { batch_size: 1, normalize: true })
+    meta.defaults.batch_size = 6
+    const pinned = resolveParameters(meta, saved, 'model', {})
+    assert.equal(pinned.parameters.batch_size, 1)
+    assert.equal(pinned.sources.batch_size, 'model-library')
+    const reset = applyLibraryIntent(meta, {}, {})
+    assert.deepEqual(reset, {})
+    assert.equal(resolveParameters(meta, reset, 'model', {}).parameters.batch_size, 6)
+  })
+
   it('keeps shared time and ratio intent across models, but leaves unmodified fields inherited', () => {
     const intent = { chunkMilliseconds: 10000, overlapBasisPoints: 5000 }
     const a = resolveParameters(parameterMeta(), { batch_size: 3 }, 'custom', intent)

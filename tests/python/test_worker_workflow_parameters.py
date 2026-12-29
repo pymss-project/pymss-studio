@@ -45,7 +45,7 @@ class WorkflowParameterValidationTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             model = Path(directory) / "weights"
             kwargs = {"model_name": "catalog-alias", "download": True}
-            identity = ("vr", None, str(model))
+            identity = ("vr", None, str(model), None)
             fingerprint = compute_inference_fingerprint(*identity)
             downloads = {}
             report = Mock()
@@ -73,7 +73,7 @@ class WorkflowParameterValidationTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             model = Path(directory) / "model.ckpt"
             config = Path(directory) / "model.yaml"
-            identity = ("mel_band_roformer", str(config), str(model))
+            identity = ("mel_band_roformer", str(config), str(model), None)
             report = Mock()
 
             def download(**_):
@@ -105,7 +105,7 @@ class WorkflowParameterValidationTests(unittest.TestCase):
             model = Path(directory) / "weights.ckpt"
             config = Path(directory) / "config.yaml"
             config.write_text("audio: {chunk_size: 8192}", encoding="utf-8")
-            identity = ("mel_band_roformer", str(config), str(model))
+            identity = ("mel_band_roformer", str(config), str(model), None)
             submitted = compute_inference_fingerprint(*identity)
             options = {"model_name": "catalog-alias", "download": True, "inference_params": {}, "use_tta": False}
 
@@ -140,7 +140,7 @@ class WorkflowParameterValidationTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             model = Path(directory) / "weights.pth"
             config = Path(directory) / "config.yaml"
-            identity = ("vr", str(config), str(model))
+            identity = ("vr", str(config), str(model), None)
             submitted = compute_inference_fingerprint(*identity)
             report = Mock()
             consumer = policy._ConsumerPolicy(
@@ -388,6 +388,29 @@ class NativeWorkflowParameterTests(unittest.TestCase):
         self.assertEqual(self.resolver.call_args.kwargs["model_dir"], str(model_dir))
         self.assertEqual([event["nodeId"] for _, event in self.reports()], ["custom", "vr"])
 
+    def test_named_models_check_the_registered_batch_at_execution(self):
+        model = SimpleNamespace(name="registered", aliases=(), source="user", model_type="torchseg", model_path=str(self.model_path),
+                                config_path=str(self.config_path), inference_params={"batch_size": 4})
+        self.config_path.write_text("inference: {batch_size: 1}", encoding="utf-8")
+        self.resolver.side_effect = None
+        self.resolver.return_value = {**vars(model), "entry": model}
+        for custom in (False, True):
+            model.inference_params["batch_size"] = 4
+            kind = "pymss_custom_mss_separate" if custom else "pymss_mss_separate"
+            widgets = ["registered", "torchseg", "cpu"] if custom else ["registered", "cpu"]
+            node, links = self.separation(2, None, node_type=kind, widgets_values=widgets)
+            definition = {"nodes": [{"id": 1, "type": "input_audio"}, node], "links": links}
+            meta = worker_models.resolve_inference_param_meta(model, self.config_path, model_path=self.model_path)
+            params = entry(2, {"batch_size": 4}, fingerprint=meta["resolution"]["fingerprint"],
+                           sources={"batch_size": "model-config"})
+            with (patch("pymss.user_models.get_user_model_entry", return_value=model),
+                  patch("pymss.user_models.list_user_models", return_value=[model])):
+                self.run_workflow(definition, {"2": params})
+                self.assertEqual(self.created[-1]["inference_params"]["batch_size"], 4)
+                model.inference_params["batch_size"] = 8
+                with self.assertRaisesRegex(InferenceParameterError, "fingerprint mismatch"):
+                    self.run_workflow(definition, {"2": params})
+
     def test_advanced_custom_list_verifies_raw_model_paths(self):
         node, links = self.separation(
             2, None, node_type="pymss_custom_mss_separate_list",
@@ -432,7 +455,8 @@ class NativeWorkflowParameterTests(unittest.TestCase):
         lookup.assert_called_once_with("User model")
         fingerprint = emit.call_args.args[1]["resolution"]["fingerprint"]
         self.assertEqual(fingerprint, self.fingerprint())
-        with patch("pymss.graph.nodes._resolve_user_model", return_value=local):
+        with (patch("pymss.graph.nodes._resolve_user_model", return_value=local),
+              patch("pymss.user_models.get_user_model_entry", return_value=user_entry)):
             self.run_workflow(definition, {"2": entry(2, {"batch_size": 4}, fingerprint=fingerprint)})
         self.assertEqual(self.created[-1]["model_type"], "auto")
         self.assertEqual(self.created[-1]["inference_params"]["batch_size"], 4)

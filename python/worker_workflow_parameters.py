@@ -11,7 +11,7 @@ from typing import Any, Callable
 from worker_inference_constraints import InferenceParameterError
 from worker_inference_snapshot import (
     BOOL_KEYS, INT_KEYS, MANAGED_KEYS, compute_inference_fingerprint,
-    validate_snapshot_against_resolution,
+    registered_batch_size, validate_snapshot_against_resolution,
 )
 from worker_models import load_parameter_resolution
 
@@ -27,7 +27,7 @@ _ADAPTER_PREFIX = "studio:workflow-parameters:"
 _POLICY_KEY = "studio_workflow_parameter_policy"
 _REGISTRATION_LOCK = Lock()
 _MINIMUMS = {"batch_size": 1, "window_size": 1, "chunk_size": 1, "overlap_size": 0, "aggression": 0}
-_ModelIdentity = tuple[str | None, str | None, str | None]
+_ModelIdentity = tuple[str | None, str | None, str | None, int | None]
 DownloadFingerprints = dict[tuple[_ModelIdentity, str | None], str]
 
 
@@ -59,15 +59,22 @@ def _snapshot_fields(value: Any, field: str) -> dict[str, Any]:
     return dict(value)
 
 
-def _resolve_execution_model(kwargs: dict[str, Any]) -> tuple[_ModelIdentity, bool]:
+def _resolve_execution_model(kwargs: dict[str, Any], custom_name: str | None = None) -> tuple[_ModelIdentity, bool]:
     if kwargs.get("model_path"):
-        return (kwargs.get("model_type"), kwargs.get("config_path"), kwargs["model_path"]), False
+        # Named custom nodes pass only the resolved paths to the native cache.
+        batch = None
+        if custom_name:
+            from pymss.user_models import get_user_model_entry
+
+            batch = registered_batch_size(get_user_model_entry(custom_name))
+        return (kwargs.get("model_type"), kwargs.get("config_path"), kwargs["model_path"], batch), False
     # This is the resolver used by MSSeparator.from_model_name. The DAG has
     # already removed category prefixes and resolved custom model aliases.
     from pymss.model_registry import resolve_model
 
     model = resolve_model(kwargs["model_name"], model_dir=kwargs.get("model_dir"), require_exists=False)
-    return (model.get("model_type"), model.get("config_path"), model.get("model_path")), model.get("source") == "catalog"
+    batch = registered_batch_size(model.get("entry"))
+    return (model.get("model_type"), model.get("config_path"), model.get("model_path"), batch), model.get("source") == "catalog"
 
 
 def _validate_execution_model(
@@ -141,6 +148,7 @@ class _ConsumerPolicy:
     scale_model_overlap: bool = False
     download_missing: bool | None = None
     download_source: str | None = None
+    custom_name: str | None = None
 
     def merge(self, linked: dict[str, Any]) -> tuple[dict[str, Any], bool, dict[str, str]]:
         if self.replay_extras is not None:
@@ -199,10 +207,10 @@ class _ConsumerCache:
         if self._verified:
             return self._cache.get(**kwargs)
         parameters = kwargs["inference_params"]
-        identity, is_catalog = _resolve_execution_model(kwargs)
+        identity, is_catalog = _resolve_execution_model(kwargs, self._policy.custom_name)
         observed_key = (identity, None)
         fingerprint = self._policy.fingerprint or self._policy.downloads.get(observed_key)
-        model_type, config_path, model_path = identity
+        model_type, config_path, model_path, batch = identity
         download = is_catalog and bool(kwargs.get("download"))
         weights_file = Path(model_path) if model_path else None
         config_file = Path(config_path) if config_path else None
@@ -217,7 +225,7 @@ class _ConsumerCache:
             self._policy.downloads[(identity, fingerprint)] = installed_fingerprint
         elif fingerprint is not None and (missing_weights or missing_config):
             before_install = compute_inference_fingerprint(
-                model_type, None if missing_config else config_path, model_path, ignore_model_stat=missing_weights,
+                model_type, None if missing_config else config_path, model_path, batch, ignore_model_stat=missing_weights,
             )
             if fingerprint == before_install:
                 _validate_execution_model(identity, parameters, self._sources, None, self._policy.downloads)
@@ -414,6 +422,7 @@ def install_workflow_parameters(
                 for key, value in (simple_params or {}).get(node_id, {}).items() if key not in _MANAGED
             }
             native_type = node.type
+            custom_name = None
             if native_type.removeprefix("pymss_").startswith("custom_mss_separate"):
                 # The YAML compiler materializes these fields; Comfy loaders
                 # may leave them in the raw node instead.
@@ -421,11 +430,15 @@ def install_workflow_parameters(
                 for field in ("model_path", "config_path"):
                     if not node.data.get(field) and isinstance(raw.get(field), str) and raw[field]:
                         node.data[field] = raw[field]
+                widgets = node.data.get("widgets_values")
+                if not node.data.get("model_path") and widgets:
+                    custom_name = str(widgets[0] or "").strip()
             node.data[_POLICY_KEY] = _ConsumerPolicy(
                 node_id, parameters, entry["useTta"], dict(sources), {} if simple else overrides,
                 fingerprint, dynamic, not simple and params_link is not None, native,
                 (simple_model_dirs or {}).get(node_id), report, downloads, replay_extras, overlap_bp, overlap_count,
                 entry.get("scaleModelOverlap") is True, download_missing=entry.get("downloadMissing"), download_source=download_source,
+                custom_name=custom_name,
             )
             node.type = _register_adapter(graph, native_type, lambda execute: _execute_consumer(graph, native_type, execute))
         except InferenceParameterError as exc:

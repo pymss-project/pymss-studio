@@ -121,6 +121,13 @@ function updateField(field: typeof fields[number], value: number | boolean | nul
     emit('update:intent', { ...props.intent, vr: { ...props.intent.vr, [field.key]: value } })
   }
 }
+// NInputNumber suppresses update:value when the user retypes the displayed batch.
+function captureBatchInput(field: typeof fields[number], event: Event) {
+  if (readonly.value || props.disabled || field.key !== 'batch_size' || !(event.target instanceof HTMLInputElement)) return
+  const text = event.target.value.trim()
+  const value = Number(text)
+  if (/^\d+$/.test(text) && value >= 1 && value === number(field.key)) updateField(field, value)
+}
 function markerValue(values: NativeParameters, key: string) {
   const value = values[key]
   if (typeof value !== 'number') return value
@@ -142,6 +149,10 @@ const markerSources = computed<Partial<Record<string, 'custom' | 'model-library'
     ? resolveParameters(metadata, props.library, 'custom', { chunkMilliseconds }).parameters
     : inherited.parameters
   for (const [key, source] of Object.entries(sources)) {
+    if (key === 'batch_size' && (source === 'custom' || source === 'model-library')) {
+      markers[key] = source
+      continue
+    }
     const baseline = key === 'overlap_size' ? inheritedOverlap : inherited.parameters
     if (source === 'custom' && markerValue(parameters, key) !== markerValue(baseline, key)) {
       markers[key] = 'custom'
@@ -228,7 +239,7 @@ const inputWidth = (value: number | null) => ({ width: `${Math.max(2.2, Math.min
       </div>
       <div class="parameter-secondary-grid">
         <template v-for="field in fields" :key="field.key">
-          <section v-if="has(field.key)" class="parameter-tile" :data-parameter-guide="field.key">
+          <section v-if="has(field.key)" class="parameter-tile" :data-parameter-guide="field.key" @input.capture="captureBatchInput(field, $event)">
             <div class="parameter-tile__copy">
               <label :for="`${fieldId}-${field.key}`">{{ t(field.label) }}<small v-if="node">{{ nodeSuffix(field.key) }}</small></label>
               <span v-if="markerSources[field.key]" class="parameter-source" :data-source="markerSources[field.key]" role="img" :aria-label="sourceLabel(field.key)" :title="sourceLabel(field.key)" />

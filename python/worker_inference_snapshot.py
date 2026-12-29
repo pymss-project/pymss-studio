@@ -28,6 +28,8 @@ ADAPTER_VERSION = "studio-adapter-1"
 # pymss decodes MSS input at config.audio.sample_rate, falling back to 44100.
 SDK_DEFAULT_SAMPLE_RATE = 44100
 VR_SAMPLE_RATE = 44100
+# Mirror pymss.inference_defaults without importing the runtime during catalog scans.
+DEFAULT_BATCH_SIZE = 1
 
 ROFORMER_TYPES = frozenset({
     "bs_roformer", "bs_roformer_hyperace", "bs_conformer", "mel_band_roformer", "mel_band_conformer",
@@ -38,7 +40,6 @@ LEGACY_DEMUCS_TYPES = frozenset({"demucs", "tasnet", "legacy_demucs", "legacy_ta
 
 # pymss MSSeparator.load_model() built-in VR inference config (sample_rate fixed at 44100).
 VR_BUILTIN_DEFAULTS: dict[str, int | float | bool] = {
-    "batch_size": 2,
     "window_size": 512,
     "aggression": 5,
     "enable_post_process": False,
@@ -73,6 +74,37 @@ def _int(value: Any) -> int | None:
     if isinstance(value, float) and math.isfinite(value) and value.is_integer():
         return int(value)
     return None
+
+
+def registered_batch_size(entry: Any) -> int | None:
+    """Older CLI registries also store integral batch sizes as JSON floats."""
+    params = getattr(entry, "inference_params", None) or {}
+    batch = _int(params.get("batch_size"))
+    return batch if batch is not None and batch > 0 else None
+
+
+@lru_cache(maxsize=1)
+def legacy_vr_runtime() -> bool:
+    """The shared inference_defaults module shipped with VR YAML batch support."""
+    from importlib.machinery import PathFinder
+
+    spec = PathFinder.find_spec("pymss")
+    if not spec or not spec.origin:
+        return False
+    root = Path(spec.origin).parent
+    return (root / "separator.py").is_file() and not (root / "inference_defaults.py").is_file()
+
+
+def vr_batch_default(inference: Mapping[str, Any], registered_batch: int | None) -> tuple[int, str]:
+    if registered_batch is not None:
+        return registered_batch, "model-config"
+    if legacy_vr_runtime():
+        # Older MSSeparator builds a VR config in memory and ignores YAML batch size.
+        return 2, "runtime-default"
+    batch = _int(inference.get("batch_size"))
+    if batch is not None and batch > 0:
+        return batch, "model-config"
+    return DEFAULT_BATCH_SIZE, "runtime-default"
 
 
 def _number(value: Any) -> float | None:
@@ -161,6 +193,7 @@ def compute_inference_fingerprint(
     model_type: str | None,
     config_path: Path | str | None,
     model_path: Path | str | None,
+    registered_batch: int | None = None,
     *,
     ignore_model_stat: bool = False,
 ) -> str:
@@ -176,8 +209,11 @@ def compute_inference_fingerprint(
         "model": None if ignore_model_stat else _model_stat(model_path),
         "adapterSources": _adapter_source_digest(),
     }
+    if registered_batch is not None:
+        material["registeredBatch"] = registered_batch
     if material["modelType"] == "vr":
         material["vrMetadata"] = _vr_model_metadata(model_path)
+        material["legacyVr"] = legacy_vr_runtime()
     digest = hashlib.sha256(json.dumps(material, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
     return f"r{RESOLVER_VERSION}:{digest}"
 
@@ -267,7 +303,7 @@ def _default_overlap(
 def _mss_common(inference: Mapping[str, Any], known_type: bool) -> tuple[dict[str, Any], dict[str, Any]]:
     defaults: dict[str, Any] = {}
     capabilities: dict[str, Any] = {}
-    batch = _int(inference.get("batch_size"))
+    batch = _int(inference.get("batch_size", DEFAULT_BATCH_SIZE if known_type else None))
     if batch is not None and batch >= 1:
         defaults["batch_size"] = batch
         capabilities["batch_size"] = _cap("free", min=1, step=1) if known_type else _cap(
@@ -332,9 +368,11 @@ def _vr_window_capability(model_path: Path | str | None) -> dict[str, Any]:
     return _cap("lattice", min=272, step=16, offset=0)
 
 
-def _vr_resolution(config: Mapping[str, Any] | None, fingerprint: str, model_path: Path | str | None) -> dict[str, Any]:
+def _vr_resolution(config: Mapping[str, Any] | None, fingerprint: str, model_path: Path | str | None,
+                   registered_batch: int | None) -> dict[str, Any]:
     inference = _section(config, "inference")
     defaults: dict[str, Any] = dict(VR_BUILTIN_DEFAULTS)
+    defaults["batch_size"], batch_source = vr_batch_default(inference, registered_batch)
     # Same precedence as the legacy defaultInferenceParams: config values over built-ins.
     for key, builtin in VR_BUILTIN_DEFAULTS.items():
         value = inference.get(key)
@@ -368,7 +406,10 @@ def _vr_resolution(config: Mapping[str, Any] | None, fingerprint: str, model_pat
         "sampleRate": VR_SAMPLE_RATE,
         "sampleRateSource": "sdk:vr",
         "defaults": defaults,
-        "defaultSources": {key: "model-config" if key in inference else "runtime-default" for key in defaults},
+        "defaultSources": {
+            **{key: "model-config" if key in inference else "runtime-default" for key in VR_BUILTIN_DEFAULTS},
+            "batch_size": batch_source,
+        },
         "capabilities": capabilities,
         "overlap": {"kind": "unknown"},
         "fingerprint": fingerprint,
@@ -412,18 +453,22 @@ def build_parameter_resolution(
     *,
     config_path: Path | str | None,
     model_path: Path | str | None,
+    registered_batch: int | None = None,
 ) -> dict[str, Any] | None:
     """Return ``inferenceParamMeta.resolution`` or ``None`` when the model cannot be described."""
     normalized = str(model_type or "").strip().lower()
-    fingerprint = compute_inference_fingerprint(normalized, config_path, model_path)
+    fingerprint = compute_inference_fingerprint(normalized, config_path, model_path, registered_batch)
     if normalized == "vr":
-        return _vr_resolution(config, fingerprint, model_path)
+        return _vr_resolution(config, fingerprint, model_path, registered_batch)
     if normalized in LEGACY_DEMUCS_TYPES:
         return _legacy_demucs_resolution(config, fingerprint)
     if not isinstance(config, Mapping):
         return None
 
     inference, audio, training = _section(config, "inference"), _section(config, "audio"), _section(config, "training")
+    # Registration can supply a model default even when the YAML omits this key.
+    if registered_batch is not None:
+        inference = {**inference, "batch_size": registered_batch}
     known_type = normalized in DEMIX_TRACK_TYPES or normalized == "htdemucs"
     defaults, capabilities = _mss_common(inference, known_type)
     sample_rate, sample_rate_source = _mss_sample_rate(audio)
@@ -485,7 +530,12 @@ def build_parameter_resolution(
         "sampleRate": sample_rate,
         "sampleRateSource": sample_rate_source,
         "defaults": defaults,
-        "defaultSources": {key: "runtime-default" if key == "normalize" or key == "standardize" and "normalize" not in inference else "model-config" for key in defaults},
+        "defaultSources": {
+            key: "runtime-default" if (
+                key == "normalize" or key == "standardize" and "normalize" not in inference
+                or key == "batch_size" and key not in inference
+            ) else "model-config" for key in defaults
+        },
         "capabilities": capabilities,
         "overlap": overlap_meta,
         "fingerprint": fingerprint,

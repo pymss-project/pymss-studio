@@ -633,7 +633,7 @@ function applyModelDefaultsToUi(
   const vrModel = isVrModelType(modelType)
   const apolloModel = isApolloModelType(modelType)
   return {
-    batch_size: defaults?.batch_size ?? (vrModel ? 2 : 1),
+    batch_size: defaults?.batch_size ?? 1,
     overlap_size: vrModel ? 0 : (defaults?.overlap_size ?? 0),
     num_overlap: (vrModel || apolloModel) ? 0 : (defaults?.num_overlap ?? 0),
     chunk_size: vrModel ? 0 : (defaults?.chunk_size ?? 0),

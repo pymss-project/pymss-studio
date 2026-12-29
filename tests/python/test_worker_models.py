@@ -768,6 +768,20 @@ class UserModelSerializationTests(unittest.TestCase):
             encoding="utf-8",
         )
 
+    def test_registered_batch_takes_precedence_over_yaml_without_changing_the_file(self):
+        entry = FakeUserModelEntry("my_model", self.weights, self.config)
+        self.config.write_text("inference: {batch_size: 4}", encoding="utf-8")
+        for overrides, expected in [
+            ({}, 4), ({"batch_size": 1}, 1), ({"batch_size": 8}, 8), ({"batch_size": 6.0}, 6),
+            ({"batch_size": True}, 4), ({"batch_size": 0}, 4), ({"batch_size": 3.5}, 4),
+        ]:
+            entry.inference_params = overrides
+            payload = worker_models.model_to_dict(entry)
+            self.assertIs(type(payload["defaultInferenceParams"]["batch_size"]), int)
+            self.assertEqual(payload["defaultInferenceParams"]["batch_size"], expected)
+            self.assertEqual(payload["inferenceParamMeta"]["resolution"]["defaults"]["batch_size"], expected)
+        self.assertEqual(self.config.read_text(encoding="utf-8"), "inference: {batch_size: 4}")
+
     def test_an_imported_model_is_labelled_as_a_user_model(self):
         payload = worker_models.model_to_dict(FakeUserModelEntry("my_model", self.weights, self.config))
         self.assertEqual(payload["source"], "user")

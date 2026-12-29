@@ -3115,7 +3115,7 @@
     "msstFormula": "MSST conversion: overlap_size = chunk_size − ⌊chunk_size ÷ {count}⌋. Integer rounding may slightly change the ratio.",
     "exampleOnly": "Calculated at 44,100 Hz. Empty or zero chunk and overlap values use the default configuration; zero overlap does not disable overlap.",
     "otherParameters": "Other parameters",
-    "batchDetail": "Larger batches can improve hardware utilization but require more VRAM. Reducing the batch can help with out-of-memory errors. Task concurrency is a separate setting.",
+    "batchDetail": "Batch size controls the number of audio chunks processed together, independently of task concurrency. Updated official configurations default to 1. Increasing this value in the model library or custom parameters may improve throughput and uses more device memory.",
     "ttaDetail": "Channel swapping exchanges left and right, not playback direction. Polarity inversion negates the waveform. Both transformations are undone before averaging. For mono audio, swapping channels leaves the input unchanged.",
     "standardizeDetail": "Standardization gives zero mean and unit variance; it does not turn arbitrary audio into a normal distribution. Output is multiplied by the original standard deviation and shifted by the mean. Constant or silent input is not scaled.",
     "normalizeDetail": "Peak normalization applies a constant gain to the whole audio signal so its target peak is below 0 dBFS. It does not compress dynamics or match perceived loudness. Summing multiple stems may still exceed full scale.",

@@ -42,6 +42,7 @@ from worker_inference_snapshot import (
     SNAPSHOT_PARAMS_VERSION,
     compute_inference_fingerprint,
     parse_inference_params_version,
+    registered_batch_size,
     validate_snapshot_against_resolution,
     validate_snapshot_payload,
 )
@@ -447,8 +448,6 @@ def _studio_separator_type() -> type[Any]:
             from worker_infer_accel import optimize_separator_inference
             self._studio_accel = optimize_separator_inference(
                 self,
-                explicit_params=params,
-                amp_enabled=bool(amp),
                 logger=getattr(self, "logger", kwargs.get("logger")),
             )
             self._studio_output_lock = Lock()
@@ -1111,6 +1110,7 @@ def _prepare_separator(
     if not resolved_model_type or not resolved_model_path:
         missing = [key for key in ('model_type', 'model_path') if not resolved.get(key)]
         raise RuntimeError(f"resolve_model result for {model_name!r} is missing required field(s): {', '.join(missing)}")
+    batch = registered_batch_size(resolved.get("entry"))
     if snapshot is not None:
         runtime_inference_params = _snapshot_runtime_params(
             snapshot,
@@ -1118,6 +1118,7 @@ def _prepare_separator(
             config_path=resolved.get('config_path'),
             model_path=resolved_model_path,
             downloaded_now=downloaded_now,
+            registered_batch=batch,
         )
     else:
         runtime_inference_params = _enrich_inference_params_for_model(
@@ -1125,6 +1126,8 @@ def _prepare_separator(
             config_path=resolved.get('config_path'),
             inference_params=inference_params,
         )
+        if batch is not None:
+            runtime_inference_params.setdefault("batch_size", batch)
     target_options = {}
     if resolved.get('target_instrument_override') is not None:
         target_options['target_instrument_override'] = resolved['target_instrument_override']
@@ -1185,17 +1188,20 @@ def _snapshot_runtime_params(
     config_path: str | None,
     model_path: str | None,
     downloaded_now: bool = False,
+    registered_batch: int | None = None,
 ) -> dict[str, Any]:
     """Validate a v4 snapshot against the model as it exists now and return it unchanged.
 
     No rounding, defaulting or model-library re-merge happens here: the frozen parameters are
     passed to pymss verbatim, so an explicit overlap_size=0 really means zero overlap."""
-    resolution = load_parameter_resolution(model_type, config_path, model_path)
+    resolution = load_parameter_resolution(model_type, config_path, model_path, registered_batch)
     accepted: tuple[str, ...] = ()
     if downloaded_now:
         # Metadata for a model whose weights were absent could only hash "no weights"; the task
         # itself just fetched them, so that pre-download fingerprint is still the submitted one.
-        accepted = (compute_inference_fingerprint(model_type, config_path, model_path, ignore_model_stat=True),)
+        accepted = (compute_inference_fingerprint(
+            model_type, config_path, model_path, registered_batch, ignore_model_stat=True,
+        ),)
     return validate_snapshot_against_resolution(snapshot, resolution, accepted_fingerprints=accepted)
 
 

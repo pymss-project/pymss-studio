@@ -6,15 +6,17 @@ import ts from 'typescript'
 import { parse } from 'vue/compiler-sfc'
 import { computed, h, nextTick, reactive, ref, watch } from 'vue'
 import { BATCH_DOWNLOAD_CONCURRENCY, isActiveDownloadStatus } from '../src/utils/downloadQueue.ts'
+import { applyLibraryIntent, resolveParameters } from '../src/features/inference/parameters.ts'
 
 const source = ts.createSourceFile('models.ts', parse(readFileSync(new URL('../src/views/ModelsView.vue', import.meta.url), 'utf8')).descriptor.scriptSetup.content, ts.ScriptTarget.Latest, true)
 const functions = new Set(['isDeletingModel', 'isDownloadSelectable', 'isQueuedDownload', 'canSelectBatchModel', 'canEditModelParameters',
   'toggleBatchSelectMode', 'isBatchSelected', 'setBatchSelected', 'selectBatchPage', 'selectBatchFiltered', 'clearBatchSelection',
   'resetBatchRange', 'selectBatchModel',
   'handleModelCardClick', 'confirmBatchDownload', 'openBatchEditor', 'closeBatchEditor', 'buildBatchPreview', 'applyBatch',
+  'buildBatchRow', 'cloneNativeProfile', 'sameNativeProfile', 'intentProblems', 'restoreAllInferenceDefaults',
   'mapWithConcurrency', 'toLibraryOverrides', 'errorText', 'isRevisionConflict'])
 const variables = new Set(['batchSelectMode', 'batchSelection', 'batchSelectionSet', 'downloadQueueSet', 'downloadSelectedModels',
-  'batchScopeMenuOpen',
+  'batchScopeMenuOpen', 'INTENT_NATIVE_KEYS', 'inferenceLibraryDraft', 'inferenceEditorIntent',
   'batchRangeAnchor', 'batchRangeBase', 'batchRangeChecked',
   'editableBatchSelection', 'batchSelectableOnPage', 'batchSelectedOnPage', 'batchOutsidePage', 'batchOutsideFilter',
   'allBatchPageSelected', 'someBatchPageSelected', 'batchSelectionOptions', 'batchEditorSelection', 'batchEditorSkipped',
@@ -49,8 +51,9 @@ function environment(t) {
   const names = ['new', 'error', 'paused', 'cancelled', 'interrupted', 'preparing', 'downloading', 'downloaded', 'custom', 'deleting', 'queued', 'unsupported']
   const modelStore = reactive({ models: names.map(name => ({ name, supported: name !== 'unsupported',
     downloaded: ['downloaded', 'custom', 'deleting'].includes(name), source: name === 'custom' ? 'user' : 'catalog', sizeBytes: 100,
-    inferenceParamMeta: { resolution: { fingerprint: name + '-fp' } },
-  })), modelInferenceRevision: 1 })
+    inferenceParamMeta: { resolution: { fingerprint: name + '-fp', defaults: { batch_size: 1 },
+      capabilities: { batch_size: { kind: 'free' } }, overlap: { kind: 'unknown' } } },
+  })), modelInferenceRevision: 1, getModelInferenceOverrides: () => ({ batch_size: 2 }) })
   let view, confirmation, finishedDrags = 0
   const state = { ref, computed, h, isActiveDownloadStatus, BATCH_DOWNLOAD_CONCURRENCY, modelStore,
     models: computed(() => modelStore.models),
@@ -66,7 +69,7 @@ function environment(t) {
     message: Object.fromEntries(['success', 'info', 'warning', 'error'].map(level => [level, text => messages.push({ level, text })])),
     studioLog: { error() {} },
     loadBatchMetadata: names => { metadata.push([...names]); return Promise.resolve([]) }, pickBatchReference() {},
-    buildBatchRow: name => ({ name, status: 'ok', profile: { batch_size: 2 }, fingerprint: name + '-fp' }),
+    applyLibraryIntent, resolveParameters,
     canApplyBatch: ref(true), batchChangedRows: computed(() => view.batchPreview.value?.rows || []),
     watch(...args) { const stop = watch(...args); stops.push(stop); return stop },
   }
@@ -200,6 +203,24 @@ test('a pending download confirmation cannot enqueue models into a different dir
   h.confirmation().onPositiveClick()
   assert.deepEqual(h.queued, [])
   assert.match(h.messages.at(-1).text, /batchDirectoryChanged/)
+})
+
+test('same-value batch edits and resets preview the change in source and clear the saved override', t => {
+  const { modelStore, view } = environment(t)
+  modelStore.getModelInferenceOverrides = () => undefined
+  const edit = view.buildBatchRow('downloaded', { batchSize: 1 }, 'edit')
+  assert.equal(edit.status, 'ok')
+  assert.equal(edit.changes[0].beforeSource, 'model-config')
+  assert.equal(edit.changes[0].afterSource, 'model-library')
+  modelStore.getModelInferenceOverrides = () => edit.profile
+  const reset = view.buildBatchRow('downloaded', {}, 'reset')
+  assert.equal(reset.changes[0].afterSource, 'model-config')
+  assert.equal(view.toLibraryOverrides(reset.profile), undefined)
+  view.inferenceLibraryDraft.value = edit.profile
+  view.inferenceEditorIntent.value = { batchSize: 3 }
+  view.restoreAllInferenceDefaults()
+  assert.equal(view.toLibraryOverrides(view.inferenceLibraryDraft.value), undefined)
+  assert.deepEqual(Object.keys(view.inferenceEditorIntent.value), [])
 })
 
 test('parameter editor and reset preview keep the opening target scope as models finish downloading', t => {
