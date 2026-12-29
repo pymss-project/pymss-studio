@@ -1,5 +1,5 @@
 import { NODE_SPECS } from '../litegraph/nodeSpecs.ts'
-import { comfySeparationNodeType, normalizeGraphWorkflowDefinition } from './formats.ts'
+import { comfySeparationNodeType, normalizeGraphBatch, normalizeGraphWorkflowDefinition } from './formats.ts'
 import {
   effectiveTtaOverride, resolveParameters, type CustomParameterIntent, type NativeParameters,
   type ParameterMode, type ParameterResolutionMetadata, type ResolvedParameters,
@@ -37,6 +37,8 @@ export interface WorkflowParameterTarget {
   linkSource?: string
   dynamic?: boolean
   linkValues?: NativeParameters
+  inheritedBatchSourceId?: string
+  invalidBatch?: boolean
   modelPath?: string
   configPath?: string
   modelType?: string
@@ -112,12 +114,13 @@ function nativeFields(raw: unknown): NativeParameters {
   return Object.fromEntries(Object.entries(record(raw)).filter(isNativeField)) as NativeParameters
 }
 
-function legacyNullParameters(params: Record<string, unknown>, kind: WorkflowParameterTarget['kind']) {
+function simpleNativeParameters(params: Record<string, unknown>, kind: WorkflowParameterTarget['kind']) {
   const result = { ...params }
+  if (typeof params.batch_size === 'string') result.batch_size = normalizeGraphBatch(params.batch_size)
   const spec = NODE_SPECS[kind === 'vr' ? 'pymss_vr_params' : 'pymss_mss_params']!
   // The YAML compiler passes native widget defaults for explicit null scalars.
   for (const widget of spec.widgets) {
-    const value = widget.default
+    const value = widget.name === 'batch_size' ? 1 : widget.default
     if (params[widget.name] === null && (typeof value === 'number' || typeof value === 'boolean')) {
       result[widget.name] = value
     }
@@ -126,14 +129,20 @@ function legacyNullParameters(params: Record<string, unknown>, kind: WorkflowPar
 }
 
 function isLegacySizeDefault(key: string, value: unknown, nativeOverlap: boolean) {
+  if (key === 'batch_size') return typeof value === 'string' && normalizeGraphBatch(value) === ''
   if (key !== 'chunk_size' && key !== 'overlap_size') return false
   return value === null || (value === 0 && (key === 'chunk_size' || !nativeOverlap))
     || (typeof value === 'string' && value.trim().toLowerCase() === 'default')
 }
 
 export function simpleStepHasCustomParameters(params: unknown, nativeOverlap = false) {
-  return Object.entries(record(params)).some(entry =>
-    isNativeField(entry) && !isLegacySizeDefault(entry[0], entry[1], nativeOverlap))
+  return Object.entries(record(params)).some(([key, value]) => {
+    if (key === 'batch_size') {
+      const batch = normalizeGraphBatch(value)
+      return typeof batch === 'number' && Number.isSafeInteger(batch) && batch > 0
+    }
+    return isNativeField([key, value]) && !isLegacySizeDefault(key, value, nativeOverlap)
+  })
 }
 
 export function isWorkflowInferenceConsumer(type: string) {
@@ -156,6 +165,10 @@ export function graphNodeHasCustomParameters(type: string, overrides: unknown, w
   return NODE_SPECS[type]!.widgets.some((widget, i) => {
     const value = widgetValue(i)
     if (value == null) return false
+    if (widget.name === 'batch_size') {
+      const batch = normalizeGraphBatch(value)
+      return batch !== ''
+    }
     if (widget.type === 'number' && typeof widget.default === 'number') {
       const number = Number(value)
       // Fractional arrows can return 0.20000000000000004 when stepped back to 0.2.
@@ -178,8 +191,8 @@ export function workflowParameterTargets(definition: Record<string, unknown>): W
       const modelType = String(step.model_type || '').trim()
       const kind = modelPath ? 'custom' : modelType.toLowerCase() === 'vr' ? 'vr' : 'mss'
       const original = record(step.inference_params)
-      const nativeDefaults = legacyNullParameters(defaults, kind)
-      const nativeOverrides = legacyNullParameters(original, kind)
+      const nativeDefaults = simpleNativeParameters(defaults, kind)
+      const nativeOverrides = simpleNativeParameters(original, kind)
       const overrides = nativeFields(nativeOverrides)
       const legacyNullFields = Object.entries({ ...nativeDefaults, ...nativeOverrides })
         .filter(([key, value]) => value === null && fields.has(key) && !isLegacySizeDefault(key, value, false))
@@ -217,13 +230,22 @@ export function workflowParameterTargets(definition: Record<string, unknown>): W
     const sourceId = linked ? links.get(String(linkId)) : undefined
     const producer = sourceId === undefined ? undefined : byId.get(sourceId)
     const spec = NODE_SPECS[String(producer?.type)]
-    const known = Boolean(producer && spec && ['pymss_mss_params', 'pymss_vr_params'].includes(spec.type)
+    const known = Boolean(producer && spec && isWorkflowParameterNode(spec.type)
       && !(Array.isArray(producer.inputs) && producer.inputs.some(port => record(port).link != null)))
     const linkValues: NativeParameters = {}
+    let inheritedBatchSourceId: string | undefined
+    let invalidBatch = false
     if (known) {
       const values = Array.isArray(producer!.widgets_values) ? producer!.widgets_values : []
       spec.widgets.forEach((widget, index) => {
         if (!fields.has(widget.name)) return
+        if (widget.name === 'batch_size') {
+          const batch = values[index]
+          if (batch == null || batch === '') inheritedBatchSourceId = sourceId
+          else if (typeof batch === 'number' && Number.isSafeInteger(batch) && batch > 0) linkValues.batch_size = batch
+          else invalidBatch = true
+          return
+        }
         const value = values[index] ?? widget.default
         if (widget.type === 'toggle') {
           linkValues[widget.name] = Boolean(value)
@@ -245,6 +267,7 @@ export function workflowParameterTargets(definition: Record<string, unknown>): W
       downloadMissing: type !== 'custom_mss_separate' && !node.model_path && widgets[2] !== false,
       downloadSource: type !== 'custom_mss_separate' ? downloadSource : undefined,
       linked, linkSource: linked ? String(producer?.title || producer?.type || 'params') + (sourceId ? ' #' + sourceId : '') : undefined,
+      inheritedBatchSourceId, invalidBatch,
       dynamic: linked && !known, linkValues, defaults: {}, overrides: nativeFields(props.studioInferenceOverrides) })
   }
   return targets
@@ -311,6 +334,7 @@ export function resolveWorkflowNode(
       if (!resolved.issues.some(other => other.key === issue.key && other.code === issue.code)) resolved.issues.push(issue)
     }
   }
+  if (target.invalidBatch) resolved.issues.push({ key: 'batch_size', code: 'invalidValue' })
   const globalTta = effectiveTtaOverride(context.mode, context.ttaOverride)
   const useTta = typeof pinned.enable_tta === 'boolean' ? pinned.enable_tta : globalTta ?? false
   sources.enable_tta = Object.hasOwn(target.overrides, 'enable_tta') ? 'node'

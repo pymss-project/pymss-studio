@@ -176,7 +176,7 @@ export const NODE_SPECS: Record<string, NodeSpec> = {
     inputs: [],
     outputs: [{ name: 'mss_params', type: PORT.MSS_PARAMS }],
     widgets: [
-      { name: 'batch_size', type: 'number', default: 1, min: 1, step: 1 },
+      { name: 'batch_size', type: 'text', default: '' },
       { name: 'overlap_size', type: 'text', default: 'Default' },
       { name: 'chunk_size', type: 'text', default: 'Default' },
       { name: 'normalize', type: 'toggle', default: false },
@@ -191,7 +191,7 @@ export const NODE_SPECS: Record<string, NodeSpec> = {
     inputs: [],
     outputs: [{ name: 'vr_params', type: PORT.VR_PARAMS }],
     widgets: [
-      { name: 'batch_size', type: 'number', default: 1, min: 1, step: 1 },
+      { name: 'batch_size', type: 'text', default: '' },
       { name: 'window_size', type: 'number', default: 512, min: 1, step: 1 },
       { name: 'aggression', type: 'number', default: 5, min: 0, max: 100, step: 1 },
       { name: 'enable_tta', type: 'toggle', default: false },

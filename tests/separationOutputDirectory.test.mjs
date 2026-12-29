@@ -2663,6 +2663,47 @@ test('Comfy-MSS export resolves only overridden nodes and never downloads model 
   assert.equal(plan.nodes['2'].useTta, false)
 })
 
+test('Comfy-MSS export uses a batch placeholder only for explicitly unsupported models', async () => {
+  storage()
+  const task = await newStore()
+  const model = useModelStore()
+  const { buildComfyWorkflowExport } = await vite.ssrLoadModule('/src/workflows/comfyExport.ts')
+  const definition = { nodes: [
+    { id: 1, type: 'pymss_mss_params', widgets_values: ['', 'Default', 'Default', false, true, false] },
+    { id: 2, type: 'mss_separate', widgets_values: ['model-a'], inputs: [{ name: 'params', link: 3 }] },
+  ], links: [[3, 1, 0, 2, 1, 'PYMSS_MSS_PARAMS']] }
+  const resolution = { defaults: { normalize: false }, capabilities: { batch_size: { kind: 'unsupported' } }, overlap: { kind: 'unknown' } }
+  model.getWorkflowParameterMetadata = async () => ({ resolution })
+  const exported = buildComfyWorkflowExport(definition, await task.prepareComfyExportParameters(definition))
+  assert.deepEqual(exported.nodes[0].widgets_values, [1, 'Default', 'Default', false, true, false])
+  assert.equal(definition.nodes[0].widgets_values[0], '')
+  for (const metadata of [{}, { resolution: { ...resolution, capabilities: {} } }]) {
+    model.getWorkflowParameterMetadata = async () => metadata
+    const plan = await task.prepareComfyExportParameters(definition)
+    assert.throws(() => buildComfyWorkflowExport(definition, plan), /batch_size/)
+  }
+})
+
+test('Comfy-MSS export resolves linked inherited batches using only model defaults', async () => {
+  storage()
+  const task = await newStore()
+  const model = useModelStore()
+  const original = model.selectedInfo.inferenceParamMeta.resolution
+  model.modelInferenceOverrides['model-a'] = { batch_size: 6 }
+  await task.applyParameterSettings('custom', { batchSize: 5 }, true)
+  model.getWorkflowParameterMetadata = async () => ({
+    resolution: { ...original, defaults: { ...original.defaults, batch_size: 3 } },
+  })
+  const definition = { nodes: [
+    { id: 1, type: 'pymss_mss_params', widgets_values: ['Default'] },
+    { id: 2, type: 'mss_separate', widgets_values: ['model-a'], inputs: [{ name: 'params', link: 3 }] },
+  ], links: [[3, 1, 0, 2, 1, 'PYMSS_MSS_PARAMS']] }
+  const plan = await task.prepareComfyExportParameters(definition)
+  assert.equal(plan.nodes['2'].parameters.batch_size, 3)
+  definition.nodes[0].widgets_values[0] = 1
+  assert.equal(await task.prepareComfyExportParameters(definition), undefined)
+})
+
 test('reads and downloads for one model update metadata in order across sources', async () => {
   storage()
   await newStore()

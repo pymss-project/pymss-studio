@@ -1,6 +1,6 @@
 import { litegraphToComfy, type ComfyWorkflow } from '../litegraph/graphAdapter'
 import { NODE_SPECS } from '../litegraph/nodeSpecs'
-import { workflowParameterTargets, type WorkflowNodeParameters, type WorkflowParameterPlan } from './inferencePolicy'
+import { isWorkflowParameterNode, workflowParameterTargets, type WorkflowNodeParameters, type WorkflowParameterPlan } from './inferencePolicy'
 
 export interface ComfyExportParameterPlan extends WorkflowParameterPlan {
   nodes: Record<string, WorkflowNodeParameters & { modelDefaultOverlap?: number }>
@@ -12,9 +12,17 @@ export class ComfyParameterExportError extends Error {
   }
 }
 
+function comfyBatch(value: unknown, label: string): number {
+  if (typeof value !== 'number' || !Number.isInteger(value) || value < 1 || value > 128) {
+    throw new ComfyParameterExportError(label, 'batch_size')
+  }
+  return value
+}
+
 export function buildComfyWorkflowExport(definition: Record<string, unknown>, plan?: ComfyExportParameterPlan): ComfyWorkflow {
   const graph = litegraphToComfy(JSON.parse(JSON.stringify(definition)))
   const targets = new Map(workflowParameterTargets(definition).map(target => [target.id, target]))
+  const inheritedBatches = new Map<string, number>()
   let nodeId = Math.max(graph.last_node_id, ...graph.nodes.map(node => node.id))
   let linkId = Math.max(graph.last_link_id, ...graph.links.map(link => link[0]))
   let order = Math.max(0, ...graph.nodes.map(node => node.order))
@@ -23,9 +31,17 @@ export function buildComfyWorkflowExport(definition: Record<string, unknown>, pl
     if (!target) continue
     const widgets = node.widgets_values
     if (target.kind !== 'custom' && widgets?.[3] === 'Default') widgets[3] = 'modelscope'
-    if (!Object.keys(target.overrides).length) continue
     const label = target.label || target.id
+    if (target.invalidBatch) throw new ComfyParameterExportError(label, 'batch_size')
     const resolved = plan?.nodes[target.id]
+    if (!Object.keys(target.overrides).length) {
+      const source = target.inheritedBatchSourceId
+      if (source === undefined) continue
+      const batch = comfyBatch(resolved?.parameters.batch_size, label)
+      // A shared producer can keep its links only for consumers with the same model default.
+      if (!inheritedBatches.has(source)) inheritedBatches.set(source, batch)
+      if (inheritedBatches.get(source) === batch) continue
+    }
     if (!resolved || target.dynamic) throw new ComfyParameterExportError(label, 'params')
 
     const type = target.kind === 'vr' ? 'pymss_vr_params' : 'pymss_mss_params'
@@ -53,8 +69,7 @@ export function buildComfyWorkflowExport(definition: Record<string, unknown>, pl
           if (typeof value === 'number' && value >= 128 && value <= 4096 && value % 128 === 0) return value
           break
         case 'batch_size':
-          if (typeof value === 'number' && Number.isInteger(value) && value >= 1 && value <= 128) return value
-          break
+          return comfyBatch(value, label)
         default:
           if (widget.type === 'toggle' && typeof value === 'boolean') return value
           if (widget.type === 'number' && typeof value === 'number' && Number.isFinite(value)
@@ -96,8 +111,16 @@ export function buildComfyWorkflowExport(definition: Record<string, unknown>, pl
   const linkedProducers = new Set(graph.links.map(link => link[1]))
   const zeroSizes = new Set(['0', '0.0'])
   for (const node of graph.nodes) {
-    if (node.type !== 'pymss_mss_params' || !linkedProducers.has(node.id) || !node.widgets_values) continue
-    const widgets = node.widgets_values
+    if (!isWorkflowParameterNode(node.type)) continue
+    const widgets = node.widgets_values ??= []
+    // Unused producers have no model to inherit from. Use Comfy's native default.
+    const linked = linkedProducers.has(node.id)
+    const value = widgets[0] == null || widgets[0] === ''
+      ? (linked ? inheritedBatches.get(String(node.id)) : 1) : widgets[0]
+    const batch = comfyBatch(value, node.title || `#${node.id}`)
+    widgets[0] = batch
+    if (node.properties && 'batch_size' in node.properties) node.properties.batch_size = batch
+    if (node.type !== 'pymss_mss_params' || !linked) continue
     if (zeroSizes.has(String(widgets[1]).trim())) {
       throw new ComfyParameterExportError(node.title || `#${node.id}`, 'overlap_size')
     }

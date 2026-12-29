@@ -474,6 +474,28 @@ class NativeSimpleAudioOperationTests(unittest.TestCase):
                 self.assertNotIn("overlap_size", captured[0])
                 self.assertNotIn("chunk_size", captured[0])
 
+    def test_simple_batch_strings_reach_native_separation(self) -> None:
+        import pymss.workflow as workflow
+
+        for default, step, expected in [
+            ("2.0", {}, 2), ("", {}, None), (None, {}, 1),
+            (8, {"batch_size": ""}, None), (8, {"batch_size": " Default "}, None),
+            (8, {"batch_size": " +3.00 "}, 3), (8, {"batch_size": None}, 1),
+        ]:
+            with self.subTest(default=default, step=step):
+                captured = []
+                definition = {
+                    "version": 1, "defaults": {"inference_params": {"batch_size": default}},
+                    "steps": [{"id": "split", "model": "fixture", "stems": ["Vocals"],
+                               "save": {"Vocals": "Default"}, "inference_params": step}],
+                }
+                self.run_workflow(definition, separation_params=captured)
+                if expected is None and hasattr(workflow, "parse_batch_size"):
+                    self.assertNotIn("batch_size", captured[0])
+                else:
+                    # Released 2.4.1 emits its own default of 1 for an unset widget.
+                    self.assertEqual(captured[0]["batch_size"], 1 if expected is None else expected)
+
     def test_native_nullable_vr_numbers_keep_sdk_defaults(self) -> None:
         captured = []
         definition = {
@@ -494,6 +516,7 @@ class NativeSimpleAudioOperationTests(unittest.TestCase):
 
     def test_invalid_simple_numbers_fail_before_the_separator_is_called(self) -> None:
         invalid = [
+            {"batch_size": "2e1"}, {"batch_size": "0"}, {"batch_size": True},
             {"batch_size": 1.5}, {"window_size": 0}, {"aggression": -1}, {"aggression": 1.5},
             {"chunk_size": 44100.5}, {"overlap_size": -1}, {"batch_size": float("nan")},
             {"chunk_size": float("inf")}, {"post_process_threshold": 2}, {"normalize": "false"},

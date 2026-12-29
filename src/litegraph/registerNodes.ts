@@ -7,8 +7,8 @@
  */
 import { LiteGraph, LGraphNode, LGraphCanvas, type LGraphNode as LGraphNodeType } from '@comfyorg/litegraph'
 import { NODE_SPECS, BUILTIN_SPECS, NodeSpec, WidgetSpec, PORT } from './nodeSpecs'
-import { comfySeparationNodeType, isWorkflowSeparationNodeType } from '../workflows/formats'
-import { isWorkflowInferenceConsumer, workflowModelName } from '../workflows/inferencePolicy'
+import { comfySeparationNodeType, isWorkflowSeparationNodeType, normalizeGraphBatch } from '../workflows/formats'
+import { isWorkflowInferenceConsumer, isWorkflowParameterNode, workflowModelName } from '../workflows/inferencePolicy'
 import { setGraphNodeInferenceOverrides } from './graphAdapter'
 import {
   setNodeTranslator,
@@ -608,13 +608,16 @@ function makeNodeClass(spec: NodeSpec): any {
     }
 
     configure(info: any) {
-      const normalizedInfo = normalizeBuiltinWidgetLayout(spec, info)
+      let normalizedInfo = normalizeBuiltinWidgetLayout(spec, info)
       const incomingTitle = typeof normalizedInfo.title === 'string' ? normalizedInfo.title : ''
       const defaultTitle = !incomingTitle
         || incomingTitle === spec.title
         || incomingTitle === translateNodeTitle(spec)
       let widgets = spec.widgets
-      if (spec.type === 'pymss_save_audio') {
+      if (isWorkflowParameterNode(spec.type)) {
+        const values = normalizedInfo.widgets_values ?? []
+        normalizedInfo = { ...normalizedInfo, widgets_values: [normalizeGraphBatch(values[0]), ...values.slice(1)] }
+      } else if (spec.type === 'pymss_save_audio') {
         const values = Array.isArray(normalizedInfo.widgets_values) ? normalizedInfo.widgets_values : []
         // The rate sits at index 2 in legacy graphs, including numeric folder names.
         // A trailing ComfyUI button value does not add an output-folder widget.
@@ -640,6 +643,9 @@ function makeNodeClass(spec: NodeSpec): any {
 
     onSerialize(data: any) {
       for (const widget of this.widgets || []) data.properties[widget.name] = widget.value
+      if (isWorkflowParameterNode(spec.type)) {
+        data.properties.batch_size = data.widgets_values[0] = normalizeGraphBatch(data.widgets_values[0])
+      }
       if (usesDefaultTitle(this, spec)) delete data.title
       restoreSerializedLocalizedNames(data.inputs, this.inputs)
       restoreSerializedLocalizedNames(data.outputs, this.outputs)

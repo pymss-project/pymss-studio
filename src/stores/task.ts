@@ -1550,6 +1550,10 @@ export const useTaskStore = defineStore('task', () => {
           const node = resolveWorkflowNode(target, metadata.resolution, library, context)
           const issue = node.issues[0]
           if (issue) throw new Error(`${node.label || node.id} · ${name}: ${i18n.global.t(`parameterEditor.error.${issue.code}`, { field: issue.key })}`)
+          // Comfy requires a numeric widget even when Legacy Demucs/TasNet ignores batch size.
+          if (portable && metadata.resolution?.capabilities.batch_size?.kind === 'unsupported') {
+            node.parameters.batch_size = 1
+          }
           const modelDefaultOverlap = metadata.resolution?.defaults.overlap_size
           plan.nodes[node.id] = portable && typeof modelDefaultOverlap === 'number' ? { ...node, modelDefaultOverlap } : node
         }
@@ -1583,7 +1587,8 @@ export const useTaskStore = defineStore('task', () => {
 
   async function prepareComfyExportParameters(definition: Record<string, unknown>) {
     const settings = useSettingsStore()
-    const targets = workflowParameterTargets(definition).filter(target => Object.keys(target.overrides).length > 0)
+    const targets = workflowParameterTargets(definition).filter(target =>
+      target.inheritedBatchSourceId !== undefined || Object.keys(target.overrides).length > 0)
     const { modelDir } = resolveWorkflowRuntimeDefaults(definition, {
       modelDir: settings.modelDir || null, device: 'auto', outputFormat: settings.defaultFormat,
     })

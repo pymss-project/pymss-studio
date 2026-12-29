@@ -43,7 +43,7 @@ const {
   normalizeSimpleInferenceParams,
   renderSimpleOutputFilename,
 } = await vite.ssrLoadModule('/src/utils/workflowSimple.ts')
-const { resolveWorkflowNode, workflowParameterTargets } = await vite.ssrLoadModule('/src/workflows/inferencePolicy.ts')
+const { resolveWorkflowNode, workflowParameterTargets, simpleStepHasCustomParameters } = await vite.ssrLoadModule('/src/workflows/inferencePolicy.ts')
 const { buildWorkflowPreview } = await vite.ssrLoadModule('/src/workflows/preview.ts')
 const { workflowExecutionSignature } = await vite.ssrLoadModule('/src/workflows/workbench.ts')
 
@@ -825,9 +825,39 @@ test('simple step inference parameters round-trip and absent values keep global 
   assert.equal(Object.hasOwn(rebuilt.steps[1], 'inference_params'), false)
 })
 
+test('simple batch strings match numeric overrides in the draft and preview', () => {
+  for (const batch_size of [2, '2', ' 2.0 ', '', ' Default ']) {
+    const definition = simpleFixture()
+    const params = { batch_size }
+    definition.steps[0].inference_params = params
+    const custom = Number(batch_size) === 2
+    const expected = custom ? { batch_size: 2 } : undefined
+    assert.deepEqual(normalizeSimpleInferenceParams(params), expected)
+    assert.equal(simpleStepHasCustomParameters(params), custom)
+    const preview = buildWorkflowPreview(definition, key => key)
+    assert.equal(Boolean(preview.nodes.find(node => node.id === 'step:vocals').customParameters), custom)
+    const rebuilt = buildSimpleWorkflowDefinition(hydrateSimpleWorkflow(definition))
+    assert.deepEqual(rebuilt.steps[0].inference_params, expected)
+    assert.equal(params.batch_size, batch_size)
+  }
+})
+
+test('simple workflows accept native batch strings at both levels', () => {
+  for (const batch_size of ['', ' Default ', '2', ' +2.00 ']) {
+    for (const location of ['step', 'defaults']) {
+      const definition = simpleFixture()
+      const target = location === 'step' ? definition.steps[0] : definition.defaults
+      target.inference_params = { batch_size }
+      assert.equal(getWorkflowDefinitionIssue(definition), null)
+      const prepared = prepareWorkflowDefinitionForRun(definition, { device: 'cpu', outputFormat: 'wav' })
+      assert.equal(prepared.steps[0].inference_params.batch_size, batch_size)
+    }
+  }
+})
+
 test('invalid known inference numbers reject editing and running without changing imported values', () => {
   const invalidValues = {
-    batch_size: [0, -1, 1.5, NaN, Infinity, -Infinity, '2'],
+    batch_size: [0, -1, 1.5, NaN, Infinity, -Infinity, '0', '2.1', '2e1', true],
     window_size: [0, -1, 1024.5, NaN, Infinity, -Infinity, '512'],
     aggression: [-1, 1.5, NaN, Infinity, -Infinity, '5'],
     overlap_size: [-1, 44100.5, NaN, Infinity, -Infinity, '44100'],

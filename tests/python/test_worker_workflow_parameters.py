@@ -388,6 +388,24 @@ class NativeWorkflowParameterTests(unittest.TestCase):
         self.assertEqual(self.resolver.call_args.kwargs["model_dir"], str(model_dir))
         self.assertEqual([event["nodeId"] for _, event in self.reports()], ["custom", "vr"])
 
+    def test_graph_replay_normalizes_batch_strings_without_a_frontend_plan(self):
+        for kind in ("mss", "vr"):
+            for value, expected in [(" 2.0 ", 2), ("Default", 1), ("  ", 1)]:
+                with self.subTest(kind=kind, value=value):
+                    separation, links = self.separation(3, 2, node_type=f"pymss_{kind}_separate")
+                    links[1][-1] = f"PYMSS_{kind.upper()}_PARAMS"
+                    widgets = [value, 512, 5] if kind == "vr" else [value, "Default", "Default"]
+                    definition = {"nodes": [
+                        {"id": 1, "type": "input_audio"},
+                        {"id": 2, "type": f"pymss_{kind}_params", "widgets_values": widgets}, separation,
+                    ], "links": links}
+                    worker_workflows._run_pymss(
+                        {"workflow": definition, "device": "cpu"}, "replay", str(self.root / "input.wav"),
+                        None, str(self.root / "output"), "flat",
+                    )
+                    self.assertEqual(self.created[-1]["inference_params"].get("batch_size", 1), expected)
+                    self.assertEqual(widgets[0], value)
+
     def test_named_models_check_the_registered_batch_at_execution(self):
         model = SimpleNamespace(name="registered", aliases=(), source="user", model_type="torchseg", model_path=str(self.model_path),
                                 config_path=str(self.config_path), inference_params={"batch_size": 4})

@@ -958,15 +958,36 @@ def _reserve_simple_filename(filename: str, reserved_names: set[str]) -> str:
     return name
 
 
+def _workflow_batch(value: Any, label: str) -> int | str | None:
+    """Normalize a batch widget before older graph runtimes cast it with int()."""
+    if value is None:
+        return None
+    if isinstance(value, str):
+        text = value.strip()
+        if not text or text.lower() == "default":
+            return ""
+        if re.fullmatch(r"[+]?[0-9]+(?:\.0*)?", text):
+            value = int(text.partition(".")[0])
+    if isinstance(value, float) and value.is_integer():
+        value = int(value)
+    if type(value) is not int or value < 1:
+        raise RuntimeError(f"{label} batch_size must be 'Default' or a positive integer")
+    return value
+
+
 def _simple_inference_params(workflow: Any) -> dict[str, dict[str, Any]]:
     """Validate known parameter domains before the SDK converts numeric values."""
-    integer_minimums = {"batch_size": 1, "window_size": 1, "aggression": 0,
+    integer_minimums = {"window_size": 1, "aggression": 0,
                         "overlap_size": 0, "chunk_size": 0}
     boolean_fields = {"standardize", "normalize", "enable_tta", "enable_post_process", "high_end_process"}
     defaults = workflow.defaults.get("inference_params") or {}
     result = {}
     for step in workflow.steps:
         params = {**defaults, **step.inference_params}
+        if "batch_size" in params:
+            # The 2.4.1 compiler only reads step values.
+            batch = _workflow_batch(params["batch_size"], f"Step {step.id}")
+            step.inference_params["batch_size"] = params["batch_size"] = batch
         for key, minimum in integer_minimums.items():
             value = params.get(key)
             if value is None:
@@ -1784,6 +1805,11 @@ def _run_pymss(payload: dict[str, Any], task_id: str, input_path: str | None,
         # The loader retains raw node data. Legacy input binding already copied it.
         data = copy.deepcopy(workflow_definition) if workflow_definition is definition else workflow_definition
         dag = graph.load_comfy_graph(data)
+        for node in dag.nodes:
+            if node.type in {"pymss_mss_params", "pymss_vr_params"}:
+                widgets = node.data.get("widgets_values")
+                if widgets:
+                    widgets[0] = _workflow_batch(widgets[0], f"Workflow node {node.id}")
 
     _apply_runtime_device(dag, payload, simple=simple_definition is not None)
     dynamic_folders: dict[str, str] = {}

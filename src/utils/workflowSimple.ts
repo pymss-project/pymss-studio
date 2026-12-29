@@ -1,5 +1,6 @@
 import {
   detectWorkflowFormat,
+  normalizeGraphBatch,
   hasInvalidSimpleStructure,
   hasInvalidSimpleInferenceNumbers,
   SIMPLE_INFERENCE_NUMBER_FIELDS,
@@ -210,7 +211,8 @@ export function normalizeSimpleInferenceParams(value: unknown): SimpleWorkflowIn
   const normalized: Record<string, number | boolean> = {}
   for (const [key, raw] of Object.entries(value)) {
     if (SIMPLE_INFERENCE_NUMBER_FIELDS.has(key as keyof SimpleWorkflowInferenceParams)) {
-      if (typeof raw === 'number') normalized[key] = raw
+      const number = key === 'batch_size' ? normalizeGraphBatch(raw) : raw
+      if (typeof number === 'number') normalized[key] = number
       continue
     }
     if (SIMPLE_INFERENCE_BOOLEAN_FIELDS.has(key as keyof SimpleWorkflowInferenceParams) && typeof raw === 'boolean') {

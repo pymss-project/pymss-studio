@@ -38,11 +38,15 @@ export function hasInvalidSimpleInferenceNumbers(params: Record<string, unknown>
   return Object.entries(params).some(([key, value]) => {
     if (!SIMPLE_INFERENCE_NUMBER_FIELDS.has(key)) return false
     if (value === null) return false
+    if (key === 'batch_size') {
+      const batch = normalizeGraphBatch(value)
+      return batch !== '' && !(typeof batch === 'number' && Number.isSafeInteger(batch) && batch > 0)
+    }
     if ((key === 'overlap_size' || key === 'chunk_size')
       && typeof value === 'string' && value.trim().toLowerCase() === 'default') return false
     if (typeof value !== 'number' || !Number.isFinite(value)) return true
     if (key === 'post_process_threshold') return value < 0 || value > 1
-    const minimum = key === 'batch_size' || key === 'window_size' ? 1 : 0
+    const minimum = key === 'window_size' ? 1 : 0
     return !Number.isInteger(value) || value < minimum
   })
 }
@@ -328,6 +332,16 @@ export function normalizeSimpleWorkflowDefinition(
   return changed ? { ...base, steps } : definition
 }
 
+export function normalizeGraphBatch(value: unknown): unknown {
+  if (value == null) return ''
+  if (typeof value !== 'string') return value
+  const text = value.trim()
+  if (!text || text.toLowerCase() === 'default') return ''
+  // Preserve invalid input for editing and validation instead of treating it as inherited.
+  const batch = Number(text)
+  return /^\+?\d+(?:\.0*)?$/.test(text) && Number.isSafeInteger(batch) ? batch : value
+}
+
 /**
  * Upgrade graph details whose serialized widget layout changed between pymss
  * versions. The returned definition is a copy only when a migration is needed.
@@ -344,6 +358,12 @@ export function normalizeGraphWorkflowDefinition(
     const widgets = value.widgets_values
     if (!Array.isArray(widgets)) return value
 
+    if (type === 'mss_params' || type === 'vr_params') {
+      const batch = normalizeGraphBatch(widgets[0])
+      if (batch === widgets[0]) return value
+      changed = true
+      return { ...value, widgets_values: [batch, ...widgets.slice(1)] }
+    }
     const separator = type.replace(/_list$/, '')
     if ((separator === 'mss_separate' || separator === 'vr_separate') && typeof widgets[3] === 'boolean') {
       const [model, device, legacyDeviceIds, downloadMissing, sourceOrDeviceIds, ...rest] = widgets

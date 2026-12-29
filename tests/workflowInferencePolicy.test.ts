@@ -11,6 +11,67 @@ const metadata: ParameterResolutionMetadata = {
 }
 const context = { mode: 'custom' as const, intent: { batchSize: 2 }, ttaOverride: true }
 
+test('simple batch strings resolve before merging workflow defaults and step overrides', () => {
+  for (const [batch_size, expected] of [['', 4], [' default ', 4], [' +03.00 ', 3], ['2.', 2], [null, 1]] as const) {
+    for (const step of [false, true]) {
+      const [target] = workflowParameterTargets({
+        defaults: { inference_params: { batch_size: step ? '8' : batch_size } },
+        steps: [{ id: 'A', model: 'm', inference_params: step ? { batch_size } : {} }],
+      })
+      const result = resolveWorkflowNode(target, metadata, {}, { mode: 'model', intent: {} })
+      assert.equal(result.parameters.batch_size, expected)
+      assert.equal(result.sources.batch_size, expected === 4 ? 'model-config' : step ? 'node' : 'workflow-default')
+      assert.equal(resolveWorkflowNode(target, metadata, {}, context).parameters.batch_size, expected === 4 ? 2 : expected)
+    }
+  }
+})
+
+test('custom models inherit YAML batch unless the workflow or user pins it', () => {
+  const follow = { mode: 'model' as const, intent: {} }
+  const [simple] = workflowParameterTargets({ steps: [{ id: 'local', model_path: 'local.ckpt', config_path: 'local.yaml' }] })
+  assert.equal(resolveWorkflowNode(simple, metadata, undefined, follow).parameters.batch_size, 4)
+  for (const batch of [undefined, null, '', 'Default', 1, 7]) {
+    const [target] = workflowParameterTargets({ nodes: [
+      { id: 1, type: 'pymss_mss_params', widgets_values: batch === undefined ? [] : [batch] },
+      { id: 2, type: 'pymss_custom_mss_separate', widgets_values: ['local.ckpt'], inputs: [{ name: 'params', link: 3 }] },
+    ], links: [[3, 1, 0, 2, 1, 'PYMSS_MSS_PARAMS']] })
+    const result = resolveWorkflowNode(target, metadata, undefined, follow)
+    const explicit = typeof batch === 'number'
+    assert.equal(result.parameters.batch_size, explicit ? batch : 4)
+    assert.equal(result.sources.batch_size, explicit ? 'link' : 'model-config')
+    assert.equal(resolveWorkflowNode(target, metadata, undefined, context).parameters.batch_size, explicit ? batch : 2)
+    assert.equal(resolveWorkflowNode(target, undefined, undefined, follow).parameters.batch_size, explicit ? batch : undefined)
+  }
+})
+
+test('a pinned batch of one is distinct from inheriting the model', () => {
+  for (const node of ['pymss_mss_params', 'pymss_vr_params']) {
+    assert.equal(graphNodeHasCustomParameters(node, {}, index => index === 0 ? 1 : undefined), true)
+    assert.equal(graphNodeHasCustomParameters(node, {}, index => index === 0 ? '' : undefined), false)
+  }
+})
+
+test('graph batch input is validated before running even without model metadata', () => {
+  const follow = { mode: 'model' as const, intent: {} }
+  for (const batch of ['  ', ' default ', ' 2.0 ', 1, 'bad', '2.1', 0, -1, false]) {
+    const [target] = workflowParameterTargets({ nodes: [
+      { id: 1, type: 'pymss_vr_params', widgets_values: [batch] },
+      { id: 2, type: 'vr_separate', inputs: [{ name: 'params', link: 3 }] },
+    ], links: [[3, 1, 0, 2, 1, 'PYMSS_VR_PARAMS']] })
+    const result = resolveWorkflowNode(target, undefined, { batch_size: 6 }, follow)
+    if (batch === '  ' || batch === ' default ') assert.equal(result.parameters.batch_size, 6)
+    else if (batch === 1 || batch === ' 2.0 ') assert.equal(result.parameters.batch_size, Number(batch))
+    else assert.deepEqual(result.issues, [{ key: 'batch_size', code: 'invalidValue' }])
+  }
+})
+
+test('an explicit Default batch follows the model instead of a workflow-wide value', () => {
+  const [target] = workflowParameterTargets({ defaults: { inference_params: { batch_size: 8 } },
+    steps: [{ id: 'step', model: 'custom', inference_params: { batch_size: 'Default' } }] })
+  assert.equal(resolveWorkflowNode(target, metadata, {}, { mode: 'model', intent: {} }).parameters.batch_size, 4)
+  assert.equal(resolveWorkflowNode(target, metadata, {}, context).parameters.batch_size, 2)
+})
+
 test('sparse decisions belong to each occurrence of a model, including equal, false and zero', () => {
   const definition = { steps: [
     { id: 'A', model: 'model' },
@@ -167,7 +228,7 @@ test('blank MSS size widgets inherit, while an explicit zero overlap remains an 
   for (const [overlap, expected, source] of [
     [' \t ', 2000, 'model-config'], ['', 2000, 'model-config'], [' 0 ', 0, 'link'],
   ] as const) {
-    const widgets = [1, overlap, ' ', false, false, false]
+    const widgets = ['', overlap, ' ', false, false, false]
     const [target] = workflowParameterTargets({ nodes: [
       { id: 1, type, widgets_values: widgets },
       { id: 2, type: 'pymss_mss_separate', widgets_values: ['model'], inputs: [{ name: 'params', link: 1 }] },

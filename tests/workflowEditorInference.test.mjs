@@ -20,7 +20,7 @@ const { analyzeComfyOverview, buildSimpleWorkflowDefinition, hydrateSimpleWorkfl
   await vite.ssrLoadModule('/src/utils/workflowSimple.ts')
 const { workflowParameterTargets, resolveWorkflowNode } = await vite.ssrLoadModule('/src/workflows/inferencePolicy.ts')
 const { buildWorkflowPreview } = await vite.ssrLoadModule('/src/workflows/preview.ts')
-const { buildComfyWorkflowExport } = await vite.ssrLoadModule('/src/workflows/comfyExport.ts')
+const { buildComfyWorkflowExport, ComfyParameterExportError } = await vite.ssrLoadModule('/src/workflows/comfyExport.ts')
 const { LGraph, LiteGraph } = await vite.ssrLoadModule('@comfyorg/litegraph')
 const { registerPymssNodes } = await vite.ssrLoadModule('/src/litegraph/registerNodes.ts')
 const { comfyToLitegraph, litegraphToComfy, setGraphNodeInferenceOverrides } =
@@ -29,11 +29,33 @@ const { createWorkflowHistory, recordWorkflowSnapshot, undoWorkflowHistory, redo
   await vite.ssrLoadModule('/src/litegraph/history.ts')
 registerPymssNodes()
 
+test('parameter widgets round-trip inherited batches and legacy numbers without moving other slots', () => {
+  for (const type of ['pymss_mss_params', 'pymss_vr_params']) {
+    const fresh = LiteGraph.createNode(type)
+    assert.equal(fresh.serialize().widgets_values[0], '')
+    const unused = buildComfyWorkflowExport({ nodes: [fresh.serialize()], links: [] })
+    assert.equal(unused.nodes[0].widgets_values[0], 1)
+    fresh.widgets[0].value = ' 2.0 '
+    assert.equal(fresh.serialize().widgets_values[0], 2)
+    for (const batch of [undefined, null, '', ' Default ', 1, 5]) {
+      const node = LiteGraph.createNode(type)
+      const values = batch === undefined ? [] : [batch, type === 'pymss_mss_params' ? '4096' : 1024]
+      node.configure({ ...node.serialize(), widgets_values: values })
+      const saved = node.serialize().widgets_values
+      assert.equal(saved[0], typeof batch === 'number' ? batch : '')
+      if (values.length) assert.equal(saved[1], values[1])
+    }
+  }
+})
+
 test('imported graph previews distinguish a modified native parameter node from individual consumers', () => {
   const graph = JSON.parse(readFileSync(new URL('./fixtures/comfy-mss/example_vr_separate.json', import.meta.url), 'utf8'))
   const source = graph.nodes.find(node => node.type === 'pymss_vr_params')
   const consumer = graph.nodes.find(node => node.type === 'vr_separate')
   const marked = () => buildWorkflowPreview(graph, key => key).nodes.filter(node => node.customParameters).map(node => node.id).sort()
+  assert.equal(source.widgets_values[0], 1)
+  assert.deepEqual(marked(), [String(source.id)])
+  source.widgets_values[0] = ''
   assert.deepEqual(marked(), [])
   assert.equal(buildWorkflowPreview(graph, key => key).nodes.find(node => node.id === String(consumer.id)).detail,
     consumer.widgets_values[0])
@@ -118,9 +140,73 @@ test('editing a legacy download checkbox persists the same value that the workfl
   assert.equal(resolveWorkflowNode(target, undefined, {}, { mode: 'model', intent: {} }).downloadMissing, true)
 })
 
+test('Comfy export requires an explicit batch on dynamic parameter producers with connected outputs', () => {
+  for (const kind of ['mss', 'vr']) {
+    const graph = new LGraph()
+    const constant = LiteGraph.createNode('StringConstant')
+    const source = LiteGraph.createNode(`pymss_${kind}_params`)
+    const consumer = LiteGraph.createNode(`pymss_${kind}_separate`)
+    for (const node of [constant, source, consumer]) graph.add(node)
+    source.connect(0, consumer, 1)
+    const definition = litegraphToComfy(graph.serialize())
+    const producer = definition.nodes.find(node => node.id === source.id)
+    const link = ++definition.last_link_id
+    producer.inputs = [{ name: kind === 'mss' ? 'chunk_size' : 'window_size', type: 'STRING', link }]
+    definition.nodes.find(node => node.id === constant.id).outputs[0].links = [link]
+    definition.links.push([link, constant.id, 0, source.id, 0, 'STRING'])
+    assert.equal(workflowParameterTargets(definition)[0].dynamic, true)
+    assert.throws(() => buildComfyWorkflowExport(definition),
+      error => error instanceof ComfyParameterExportError && error.field === 'batch_size')
+    producer.widgets_values[0] = ' 2.0 '
+    const exported = buildComfyWorkflowExport(definition)
+    assert.equal(exported.nodes.find(node => node.id === source.id).widgets_values[0], 2)
+  }
+})
+
+test('shared MSS and VR batches inherit per model without overwriting explicit values', () => {
+  const context = { mode: 'model', intent: {} }
+  for (const kind of ['mss', 'vr']) {
+    const graph = new LGraph()
+    const source = LiteGraph.createNode(`pymss_${kind}_params`)
+    graph.add(source)
+    for (const name of ['first', 'second']) {
+      const consumer = LiteGraph.createNode(`pymss_${kind}_separate`)
+      consumer.widgets[0].value = name
+      graph.add(consumer)
+      source.connect(0, consumer, 1)
+    }
+    const definition = litegraphToComfy(graph.serialize())
+    const targets = workflowParameterTargets(definition)
+    const nodes = {}
+    for (const [i, target] of targets.entries()) {
+      const metadata = { defaults: { batch_size: i + 3 }, capabilities: {}, overlap: { kind: 'none' } }
+      assert.equal(resolveWorkflowNode(target, metadata, { batch_size: 6 }, context).parameters.batch_size, 6)
+      nodes[target.id] = resolveWorkflowNode(target, metadata, undefined, context)
+    }
+    const plan = { version: 1, context, nodes }
+    assert.throws(() => buildComfyWorkflowExport(definition), /batch_size/)
+    const portable = buildComfyWorkflowExport(definition, plan)
+    nodes[targets[0].id].parameters.batch_size = 129
+    assert.throws(() => buildComfyWorkflowExport(definition, plan), /batch_size/)
+    assert.deepEqual(workflowParameterTargets(portable).map(t => t.linkValues.batch_size), [3, 4])
+    assert.equal(definition.nodes[0].widgets_values[0], '')
+    for (const batch of [1, '2.0', 128]) {
+      definition.nodes[0].widgets_values[0] = batch
+      const exported = buildComfyWorkflowExport(definition)
+      assert.equal(exported.nodes[0].widgets_values[0], Number(batch))
+      assert.equal(exported.nodes[0].properties.batch_size, Number(batch))
+    }
+    for (const batch of [0, -1, 1.5, true, 'bad', '2e1', 129]) {
+      definition.nodes[0].widgets_values[0] = batch
+      assert.throws(() => buildComfyWorkflowExport(definition), /batch_size/)
+    }
+  }
+})
+
 test('Comfy-MSS export converts only the overridden consumer to a native params link', () => {
   const graph = new LGraph()
   const source = LiteGraph.createNode('pymss_mss_params')
+  source.widgets[0].value = 1
   const first = LiteGraph.createNode('pymss_mss_separate')
   const second = LiteGraph.createNode('pymss_mss_separate')
   for (const node of [source, first, second]) graph.add(node)
@@ -166,6 +252,7 @@ test('a missing legacy download source still inherits after a Studio round trip'
 test('Comfy-MSS export rejects zero overlap on an existing linked MSS parameter node', () => {
   const graph = new LGraph()
   const source = LiteGraph.createNode('pymss_mss_params')
+  source.widgets[0].value = 1
   const consumer = LiteGraph.createNode('pymss_mss_separate')
   graph.add(source)
   graph.add(consumer)
