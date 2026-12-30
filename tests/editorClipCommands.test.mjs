@@ -536,37 +536,198 @@ for (const change of ['none', 'older', 'size', 'stereo-to-mono', 'legacy']) {
   })
 }
 
-test('the first open after an external trim fits clips and fades before saving', async t => {
+test('opening a truncated file preserves locked and unlocked edits until the original returns', async t => {
   const { editor } = environment(t)
-  editor.session.sources[0].peaksPath = 'old-peaks.json'
+  Object.assign(editor.session.sources[0], { duration: 180, peaksPath: 'old-peaks.json' })
   t.mock.method(globalThis, 'fetch', async () => ({ ok: true, json: async () => ({ path: 'keys.wav', peaks: [0.1] }) }))
-  const track = editor.session.tracks[0]
-  Object.assign(track.clips[0], { offset: 1, duration: 10, fadeIn: 6, fadeOut: 4 })
-  Object.assign(track, { fadeIn: 6, fadeOut: 4 })
+  for (const track of editor.session.tracks) {
+    Object.assign(track.clips[0], { offset: 60, duration: 100, fadeIn: 70, fadeOut: 80, locked: track.id === 'a' })
+    Object.assign(track, { fadeIn: 70, fadeOut: 80 })
+  }
+  const edits = project => project.tracks.map(({ clips: [clip], fadeIn, fadeOut }) =>
+    [clip.offset, clip.duration, clip.fadeIn, clip.fadeOut, clip.locked, fadeIn, fadeOut])
+  const original = edits(editor.session)
   const invoke = window.__TAURI_INTERNALS__.invoke
+  let duration = 120
   let saved
   window.__TAURI_INTERNALS__.invoke = async (command, args) => {
     if (command === 'save_editor_project') saved = args.project
     if (command === 'get_audio_metadata' || command === 'generate_waveform_peaks') {
-      return { name: 'Keys', duration: 4, sampleRate: 48000, channels: 1, peaks: [0.7] }
+      return { name: 'Keys', duration, sampleRate: 48000, channels: 1, peaks: [0.7] }
     }
     return invoke(command, args)
   }
   await editor.saveProject()
-  await editor.loadProject('project')
-  await new Promise(resolve => setImmediate(resolve))
-  assert.deepEqual(editor.session.sources[0].peaks, [0.7])
-  for (const project of [editor.session, saved]) {
-    assert.equal(project.sources[0].duration, 4)
-    for (const item of project.tracks) {
-      const clip = item.clips[0]
-      assert.equal(clip.duration, 3)
-      assert.ok(clip.fadeIn <= 3 && clip.fadeOut <= 3)
-      assert.equal(item.fadeIn, clip.fadeIn)
-      assert.equal(item.fadeOut, clip.fadeOut)
+  for (duration of [120, 180]) {
+    await editor.loadProject('project')
+    await new Promise(resolve => setImmediate(resolve))
+    await editor.flushSave()
+    for (const project of [editor.session, saved]) {
+      assert.equal(project.sources[0].missing, duration === 120)
+      assert.equal(project.sources[0].duration, 180)
+      assert.deepEqual(edits(project), original)
     }
+    assert.deepEqual(editor.session.sources[0].peaks, duration === 120 ? [] : [0.7])
+    if (duration === 120) await assert.rejects(editor.exportMix('wav'), /Missing assets/)
+    else await editor.exportMix('wav')
   }
-  assert.equal(editor.canUndo, false)
+})
+
+for (const probe of ['metadata', 'waveform']) {
+  test(`background ${probe} checks the latest clip end across tracks`, async t => {
+    const { editor } = environment(t)
+    const source = editor.session.sources[0]
+    const tail = editor.session.tracks[1].clips[0]
+    const pending = Promise.withResolvers()
+    const invoke = window.__TAURI_INTERNALS__.invoke
+    window.__TAURI_INTERNALS__.invoke = async (command, args) => {
+      if (command === 'get_audio_metadata' && probe === 'metadata') return pending.promise
+      if (command === 'generate_waveform_peaks') return pending.promise
+      return invoke(command, args)
+    }
+    const read = probe === 'metadata' ? editor.hydrateSessionSources() : editor.ensurePeaks(source.id)
+    Object.assign(tail, { offset: 5, locked: true })
+    pending.resolve({ duration: 9, sampleRate: 48000, channels: 1, peaks: [0.2] })
+    await read
+    assert.equal(source.missing, true)
+    assert.equal(source.duration, 12)
+    assert.equal(editor.session.tracks[1].clips[0].duration, 6)
+  })
+}
+
+test('a shorter source may end exactly at the last used sample but not one sample earlier', async t => {
+  const { editor } = environment(t)
+  const source = editor.session.sources[0]
+  const invoke = window.__TAURI_INTERNALS__.invoke
+  let duration = 7
+  window.__TAURI_INTERNALS__.invoke = async (command, args) => {
+    if (command === 'get_audio_metadata' || command === 'generate_waveform_peaks') {
+      return { duration, sampleRate: 48000, channels: 1, peaks: [0.2] }
+    }
+    return invoke(command, args)
+  }
+  await editor.hydrateSessionSources()
+  assert.equal(source.missing, false)
+  assert.equal(source.duration, 7)
+  duration -= 1 / 48000
+  await editor.hydrateSessionSources()
+  assert.equal(source.missing, true)
+  assert.equal(source.duration, 7)
+  assert.equal(editor.session.tracks[0].clips[0].duration, 6)
+})
+
+for (const [format, difference] of [['wav', 0.25 / 48000], ['mp3', 0.03], ['opus', 0.0065]]) {
+  test(`decoded ${format} rounding or padding never shortens an existing clip`, async t => {
+    const { editor } = environment(t)
+    const source = editor.session.sources[0]
+    source.path = 'keys.' + format
+    const clip = editor.session.tracks[0].clips[0]
+    clip.duration = 11
+    const stamp = { sourceSize: 123456, sourceMtimeNs: 1234567890 }
+    const invoke = window.__TAURI_INTERNALS__.invoke
+    window.__TAURI_INTERNALS__.invoke = async (command, args) => {
+      if (command === 'get_audio_metadata') return { ...source, ...stamp }
+      if (command === 'generate_waveform_peaks') return { ...source, ...stamp, duration: 12 - difference, peaks: [0.2] }
+      return invoke(command, args)
+    }
+    await editor.hydrateSessionSources()
+    assert.ok(!source.missing)
+    assert.equal(source.duration, 12)
+    assert.equal(editor.session.tracks[0].clips[0].duration, 11)
+  })
+}
+
+for (const [format, padding] of [['mp3', 0.03], ['opus', 0.0065]]) {
+  test(`reimporting an unchanged ${format} preserves locked clips and fades including padding`, async t => {
+    const { editor } = environment(t)
+    const source = editor.session.sources[0]
+    source.path = `keys.${format}`
+    const clip = editor.session.tracks[0].clips[0]
+    Object.assign(clip, { locked: true, duration: 11, fadeOut: 11 })
+    const metadata = { name: 'Keys', duration: 12, sampleRate: 48000, channels: 1, sourceSize: 123456, sourceMtimeNs: 123 }
+    const invoke = window.__TAURI_INTERNALS__.invoke
+    window.__TAURI_INTERNALS__.invoke = async (command, args) => {
+      if (command === 'get_audio_metadata') return metadata
+      if (command === 'generate_waveform_peaks') return { ...metadata, duration: 12 - padding, peaks: [0.2] }
+      if (command === 'import_editor_assets') return { files: [{ path: source.path }], warnings: [] }
+      return invoke(command, args)
+    }
+    await editor.hydrateSessionSources()
+    const result = await editor.scanAssets([source.path], { addTracks: false })
+    assert.deepEqual(result.warnings, [])
+    assert.equal(source.duration, 12)
+    assert.equal(source.missing, false)
+    const current = editor.session.tracks[0].clips[0]
+    assert.deepEqual([current.locked, current.duration, current.fadeOut], [true, 11, 11])
+
+    // A real replacement may still be shorter by the same number of samples.
+    const replacement = 12 - padding
+    Object.assign(metadata, { sourceMtimeNs: 456, duration: replacement })
+    await editor.ensureSourceByPath(source.path)
+    assert.equal(source.duration, replacement)
+    assert.equal(editor.session.tracks[0].clips[0].duration, replacement - 1)
+  })
+
+  for (const removal of ['source', 'track']) {
+    test(`undo restores ${format} timing after ${removal} removal and an unchanged library reimport`, async t => {
+      const { editor } = environment(t)
+      const source = editor.session.sources[0]
+      Object.assign(source, { role: 'reference', path: `keys.${format}` })
+      editor.session.tracks.pop()
+      const track = editor.session.tracks[0]
+      const clip = track.clips[0]
+      clip.duration = source.duration - clip.offset
+      const metadata = { name: 'Keys', duration: 12, sampleRate: 48000, channels: 1, sourceSize: 123456, sourceMtimeNs: 123 }
+      const invoke = window.__TAURI_INTERNALS__.invoke
+      window.__TAURI_INTERNALS__.invoke = async (command, args) => {
+        if (command === 'get_audio_metadata') return metadata
+        if (command === 'generate_waveform_peaks') return { ...metadata, duration: 12 - padding, peaks: [0.2] }
+        if (command === 'import_editor_assets') return { files: [{ path: source.path }], warnings: [] }
+        return invoke(command, args)
+      }
+      await editor.hydrateSessionSources()
+      editor.setClipFades(track.id, clip.id, { fadeOut: clip.duration })
+      editor.setClipLocked(track.id, clip.id, true)
+      if (removal === 'track') editor.removeTrack(track.id)
+      else editor.removeSource(source.id)
+      const result = await editor.scanAssets([source.path], { addTracks: false })
+      assert.deepEqual(result.warnings, [])
+      await editor.ensurePeaks(source.id)
+      assert.equal(editor.session.tracks.length, 0)
+      const check = () => {
+        const restored = editor.session.tracks[0].clips[0]
+        assert.deepEqual([restored.assetId, restored.locked, restored.duration, restored.fadeOut], [source.id, true, 11, 11])
+        assert.equal(editor.sourceMap.get(source.id).missing, false)
+      }
+      editor.undo()
+      check()
+      editor.redo()
+      editor.undo()
+      check()
+      await editor.flushSave()
+      await editor.loadProject('project')
+      check()
+    })
+  }
+}
+
+test('a different MP3 file between probe and decode cannot claim a short tail as padding', async t => {
+  const { editor } = environment(t)
+  const source = editor.session.sources[0]
+  source.path = 'keys.mp3'
+  editor.session.tracks[0].clips[0].duration = 11
+  const invoke = window.__TAURI_INTERNALS__.invoke
+  window.__TAURI_INTERNALS__.invoke = async (command, args) => {
+    if (command === 'get_audio_metadata') return { ...source, sourceSize: 10000, sourceMtimeNs: 123 }
+    if (command === 'generate_waveform_peaks') {
+      return { ...source, duration: 11.97, sourceSize: 9000, sourceMtimeNs: 123, peaks: [0.2] }
+    }
+    return invoke(command, args)
+  }
+  await editor.hydrateSessionSources()
+  assert.equal(source.missing, true)
+  assert.equal(source.duration, 12)
+  assert.equal(editor.session.tracks[0].clips[0].duration, 11)
 })
 
 test('a shorter reimport still trims the ends of clips that start inside the new file', async t => {

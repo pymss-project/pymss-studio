@@ -85,6 +85,12 @@ export function coversClipStarts(tracks: EditorTrack[], sourceId: string, durati
   ))
 }
 
+export function coversClipEnds(tracks: EditorTrack[], sourceId: string, duration: number) {
+  return !tracks.some(track => track.clips?.some(clip =>
+    clip.assetId === sourceId && clip.offset + clip.duration - duration > TIMELINE_EPSILON,
+  ))
+}
+
 export function replaceTrackClips(track: EditorTrack, clips: EditorClip[]) {
   track.clips = clips
   // Empty legacy tracks fall back to sourceId in playback, export and reload.

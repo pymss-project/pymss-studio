@@ -15,6 +15,7 @@ import {
   clampTrackMove,
   clipColor,
   clipsForTrack,
+  coversClipEnds,
   coversClipStarts,
   fitClipToSource,
   fitClipsToSource,
@@ -607,14 +608,18 @@ export const useEditorStore = defineStore('editor', () => {
   const pendingPeaks = new Map<EditorSource, Promise<EditorSource | null>>()
   // Keep cache metadata out of project files and undo snapshots.
   const waveformInfo = new WeakMap<EditorSource, WaveformInfo>()
+  const probedFiles = new WeakMap<EditorSource, WaveformSourceStamp>()
+
+  function sameFile(a: WaveformSourceStamp | undefined, b: WaveformSourceStamp) {
+    return a && a.sourceSize !== undefined && a.sourceMtimeNs !== undefined
+      && a.sourceSize === b.sourceSize && a.sourceMtimeNs === b.sourceMtimeNs
+  }
 
   // MP3 and Opus container durations can include padding beyond the decoded frames.
   // Reuse the measured duration only for the file that produced these peaks.
   function currentWaveform(source: EditorSource, metadata: AudioMetadata) {
     const info = waveformInfo.get(source)
-    return info && metadata.sourceSize !== undefined && metadata.sourceMtimeNs !== undefined
-      && info.sourceSize === metadata.sourceSize && info.sourceMtimeNs === metadata.sourceMtimeNs
-      ? info : undefined
+    return sameFile(info, metadata) ? info : undefined
   }
 
   function applyWaveform(source: EditorSource, data: LoadedWaveformPeaks | WaveformPeaks) {
@@ -1400,13 +1405,44 @@ export const useEditorStore = defineStore('editor', () => {
       .every((value) => Number.isFinite(value) && value > 0))
   }
 
-  // Keep the saved length and edits until a replacement covers every clip start.
-  // Marking it offline also prevents playback or export from reading the shorter file.
-  function rejectShortReplacement(source: EditorSource, duration: number, tracks = session.value?.tracks) {
-    if (!tracks || !duration || duration >= source.duration || coversClipStarts(tracks, source.id, duration)) return false
+  function measuredDuration(source: EditorSource, duration: number) {
+    return source.sampleRate > 0 && Math.abs(source.duration - duration) * source.sampleRate < 0.5
+      ? source.duration : duration
+  }
+
+  function checkedMetadataDuration(
+    source: EditorSource,
+    metadata: AudioMetadata,
+    current: WaveformInfo | undefined,
+    mode: 'metadata' | 'reimport',
+  ) {
+    const measured = measuredDuration(source, current?.duration || metadata.duration)
+    // Re-adding the same file must keep the same padding policy as reopening it.
+    const decoded = current?.duration && measuredDuration(source, metadata.duration) >= source.duration
+    return checkedSourceDuration(source, measured, decoded ? 'decoded' : mode)
+  }
+
+  function checkedSourceDuration(
+    source: EditorSource,
+    duration: number,
+    mode: 'metadata' | 'decoded' | 'reimport',
+    tracks = session.value?.tracks,
+  ) {
+    if (!duration) return source.duration
+    if (!tracks || duration >= source.duration) return duration
+    // Undo can restore a clip even when no current track references the file.
+    // Resolve encoder padding before accepting a shorter decoded duration.
+    const lostSamples = (source.duration - duration) * source.sampleRate
+    if (mode === 'decoded' && /\.(mp3|opus|ogg|aac|m4a)$/i.test(source.path)
+      && lostSamples > 0 && lostSamples <= 2 * 1152 && coversClipStarts(tracks, source.id, duration)) {
+      return source.duration
+    }
+    // Only an explicit reimport may trim existing clips to fit the replacement.
+    const covers = mode === 'reimport' ? coversClipStarts : coversClipEnds
+    if (covers(tracks, source.id, duration)) return duration
     if (!source.missing) clearReplacedAudio(source)
     source.missing = true
-    return true
+    return null
   }
 
   function clearReplacedAudio(source: EditorSource) {
@@ -1445,10 +1481,13 @@ export const useEditorStore = defineStore('editor', () => {
             resolution: WAVEFORM_FULL_RESOLUTION,
           },
         })
-        if (!isCurrent() || rejectShortReplacement(source, result.duration)) return source
+        if (!isCurrent()) return source
+        const decoded = sameFile(probedFiles.get(source), result)
+        const duration = checkedSourceDuration(source, measuredDuration(source, result.duration), decoded ? 'decoded' : 'metadata')
+        if (duration === null) return source
         applyWaveform(source, result)
         source.peaksPath = result.peaksPath
-        updateSourceDuration(source, result.duration)
+        source.duration = duration
         source.sampleRate = Number(result.sampleRate || source.sampleRate)
         source.channels = Number(result.channels || source.channels)
         return source
@@ -1492,28 +1531,22 @@ export const useEditorStore = defineStore('editor', () => {
       .catch(() => {})
   }
 
-  function updateSourceDuration(source: EditorSource, duration: number) {
-    if (!duration) return
-    const shortened = duration < source.duration
-    source.duration = Number(duration)
-    if (shortened && session.value) fitClipsToSource(session.value.tracks, source)
-  }
-
   function applySourceMetadata(source: EditorSource, metadata: AudioMetadata | null) {
     if (!metadata) {
       source.missing = true
       return
     }
     const current = currentWaveform(source, metadata)
-    const duration = current?.duration || metadata.duration
-    if (rejectShortReplacement(source, duration)) return
+    const duration = checkedMetadataDuration(source, metadata, current, 'metadata')
+    if (duration === null) return
     if (!current && (
       (waveformInfo.has(source) && metadata.sourceMtimeNs !== undefined)
       || (duration > 0 && Math.abs(duration - source.duration) * metadata.sampleRate >= 0.5)
     )) clearReplacedAudio(source)
+    probedFiles.set(source, metadata)
     source.missing = false
     source.name = metadata.name || source.name
-    updateSourceDuration(source, duration)
+    source.duration = duration
     source.sampleRate = Number(metadata.sampleRate || source.sampleRate)
     const peakChannels = source.channelPeaks?.filter(channel => channel.length).length || 0
     source.channels = Math.max(Number(metadata.channels || source.channels || 0), peakChannels)
@@ -1627,7 +1660,7 @@ export const useEditorStore = defineStore('editor', () => {
       const removed = snapshot.sourceChange?.source
       if (removed?.role === 'reference' && normalizePathKey(removed.path) === pathKey) {
         // An undo must still be able to restore the original clips if the replacement is too short.
-        if (rejectShortReplacement(removed, duration, snapshot.tracks)) {
+        if (checkedSourceDuration(removed, duration, 'reimport', snapshot.tracks) === null) {
           throw new Error(String(i18n.global.t('editor.assetReimportTooShort')))
         }
         invalidateSourceAudio(removed.path)
@@ -1649,8 +1682,8 @@ export const useEditorStore = defineStore('editor', () => {
     if (existing) {
       // The file at this path may have been replaced since the asset was first imported.
       const current = currentWaveform(existing, metadata)
-      const duration = Number(current?.duration || metadata.duration)
-      if (rejectShortReplacement(existing, duration)) {
+      const duration = checkedMetadataDuration(existing, metadata, current, 'reimport')
+      if (duration === null) {
         scheduleSave()
         throw new Error(String(i18n.global.t('editor.assetReimportTooShort')))
       }
@@ -1665,6 +1698,7 @@ export const useEditorStore = defineStore('editor', () => {
         fitClipsToSource(session.value.tracks, existing)
         scheduleSave()
       }
+      probedFiles.set(existing, metadata)
       existing.missing = false
       if (current && hasRenderablePeaks(existing)) invalidateSourceAudio(existing.path)
       else ensurePeaksInBackground(existing.id, { refresh: true })
@@ -1686,7 +1720,8 @@ export const useEditorStore = defineStore('editor', () => {
       relativePath: options?.relativePath ? String(options.relativePath) : fileName(path),
       missing: !metadata || Boolean(options?.missing),
     }
-    session.value.sources.push(source)
+    const index = session.value.sources.push(source) - 1
+    probedFiles.set(session.value.sources[index], metadata)
     if (!source.missing) ensurePeaksInBackground(source.id)
     scheduleSave()
     return source
@@ -2069,6 +2104,7 @@ export const useEditorStore = defineStore('editor', () => {
       // Relinking can replace a file in place or reuse a path viewed in a previous session.
       if (entry.path !== linked.path) invalidateSourceAudio(linked.path)
       clearReplacedAudio(item)
+      probedFiles.set(item, metadata)
       Object.assign(item, {
         path: linked.path,
         missing: false,
