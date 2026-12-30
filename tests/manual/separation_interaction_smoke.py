@@ -62,6 +62,49 @@ def prepare_page(page, base_url):
     }""")
 
 
+def check_cancel_targets(page):
+    page.evaluate("""async () => {
+      const { createDemoRuntime } = await import('/src/features/onboarding/demoRuntime.ts')
+      const demo = createDemoRuntime({
+        locale: 'zh-CN', themeMode: 'light', themeAccent: 'teal', platform: 'win32', progress: {},
+      })
+      window.cancelCalls = []
+      task.cancelTasks = async ids => {
+        cancelCalls.push(ids)
+        return {cancelled: ids.length}
+      }
+      window.makeTask = (id, index) => ({
+        ...demo.task, id, jobId: id[0], input: `${id}.wav`, status: 'separating',
+        outputs: [], files: [], createdAt: Date.now() - 5000 + index * 1000, updatedAt: Date.now(),
+      })
+    }""")
+    title = page.locator('.stage-view--running .stage-hero__title')
+    dialog = page.locator('.n-dialog')
+    for ids, finished, expected in [
+        (['A', 'B'], ['B'], []),
+        (['B1', 'B2'], ['B1', 'B2'], []),
+        (['B1', 'B2'], ['B1'], [['B2']]),
+    ]:
+        page.evaluate('ids => { cancelCalls.length = 0; task.tasks = ids.map(makeTask) }', ids)
+        expect(title).to_contain_text('B.wav' if 'A' in ids else '正在分离 1/2')
+        page.locator('.stage-view--running .stage-actions__primary').click()
+        expect(dialog).to_be_visible()
+        page.evaluate("""finished => {
+          task.tasks = task.tasks.map(item => finished.includes(item.id) ? {...item, status: 'done'} : item)
+        }""", finished)
+        if 'A' in ids:
+            expect(title).to_contain_text('A.wav')
+        elif expected:
+            page.evaluate("task.tasks.push(makeTask('B3', 2))")
+            expect(title).to_contain_text('正在分离 2/3')
+        else:
+            expect(title).to_have_count(0)
+        dialog.get_by_role('button', name='取消任务', exact=True).click()
+        expect(dialog).to_be_hidden()
+        calls = page.evaluate('cancelCalls')
+        assert calls == expected, (ids, finished, calls)
+
+
 def check_recovery(page):
     go = page.locator('.launch-bar__go')
     page.wait_for_function('task.blockingInputPaths.length === 1')
@@ -386,6 +429,11 @@ if __name__ == '__main__':
             check_model_cards(page)
             check_ensemble_missing_stems(page)
             check_workflow_save_formats(page)
+            page = browser.new_page(viewport={'width': 1280, 'height': 840}, locale='zh-CN')
+            page.set_default_timeout(6000)
+            page.on('pageerror', lambda error: errors.append(str(error)))
+            prepare_page(page, args.base_url)
+            check_cancel_targets(page)
             assert not errors, errors
             print('Separation recovery, keyboard navigation, mode transitions and model cards passed.')
         finally:

@@ -99,19 +99,36 @@ export function collectInputs(
   return { entries, duplicates, skippedDirectory, emptyFolders }
 }
 
+/** Only resolve alternate spellings when a comparison key has a unique owner. */
+export function selectedInputPaths(existing: string[], paths: string[], keyOf: (path: string) => string) {
+  const selected = new Set(paths)
+  const original = new Set(existing)
+  const unmatched = paths.filter(path => !original.has(path))
+  if (!unmatched.length) return selected
+  const aliases = new Map<string, string | null>()
+  for (const path of existing) {
+    const key = keyOf(path)
+    aliases.set(key, aliases.has(key) ? null : path)
+  }
+  for (const path of unmatched) {
+    const alias = aliases.get(keyOf(path))
+    if (alias) selected.add(alias)
+  }
+  return selected
+}
+
 /** Subtract only the files actually submitted or explicitly removed. */
-export function subtractInputs(entries: InputEntry[], paths: string[], keyOf: (path: string) => string) {
-  const keys = new Set(paths.map(keyOf))
+export function subtractInputs(entries: InputEntry[], selected: Set<string>) {
   const kept: InputEntry[] = []
   const removed: string[] = []
   for (const entry of entries) {
     if (entry.kind === 'file') {
-      if (keys.has(keyOf(entry.path))) removed.push(entry.path)
+      if (selected.has(entry.path)) removed.push(entry.path)
       else kept.push(entry)
       continue
     }
     const files = entry.files.filter(path => {
-      if (!keys.has(keyOf(path))) return true
+      if (!selected.has(path)) return true
       removed.push(path)
       return false
     })

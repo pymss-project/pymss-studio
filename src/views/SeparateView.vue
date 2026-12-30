@@ -37,7 +37,7 @@ import {
   InformationCircleOutline,
 } from '@vicons/ionicons5'
 import { useTaskStore, type ModelListSortMode, type OutputLayout, type SeparationJob, type SeparationTask, type StemOutput } from '@/stores/task'
-import { formatTaskDuration } from '@/features/tasks/lifecycle'
+import { formatTaskDuration, isTerminalTaskStatus, taskJobId } from '@/features/tasks/lifecycle'
 import {
   activeSeparationTask, groupSeparationTasks, hasNoSeparationResult, newestRunningSeparationId,
 } from '@/features/tasks/separationQueue'
@@ -2419,7 +2419,11 @@ async function rerunCurrentParameters() {
 }
 
 function handleCancelCurrentTask() {
-  if (!currentBatchTasks.value.some(item => !['done', 'failed', 'cancelled'].includes(item.status))) return
+  const jobId = currentJob.value?.id
+  const targetIds = currentBatchTasks.value
+    .filter(item => !isTerminalTaskStatus(item.status))
+    .map(item => item.id)
+  if (!targetIds.length) return
   dialog.warning({
     title: t('tasks.cancelConfirmTitle'),
     content: t('tasks.cancelConfirmContent'),
@@ -2429,11 +2433,14 @@ function handleCancelCurrentTask() {
     negativeButtonProps: { secondary: true },
     onPositiveClick: async () => {
       if (cancellingTaskId.value) return
-      const targets = currentBatchTasks.value.filter(item => !['done', 'failed', 'cancelled'].includes(item.status))
+      const targets = targetIds.filter(id => {
+        const item = task.getTaskById(id)
+        return item && taskJobId(item) === jobId && !isTerminalTaskStatus(item.status)
+      })
       if (!targets.length) return
-      cancellingTaskId.value = targets.length > 1 ? 'batch' : targets[0].id
+      cancellingTaskId.value = targets.length > 1 ? 'batch' : targets[0]
       try {
-        const { cancelled } = await task.cancelTasks(targets.map(item => item.id))
+        const { cancelled } = await task.cancelTasks(targets)
         if (cancelled > 0) message.success(t('tasks.cancelSuccess'))
       } catch (error) {
         message.error(error instanceof Error ? error.message : String(error))

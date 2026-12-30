@@ -3680,6 +3680,26 @@ pub async fn scan_media_paths(
     .map_err(|error| AppError::Worker(format!("Failed to scan media paths: {error}")))
 }
 
+// Only spellings that collided in the input list reach this command. Compare
+// the exact names returned by the filesystem, including on case-sensitive shares.
+#[tauri::command]
+pub async fn media_path_representatives(paths: Vec<String>) -> AppResult<Vec<usize>> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut first = std::collections::HashMap::new();
+        paths
+            .iter()
+            .enumerate()
+            .map(|(index, path)| match std::fs::canonicalize(path) {
+                Ok(resolved) => *first.entry(resolved).or_insert(index),
+                // An offline or unreadable path cannot establish an alias.
+                Err(_) => index,
+            })
+            .collect()
+    })
+    .await
+    .map_err(|error| AppError::Worker(format!("Failed to compare media paths: {error}")))
+}
+
 #[tauri::command]
 pub async fn list_audio_files(path: String) -> AppResult<Vec<String>> {
     Ok(scan_audio_paths(vec![path]).await?.files)
@@ -4986,6 +5006,26 @@ mod tests {
             assert!(!dir.path().join(format!("rec_1{suffix}")).exists());
         }
         assert!(other.exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn media_scan_compares_colliding_names_without_folding_distinct_files() {
+        let root = tempfile::tempdir().unwrap();
+        let names = ["K.wav", "K.wav", "İ.wav", "i\u{307}.wav"];
+        let mut paths = Vec::new();
+        for name in names {
+            let path = root.path().join(name);
+            fs::write(&path, name).unwrap();
+            paths.push(path_to_string(&path));
+        }
+        paths.push(path_to_string(&root.path().join(".").join(names[0])));
+        paths.push(path_to_string(&root.path().join("missing.wav")));
+        paths.push(path_to_string(root.path()));
+        paths.push(path_to_string(&root.path().join(".")));
+        paths.push(path_to_string(&root.path().join("k.WAV")));
+        let ids = tauri::async_runtime::block_on(media_path_representatives(paths)).unwrap();
+        assert_eq!(ids, [0, 1, 2, 3, 0, 5, 6, 6, 0]);
     }
 
     #[test]

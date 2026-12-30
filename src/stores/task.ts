@@ -9,7 +9,7 @@ import { useModelStore, type ModelDefaultInferenceParams, type ModelEntry } from
 import { useAppStore } from '@/stores/app'
 import type { WorkflowEntry } from '@/stores/workflow'
 import { useWorkflowNodeStore } from '@/stores/workflowNodes'
-import { collectInputs, entryFiles, isVideoInput, subtractInputs, type InputEntry, type MediaScan } from '@/features/tasks/inputSources'
+import { collectInputs, entryFiles, isVideoInput, selectedInputPaths, subtractInputs, type InputEntry, type MediaScan } from '@/features/tasks/inputSources'
 import { appendWorkflowNodeLogs, type WorkflowNodeLogs } from '@/workflows/nodeLogs'
 import { normalizeLogRecord, workerLogRecord, localLogRecord, type LogEntry, type LogRecord } from '@/utils/logRecord'
 import { detectWorkflowFormat, normalizeGraphWorkflowDefinition, WORKFLOW_FORMAT_VERSION } from '@/workflows/formats'
@@ -353,7 +353,7 @@ function parentDir(path: string, windows: boolean) {
   return index > 0 ? normalized.slice(0, index) : ''
 }
 
-function pathKey(path: string, windows: boolean) {
+function lexicalPath(path: string, windows: boolean) {
   const normalized = cleanupPath(path, windows)
   const drive = windows ? normalized.match(/^[A-Za-z]:/)?.[0] || '' : ''
   let prefix = ''
@@ -368,7 +368,11 @@ function pathKey(path: string, windows: boolean) {
       else if (!prefix) segments.push(part)
     } else segments.push(part)
   }
-  const key = prefix + segments.join('/')
+  return prefix + segments.join('/')
+}
+
+function pathKey(path: string, windows: boolean) {
+  const key = lexicalPath(path, windows)
   return windows ? key.toLowerCase() : key
 }
 
@@ -2240,13 +2244,48 @@ export const useTaskStore = defineStore('task', () => {
   }
 
   function inputPathKey(path: string) {
-    return windowsPaths.value ? pathKey(path, true) : path
+    if (!windowsPaths.value) return path
+    const spelling = lexicalPath(path, true)
+    if (/^\/\/wsl(?:\$|\.localhost)\//i.test(spelling)) return spelling
+    // Synchronous imports cannot consult the filesystem. Require both case
+    // mappings to agree so one-way Unicode folds such as K and K stay distinct.
+    return `${spelling.toLowerCase()}\0${spelling.toUpperCase()}`
   }
 
-  function appendInputs(input: string[] | MediaScan, focusPath?: string) {
+  function inputCollisions(existing: string[], incoming: string[], checkWithin: boolean) {
+    if (!windowsPaths.value) return []
+    const groups = new Map<string, string[]>()
+    const collisions = new Set<string>()
+    for (const path of existing) {
+      const key = pathKey(path, true)
+      const group = groups.get(key)
+      if (group) group.push(path)
+      else groups.set(key, [path])
+    }
+    for (const path of incoming) {
+      const key = pathKey(path, true)
+      const group = groups.get(key)
+      if (group) {
+        for (const previous of group) {
+          if (previous !== path) collisions.add(previous).add(path)
+        }
+      } else if (checkWithin) groups.set(key, [path])
+    }
+    return [...collisions]
+  }
+
+  async function resolveInputAliases(paths: string[]) {
+    const indices = await invoke<number[]>('media_path_representatives', { paths })
+    const aliases = new Map(paths.map((path, i) => [path, paths[indices[i]]]))
+    return (path: string) => aliases.get(path) ?? path
+  }
+
+  const originalPath = (path: string) => path
+
+  function appendInputs(input: string[] | MediaScan, keyOf = inputPathKey, focusPath?: string) {
     const selection = Array.isArray(input) ? input.filter(path => path?.trim() && isSupportedInputPath(path)) : input
     const { entries, duplicates, skippedDirectory, emptyFolders } = collectInputs(
-      selection, inputFiles.value, inputPathKey, focusPath !== undefined,
+      selection, inputFiles.value, keyOf, focusPath !== undefined,
     )
     const additions = entries.flatMap(entryFiles)
     if (additions.length) {
@@ -2423,8 +2462,8 @@ export const useTaskStore = defineStore('task', () => {
 
   function removeInputEntry(path: string) {
     if (scanningInput.value) return
-    const key = inputPathKey(path)
-    const entry = inputEntries.value.find(item => inputPathKey(item.path) === key)
+    const selected = selectedInputPaths(inputEntries.value.map(item => item.path), [path], inputPathKey)
+    const entry = inputEntries.value.find(item => selected.has(item.path))
     if (!entry) return
     inputEntries.value = inputEntries.value.filter(item => item !== entry)
     clearAudioTrackInputState(entryFiles(entry))
@@ -2491,7 +2530,8 @@ export const useTaskStore = defineStore('task', () => {
       return
     }
     if (!paths.length) return
-    const { kept, removed } = subtractInputs(inputEntries.value, paths, inputPathKey)
+    const selected = selectedInputPaths(inputFiles.value, paths, inputPathKey)
+    const { kept, removed } = subtractInputs(inputEntries.value, selected)
     if (!removed.length) return
     inputEntries.value = kept
     clearAudioTrackInputState(removed)
@@ -2529,32 +2569,39 @@ export const useTaskStore = defineStore('task', () => {
     const id = ++nextScanId
     activeScanId.value = id
     try {
-      if (source === 'files') {
-        const files = await invoke<string[]>('pick_media_files')
-        if (activeScanId.value !== id || !files?.length) return null
-        return appendInputs(files)
-      }
-      let paths: string[]
-      if (source === 'folder') {
-        const folder = await invoke<string | null>('pick_input_folder')
-        if (activeScanId.value !== id || !folder) return null
-        paths = [folder]
-      } else paths = source
-      if (!paths.length) return null
-      const folders = new Map(inputEntries.value
-        .filter(entry => entry.kind === 'directory')
-        .map(entry => [inputPathKey(entry.path), entry.path]))
+      let input: string[] | MediaScan
       let focusPath: string | undefined
-      paths = paths.filter(path => {
-        const existing = folders.get(inputPathKey(path))
-        if (!existing) return true
-        focusPath ??= existing
-        return false
-      })
-      if (!paths.length) return appendInputs([], focusPath)
-      const result = await invoke<MediaScan>('scan_media_paths', { paths, includeSources: true })
-      if (activeScanId.value !== id) return null
-      return appendInputs(result, focusPath)
+      if (source === 'files') {
+        input = await invoke<string[]>('pick_media_files')
+        if (activeScanId.value !== id || !input?.length) return null
+      } else {
+        let paths: string[]
+        if (source === 'folder') {
+          const folder = await invoke<string | null>('pick_input_folder')
+          if (activeScanId.value !== id || !folder) return null
+          paths = [folder]
+        } else paths = source
+        if (!paths.length) return null
+        const roots = inputEntries.value.filter(entry => entry.kind === 'directory').map(entry => entry.path)
+        if (roots.length) {
+          const collisions = inputCollisions(roots, paths, false)
+          const keyOf = collisions.length ? await resolveInputAliases(collisions) : originalPath
+          if (activeScanId.value !== id) return null
+          const folders = new Map(roots.map(path => [keyOf(path), path]))
+          paths = paths.filter(path => {
+            const existing = folders.get(keyOf(path))
+            if (!existing) return true
+            focusPath ??= existing
+            return false
+          })
+          if (!paths.length) return appendInputs([], inputPathKey, focusPath)
+        }
+        input = await invoke<MediaScan>('scan_media_paths', { paths, includeSources: true })
+        if (activeScanId.value !== id) return null
+      }
+      const collisions = inputCollisions(inputFiles.value, Array.isArray(input) ? input : input.files, true)
+      const keyOf = collisions.length ? await resolveInputAliases(collisions) : originalPath
+      return activeScanId.value === id ? appendInputs(input, keyOf, focusPath) : null
     } catch (error) {
       if (activeScanId.value !== id) return null
       throw error

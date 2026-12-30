@@ -8,7 +8,7 @@ import { normalizeStemOutputs } from '../src/utils/stemOutputs.ts'
 import { workflowInputNodes } from '../src/workflows/workbench.ts'
 
 const source = ts.createSourceFile('task.ts', readFileSync(new URL('../src/stores/task.ts', import.meta.url), 'utf8'), ts.ScriptTarget.Latest, true)
-const names = new Set(['cleanupPath', 'pathKey', 'parentDir', 'samePath', 'cleanupDirChain', 'resultTrashTargets', 'resultTrashEmptyDirs', 'resultTrashTargetsForTasks', 'getRemovalTasks'])
+const names = new Set(['cleanupPath', 'lexicalPath', 'pathKey', 'parentDir', 'samePath', 'cleanupDirChain', 'resultTrashTargets', 'resultTrashEmptyDirs', 'resultTrashTargetsForTasks', 'getRemovalTasks'])
 const selected = []
 function collect(node) {
   if (ts.isFunctionDeclaration(node) && names.has(node.name?.text)) selected.push(node.getText(source))

@@ -843,6 +843,10 @@ test('duplicate folder roots are skipped before scanning and pure file drops kee
     async invoke(command, args) {
       if (command === 'pick_input_folder') return 'D:/Mix'
       if (command === 'pick_media_files') return ['D:/y.wav', 'D:/b.wav']
+      if (command === 'media_path_representatives') {
+        assert.deepEqual(args.paths, ['D:/Mix', 'd:\\mix\\'])
+        return [0, 0]
+      }
       if (command !== 'scan_media_paths') return
       calls.push(args.paths)
       if (args.paths.length === 1) return {
@@ -882,6 +886,99 @@ test('input identity folds Windows variants while preserving original paths and 
   const paths = ['/mix/A.wav', '/mix/a.wav', '/mix/a\\b.wav', '/mix/a/b.wav', '/link/../mix/A.wav']
   assert.equal(posix.addInputFiles(paths), 5)
   assert.deepEqual(posix.inputFiles, paths)
+})
+
+test('distinct Windows media names survive import, removal and partial submission', async () => {
+  storage()
+  const task = await newStore()
+  task.clearInputFiles()
+  const files = ['K', 'K', 'Å', 'Å', 'İ', 'i\u0307', 'ẞ', 'ß'].map(name => `D:/mix/${name}.wav`)
+  const wsl = ['A', 'a'].map(name => `//wsl.localhost/Ubuntu/home/${name}.wav`)
+  assert.equal(task.addInputFiles([...files, ...wsl]), 10)
+  task.removeInputFile(files[1])
+  task.clearInputFiles([files[2], wsl[0]])
+  assert.deepEqual(task.inputFiles, [files[0], ...files.slice(3), wsl[1]])
+})
+
+test('Windows picker checks only collisions and retains case-sensitive selections across imports', async () => {
+  storage()
+  const task = await newStore()
+  task.clearInputFiles()
+  const files = ['D:/case/A.wav', 'D:/case/a.wav', 'D:/case/B.wav']
+  let selection = [files[0], files[2], files[2]]
+  const checks = []
+  window.__TAURI_INTERNALS__ = {
+    metadata: { currentWindow: { label: 'main' } },
+    async invoke(command, args) {
+      if (command === 'pick_media_files') return selection
+      if (command === 'media_path_representatives') {
+        checks.push(args.paths)
+        return [0, 1]
+      }
+      return true
+    },
+  }
+  assert.equal((await task.pickFiles()).added, 2)
+  assert.equal(checks.length, 0)
+  selection = [files[1]]
+  assert.equal((await task.pickFiles()).added, 1)
+  assert.deepEqual(checks, [files.slice(0, 2)])
+  assert.deepEqual((await task.startSeparation()).tasks.map(item => item.input), [files[0], files[2], files[1]])
+  task.clearInputFiles([files[0]])
+  assert.deepEqual(task.inputFiles, [files[2], files[1]])
+})
+
+test('a cancelled path comparison cannot insert stale folder members', async () => {
+  storage()
+  const task = await newStore()
+  task.clearInputFiles()
+  const files = ['D:/case/A.wav', 'D:/case/a.wav']
+  const comparison = Promise.withResolvers()
+  window.__TAURI_INTERNALS__ = {
+    metadata: { currentWindow: { label: 'main' } },
+    async invoke(command) {
+      if (command === 'scan_media_paths') return {
+        files, warnings: [], sources: [scanSource('D:/case', 'directory', [0, 1])],
+      }
+      if (command === 'media_path_representatives') return comparison.promise
+    },
+  }
+  const first = task.addPaths(['D:/case'])
+  await new Promise(resolve => setImmediate(resolve))
+  task.cancelInputScan()
+  comparison.resolve([0, 1])
+  assert.equal(await first, null)
+  assert.deepEqual(task.inputFiles, [])
+  assert.equal((await task.addPaths(['D:/case'])).added, 2)
+  task.removeInputFile(files[1])
+  assert.deepEqual(task.inputFiles, [files[0]])
+})
+
+test('folder lookups distinguish colliding roots, preserve source order and skip verified aliases', async () => {
+  storage()
+  const task = await newStore()
+  task.clearInputFiles()
+  const roots = ['D:/takes/Mix', 'D:/takes/mix']
+  const scans = []
+  window.__TAURI_INTERNALS__ = {
+    metadata: { currentWindow: { label: 'main' } },
+    async invoke(command, args) {
+      if (command === 'media_path_representatives') {
+        const resolved = args.paths.map(path => path.replace(/^d:/, 'D:'))
+        return resolved.map(path => resolved.indexOf(path))
+      }
+      if (command !== 'scan_media_paths') return
+      const [path] = args.paths
+      scans.push(path)
+      return { files: [`${path}/audio.wav`], warnings: [], sources: [scanSource(path, 'directory', [0])] }
+    },
+  }
+  for (const root of roots) assert.equal((await task.addPaths([root])).added, 1)
+  assert.deepEqual(task.inputFiles, roots.map(root => `${root}/audio.wav`))
+  assert.equal((await task.addPaths(['d:/takes/mix'])).focusPath, roots[1])
+  assert.deepEqual(scans, roots)
+  task.removeInputEntry(roots[1])
+  assert.deepEqual(task.inputFiles, [`${roots[0]}/audio.wav`])
 })
 
 test('a folder remains a fixed selection for workflow runs, partial clears and explicit re-selection', async () => {
