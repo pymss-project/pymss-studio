@@ -228,6 +228,7 @@ export type ModelStorageDeleteTarget = {
 
 export type ModelStorageSummary = {
   modelDir: string
+  configSyncSupported?: boolean
   totalBytes: number
   toolModelsBytes?: number
   downloadedCount: number
@@ -895,6 +896,8 @@ export const useModelStore = defineStore('model', () => {
       modelDir.value = result.modelDir
       debugStatus.value = result.debugStatus || null
       modelsLoaded.value = true
+      // A runtime switch can change config sync support without moving the models.
+      modelStorageSummaryLoadedAt.value = 0
       const nextSelected = models.value.find((model) => model.name === selectedModel.value) || null
       if (nextSelected) selectedInfo.value = nextSelected
       else if (selectedInfo.value?.name === selectedModel.value) selectedInfo.value = null

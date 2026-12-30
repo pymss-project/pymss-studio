@@ -5,6 +5,8 @@ import re
 import socket
 import ssl
 import time
+from importlib.machinery import PathFinder
+from pathlib import Path
 from typing import Any
 from urllib.error import HTTPError, URLError
 
@@ -25,11 +27,32 @@ def _safe_int(value: Any, default: int = 0) -> int:
         return default
 
 
+def _download_repository(source: str) -> str:
+    # Use the bundled catalog, not a remote refresh or a Studio override.
+    # It ships with the downloader and can be read without importing Torch.
+    official = "pymss-project/pymss-models"
+    spec = PathFinder.find_spec("pymss")
+    if not spec or not spec.origin:
+        return official  # The bootstrap interpreter can test proxies before installation.
+    catalog = Path(spec.origin).parent / "resources" / "model_catalog.json"
+    try:
+        data = json.loads(catalog.read_bytes())
+    except (OSError, ValueError):
+        return official
+    repositories = data.get("source_repository") if isinstance(data, dict) else None
+    provider = "huggingface" if source in {"huggingface", "hf-mirror"} else "modelscope"
+    url = repositories.get(provider) if isinstance(repositories, dict) else None
+    if isinstance(url, str) and url.rstrip("/").endswith("/baicai1145/pymss"):
+        return "baicai1145/pymss"
+    return official
+
+
 def _test_url_for_source(source: str) -> str:
+    repo = _download_repository(source)
     urls = {
-        "modelscope": "https://www.modelscope.cn/api/v1/models/baicai1145/pymss/repo/files?Revision=master&Recursive=true",
-        "huggingface": "https://huggingface.co/api/models/baicai1145/pymss",
-        "hf-mirror": "https://hf-mirror.com/api/models/baicai1145/pymss",
+        "modelscope": f"https://www.modelscope.cn/api/v1/models/{repo}/repo/files?Revision=master&Recursive=true",
+        "huggingface": f"https://huggingface.co/api/models/{repo}",
+        "hf-mirror": f"https://hf-mirror.com/api/models/{repo}",
     }
     return urls.get(source, urls["modelscope"])
 

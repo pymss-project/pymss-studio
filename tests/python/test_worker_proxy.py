@@ -42,9 +42,24 @@ class ProxyConfigTests(unittest.TestCase):
         self.assertEqual(raised.exception.code, "UNSUPPORTED_PROXY_SCHEME")
 
     def test_connection_url_follows_download_source(self):
-        self.assertIn("modelscope.cn", _test_url_for_source("modelscope"))
-        self.assertIn("huggingface.co", _test_url_for_source("huggingface"))
-        self.assertIn("hf-mirror.com", _test_url_for_source("hf-mirror"))
+        # The connection test is available before installing a runtime.
+        with mock.patch.object(sys, "path", []):
+            self.assertIn("/pymss-project/pymss-models", _test_url_for_source("modelscope"))
+        with tempfile.TemporaryDirectory() as directory, mock.patch.object(sys, "path", [directory]):
+            package = Path(directory) / "pymss"
+            (package / "resources").mkdir(parents=True)
+            (package / "__init__.py").write_text("raise AssertionError('unexpected kernel import')", encoding="utf-8")
+            catalog = package / "resources" / "model_catalog.json"
+            for repo in ("baicai1145/pymss", "pymss-project/pymss-models"):
+                with self.subTest(repo=repo):
+                    catalog.write_text(json.dumps({"source_repository": {
+                        "modelscope": f"https://www.modelscope.cn/models/{repo}",
+                        "huggingface": f"https://huggingface.co/{repo}",
+                    }}), encoding="utf-8")
+                    self.assertEqual(_test_url_for_source("modelscope"),
+                                     f"https://www.modelscope.cn/api/v1/models/{repo}/repo/files?Revision=master&Recursive=true")
+                    for source, host in (("huggingface", "huggingface.co"), ("hf-mirror", "hf-mirror.com")):
+                        self.assertEqual(_test_url_for_source(source), f"https://{host}/api/models/{repo}")
 
     def test_invalid_proxy_returns_a_connection_result_without_echoing_input(self):
         worker = _worker_test_bootstrap.WORKER_DIR / "worker.py"

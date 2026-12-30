@@ -517,7 +517,7 @@
     "syncConfigsConfirm": "仅更新可识别的旧版官方配置，不下载模型权重。手动修改的配置和已保存的参数将保留。配置更新后，历史任务可能需要使用当前参数重新提交。",
     "syncConfigsBusy": "请等待排队及运行中的任务、模型下载、导入、删除、残留清理和目录迁移完成后再更新配置。",
     "modelWriteBlocked": "请等待配置更新或模型目录迁移完成后再修改模型。",
-    "syncConfigsUnsupported": "请先在设置中更新 PyMSS 内核，再更新模型配置。",
+    "syncConfigsUnsupported": "当前 PyMSS 内核不支持单独更新模型配置。",
     "syncConfigsInterrupted": "连续更新失败，已停止同步。已更新 {updated} 份配置，保留本地修改。请检查网络后重试。",
     "syncConfigsResult": "已更新 {updated} 份配置，保留 {custom} 份本地配置，失败 {failed} 份。",
     "storageRefresh": "刷新空间统计",

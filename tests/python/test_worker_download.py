@@ -211,6 +211,14 @@ class ConfigSyncTests(unittest.TestCase):
         self.assertEqual(cmd_prepare_catalog_configs(self.payload), 0)
         self.emit.assert_called_once_with("catalog_configs_prepared", {"unsupported": True})
 
+    def test_runtime_without_publish_cannot_start_a_transfer(self):
+        self.sdk.prepare_catalog_config = mock.Mock()
+        with mock.patch("worker_download.list_catalog_models") as catalog:
+            self.assertEqual(cmd_prepare_catalog_configs(self.payload), 0)
+        self.emit.assert_called_once_with("catalog_configs_prepared", {"unsupported": True})
+        catalog.assert_not_called()
+        self.sdk.prepare_catalog_config.assert_not_called()
+
     def test_explicit_sync_skips_debug_and_missing_entries_and_deduplicates_paths(self):
         entries = [self.entry("a", "shared.yaml"), self.entry("b", "shared.yaml"), self.entry("c", "missing.yaml"),
                    self.entry("d", "local.yaml"), self.entry("e", "debug.yaml", debug_source="debug"),
@@ -236,6 +244,7 @@ class ConfigSyncTests(unittest.TestCase):
         for entry in entries:
             (self.root / entry.config_relpath).write_bytes(b"local")
         self.sdk.prepare_catalog_config = mock.Mock(side_effect=self.sdk.DownloadError("timeout"))
+        self.sdk.publish_catalog_config = mock.Mock()
         with mock.patch("worker_download.list_catalog_models", return_value=entries):
             self.assertEqual(cmd_prepare_catalog_configs(self.payload), 0)
         plan = self.emit.call_args.args[1]

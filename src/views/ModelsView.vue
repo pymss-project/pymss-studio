@@ -2940,7 +2940,7 @@ watch(() => route.query.parameters, async value => {
             <n-button size="small" quaternary :loading="storageLoading" :disabled="storageBusy" @click="refreshStorage()">
               <template #icon><n-icon :component="RefreshOutline" /></template>{{ t('models.storageRefresh') }}
             </n-button>
-            <n-button v-if="!isTutorialFrame()" size="small" quaternary :loading="syncingConfigs" :disabled="storageBusy" @click="confirmConfigSync">
+            <n-button v-if="modelStorageSummary?.configSyncSupported && !isTutorialFrame()" size="small" quaternary :loading="syncingConfigs" :disabled="storageBusy" @click="confirmConfigSync">
               {{ t('models.syncConfigs') }}
             </n-button>
             <n-button size="small" quaternary @click="openModelDir">

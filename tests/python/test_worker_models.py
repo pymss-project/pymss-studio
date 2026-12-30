@@ -295,6 +295,34 @@ class UserModelPathTests(unittest.TestCase):
 
 
 class ModelStorageSummaryTests(unittest.TestCase):
+    def test_config_sync_requires_both_runtime_operations_and_catalog_history(self):
+        entry = worker_models.ModelEntry.from_dict({
+            "name": "test.ckpt", "relpath": "test.ckpt", "config_relpath": "test.yaml",
+            "supported": True, "config_sha256": "a" * 64, "legacy_config_sha256": ["b" * 64],
+        })
+        sdk = types.SimpleNamespace()
+        registry = mock.Mock()
+        registry.list_models.return_value = [entry]
+        with tempfile.TemporaryDirectory() as directory, \
+                mock.patch.dict(sys.modules, {"pymss": types.SimpleNamespace(model_download=sdk),
+                                              "pymss.model_registry": registry}), \
+                mock.patch.object(worker_models, "_debug_dir", return_value=Path(directory) / "debug"), \
+                mock.patch.object(worker_models, "_load_registered_user_models", return_value=[]):
+            registry.model_root.return_value = Path(directory)
+
+            def supported():
+                return worker_models._storage_summary_payload(directory)["configSyncSupported"]
+
+            self.assertFalse(supported())
+            sdk.prepare_catalog_config = mock.Mock()
+            self.assertFalse(supported())
+            sdk.publish_catalog_config = mock.Mock()
+            self.assertTrue(supported())
+            registry.list_models.return_value = [CATALOG_ENTRY]
+            self.assertFalse(supported())
+            sdk.prepare_catalog_config.assert_not_called()
+            sdk.publish_catalog_config.assert_not_called()
+
     def _link_directory(self, link: Path, target: Path) -> None:
         if os.name == "nt":
             subprocess.run(["cmd.exe", "/d", "/c", "mklink", "/J", str(link), str(target)], check=True, capture_output=True)
@@ -1302,6 +1330,19 @@ class EnvInfoTorchDiagnosticsTests(unittest.TestCase):
 
 
 class ResetModelCatalogCacheTests(unittest.TestCase):
+    def test_reset_invalidates_loaded_kernel_catalog_and_name_index(self):
+        from functools import lru_cache
+
+        models = {"first": "original"}
+        catalog = lru_cache(maxsize=1)(lambda: models.copy())
+        index = lru_cache(maxsize=1)(lambda: {name.lower(): path for name, path in catalog().items()})
+        registry = types.SimpleNamespace(load_model_catalog=catalog, _model_index=index)
+        with mock.patch.dict(sys.modules, {"pymss.model_registry": registry}):
+            self.assertEqual(index(), {"first": "original"})
+            models.update(first="updated", New="new")
+            worker_models.reset_model_catalog_cache()
+            self.assertEqual(index(), {"first": "updated", "new": "new"})
+
     def test_reset_forgets_custom_models_cached_by_a_loaded_pymss(self):
         # A resident worker must see models imported, relinked or remapped by other processes.
         user_models = types.SimpleNamespace(clear_user_model_caches=mock.Mock())
@@ -1312,8 +1353,10 @@ class ResetModelCatalogCacheTests(unittest.TestCase):
     def test_reset_does_not_import_pymss(self):
         with mock.patch.dict(sys.modules):
             sys.modules.pop("pymss.user_models", None)
+            sys.modules.pop("pymss.model_registry", None)
             worker_models.reset_model_catalog_cache()
             self.assertNotIn("pymss.user_models", sys.modules)
+            self.assertNotIn("pymss.model_registry", sys.modules)
 
 
 if __name__ == "__main__":

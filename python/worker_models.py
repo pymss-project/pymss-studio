@@ -628,6 +628,12 @@ def reset_model_catalog_cache() -> None:
     """Forget the cached catalog so a long-lived worker sees catalog and model changes."""
     load_model_catalog.cache_clear()
     _model_index.cache_clear()
+    # Workflow nodes resolve names through PyMSS's own catalog and alias index.
+    # Do not import the kernel just to invalidate an unused cache.
+    registry = sys.modules.get("pymss.model_registry")
+    if registry is not None:
+        registry.load_model_catalog.cache_clear()
+        registry._model_index.cache_clear()
     # Custom models are imported, relinked and remapped by other worker processes; pymss caches
     # its registry per process. Only a module that was already imported can hold a stale copy.
     user_models = sys.modules.get("pymss.user_models")
@@ -1849,6 +1855,14 @@ def _required_model_paths(entry: Any, model_dir: str | None) -> list[Path]:
     return paths
 
 
+def supports_catalog_config_sync() -> bool:
+    from pymss import model_download
+
+    return callable(getattr(model_download, "prepare_catalog_config", None)) and callable(
+        getattr(model_download, "publish_catalog_config", None)
+    )
+
+
 def _storage_summary_payload(model_dir: str | None = None) -> dict[str, Any]:
     from pymss.model_registry import list_models, model_root  # type: ignore
 
@@ -1861,8 +1875,11 @@ def _storage_summary_payload(model_dir: str | None = None) -> dict[str, Any]:
     total_bytes = 0
     tool_models_bytes = 0
     downloaded_count = 0
+    has_config_history = False
 
     for entry in list_models(supported=None):
+        if getattr(entry, "config_sha256", None) and getattr(entry, "legacy_config_sha256", None) and entry.supported:
+            has_config_history = True
         required_paths = _required_model_paths(entry, str(root))
         files = []
         model_size = 0
@@ -1933,6 +1950,7 @@ def _storage_summary_payload(model_dir: str | None = None) -> dict[str, Any]:
     models.sort(key=lambda item: item["sizeBytes"], reverse=True)
     return {
         "modelDir": str(root),
+        "configSyncSupported": has_config_history and supports_catalog_config_sync(),
         "totalBytes": total_bytes + tool_models_bytes,
         "toolModelsBytes": tool_models_bytes,
         "downloadedCount": downloaded_count + len(tool_models),

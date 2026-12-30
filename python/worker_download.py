@@ -30,6 +30,7 @@ from worker_models import (
     model_root,
     model_path_for,
     model_to_dict,
+    supports_catalog_config_sync,
 )
 from worker_protocol import emit, emit_error
 from worker_proxy import effective_proxy_url
@@ -220,7 +221,7 @@ def cmd_prepare_catalog_configs(payload: dict[str, Any]) -> int:
     """Fetch updates under shared runtime access, without changing any installed YAML."""
     from pymss import model_download
 
-    if not hasattr(model_download, "prepare_catalog_config"):
+    if not supports_catalog_config_sync():
         emit("catalog_configs_prepared", {"unsupported": True})
         return 0
     directory = str(model_root(payload.get("modelDir") or None))
@@ -258,6 +259,9 @@ def cmd_sync_catalog_configs(payload: dict[str, Any]) -> int:
     """Only the local commit phase runs with exclusive access."""
     from pymss import model_download
 
+    if not supports_catalog_config_sync():
+        emit("catalog_configs_synced", {"unsupported": True})
+        return 0
     plan = payload["plan"]
     pending = plan.pop("pending")
     directory = plan.pop("directory")

@@ -3259,6 +3259,29 @@ test('a catalog refresh cannot restore stale metadata after a concurrent config 
   assert.deepEqual(model.selectedInfo.missingPaths, [])
 })
 
+test('a runtime change refreshes config sync support even when the model directory stays the same', async () => {
+  storage()
+  await newStore()
+  const model = useModelStore()
+  settings.modelDir = 'D:/Models'
+  let supported = false
+  window.__TAURI_INTERNALS__ = { async invoke(command) {
+    if (command === 'get_model_storage_summary') {
+      return { modelDir: settings.modelDir, configSyncSupported: supported }
+    }
+    if (command === 'save_app_store') return {}
+    assert.equal(command, 'list_models')
+    return { models: [], categories: [], categoriesCn: {}, modelDir: settings.modelDir }
+  } }
+  assert.equal((await model.loadModelStorageSummary()).configSyncSupported, false)
+  supported = true
+  await model.loadModels()
+  assert.equal((await model.loadModelStorageSummary()).configSyncSupported, true)
+  supported = false
+  await model.loadModels()
+  assert.equal((await model.loadModelStorageSummary()).configSyncSupported, false)
+})
+
 test('sync replaces cached batch defaults without overwriting model library preferences', async () => {
   storage()
   await newStore()
