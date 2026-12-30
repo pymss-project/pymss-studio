@@ -98,6 +98,8 @@ export type PymssYamlWorkflow = {
 export type SimpleStepDraft = {
   id: string
   model: string
+  /** For read-only previews of workflows with explicit local model files. */
+  modelPath?: string
   modelType?: string
   input: string
   stems: string[]
@@ -242,6 +244,7 @@ export type ComfyOverview = {
   separateCount: number
   outputCount: number
   models: string[]
+  missingModelAssignment: boolean
   inputSlots: string[]
 }
 
@@ -252,13 +255,15 @@ export function analyzeComfyOverview(definition: unknown, saveNodeTypes?: Readon
   if (!isRecord(definition) || !Array.isArray(definition.nodes)) return null
   const nodes = definition.nodes as any[]
   const models: string[] = []
+  let missingModelAssignment = false
   let separateCount = 0
   let outputCount = 0
   for (const node of nodes) {
     const type = String(node?.type || '')
     if (isWorkflowSeparationNodeType(type)) {
       separateCount += 1
-      const model = workflowModelName(node.widgets_values?.[0], type)
+      const model = workflowModelName(node.widgets_values?.[0] || node.properties?.model_name || node.model_path, type)
+      if (!model) missingModelAssignment = true
       if (model && !models.includes(model)) models.push(model)
     }
     if (isWorkflowSaveNodeType(type, saveNodeTypes)) outputCount += 1
@@ -268,6 +273,7 @@ export function analyzeComfyOverview(definition: unknown, saveNodeTypes?: Readon
     linkCount: Array.isArray(definition.links) ? definition.links.length : 0,
     separateCount,
     outputCount,
+    missingModelAssignment,
     models,
     inputSlots: analyzeWorkflowInputs(definition).slots.map(slot => slot.name),
   }
@@ -288,6 +294,7 @@ export function hydrateSimpleWorkflow(definition: unknown): SimpleDraft {
     .map((raw, index): SimpleStepDraft => ({
       id: String(raw.id || `step${index + 1}`),
       model: String(raw.model || ''),
+      ...(typeof raw.model_path === 'string' && raw.model_path.trim() ? { modelPath: raw.model_path.trim() } : {}),
       modelType: typeof raw.model_type === 'string' && raw.model_type.trim() ? raw.model_type.trim() : undefined,
       input: String(raw.input || 'input'),
       stems: raw.stems == null

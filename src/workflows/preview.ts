@@ -2,8 +2,50 @@ import { hydrateSimpleWorkflow, isSimpleAudioOperation } from '../utils/workflow
 import { comfyLinksToLitegraph } from '../litegraph/graphAdapter'
 import { BUILTIN_SPECS, NODE_SPECS } from '../litegraph/nodeSpecs'
 import { translateNodeTitle } from '../litegraph/nodeLocalization'
-import { graphNodeHasCustomParameters, simpleStepHasCustomParameters } from './inferencePolicy'
+import { findWorkflowModel, graphNodeHasCustomParameters, simpleStepHasCustomParameters, type WorkflowParameterTarget } from './inferencePolicy'
 import { comfySeparationNodeType, isGraphWorkflowDefinition, isSimpleWorkflowDefinition, isWorkflowSaveNodeType, isWorkflowSeparationNodeType } from './formats'
+import type { ModelEntry } from '../stores/model'
+
+export type WorkflowModelItem = {
+  key: string
+  name: string
+  entry: ModelEntry | null
+  downloaded: boolean | null
+  location: string
+}
+
+function previewPath(path?: string | null) {
+  return (path || '').replaceAll('\\', '/').replace(/\/+$/, '')
+}
+
+/** Only the active catalog directory and known local file pairs have a verified status. */
+export function workflowPreviewModels(
+  targets: readonly WorkflowParameterTarget[], models: readonly ModelEntry[],
+  workflowDir: string | null, libraryDir: string,
+) {
+  const items = new Map<string, WorkflowModelItem>()
+  for (const target of targets) {
+    const weights = previewPath(target.modelPath)
+    const config = previewPath(target.configPath)
+    // The same weights can be registered with several different YAML files.
+    const entry = (weights && config
+      ? models.find(item => previewPath(item.modelPath) === weights && previewPath(item.configPath) === config)
+      : findWorkflowModel(models, target)) ?? null
+    const name = entry?.name || target.modelPath || target.model
+    if (!name) continue
+
+    // Explicit paths and registered user models do not use the catalog root.
+    const directory = target.modelDir || workflowDir || libraryDir
+    const external = !weights && entry?.source !== 'user' && previewPath(directory) !== previewPath(libraryDir)
+    const unknownPair = Boolean(weights && !entry)
+    const location = external ? directory : unknownPair ? target.configPath || '' : ''
+    const key = JSON.stringify([name, previewPath(location)])
+    if (items.has(key)) continue
+    const downloaded = external || unknownPair ? null : Boolean(entry?.supported && entry.downloaded)
+    items.set(key, { key, name, entry, downloaded, location })
+  }
+  return [...items.values()]
+}
 
 export type PreviewNodeKind = 'input' | 'separate' | 'process' | 'output' | 'other'
 export type WorkflowPreviewNode = {
@@ -12,6 +54,7 @@ export type WorkflowPreviewNode = {
   detail: string
   kind: PreviewNodeKind
   customParameters?: boolean
+  stems?: string[]
   x: number
   y: number
   width: number
@@ -30,6 +73,10 @@ export type WorkflowPreviewLink = {
 export type WorkflowPreview = {
   nodes: WorkflowPreviewNode[]
   links: WorkflowPreviewLink[]
+  sequence?: {
+    steps: { node: WorkflowPreviewNode; inputStem: string }[]
+    saved: string[]
+  }
 }
 type Translate = (key: string) => string
 const isRecord = (value: unknown): value is Record<string, unknown> => (
@@ -75,6 +122,34 @@ function layoutNodes(graph: WorkflowPreview, positions: Map<string, { x: number;
   }
 }
 
+// Saving an intermediate stem is a tap, not a second processing branch.
+function simpleSequence(graph: WorkflowPreview): WorkflowPreview['sequence'] {
+  const nodes = new Map(graph.nodes.map(node => [node.id, node]))
+  const save = nodes.get('save')
+  if (!save?.stems || nodes.size !== graph.nodes.length) return
+  const next = new Map<string, WorkflowPreviewLink>()
+  const savedSources = []
+  for (const link of graph.links) {
+    if (link.target === save.id) {
+      savedSources.push(link.source)
+      continue
+    }
+    if (next.has(link.source) || nodes.get(link.target)?.inputs !== 1) return
+    next.set(link.source, link)
+  }
+  if (savedSources.length !== save.inputs) return
+  const steps = []
+  let source = nodes.get('input')!
+  while (next.has(source.id)) {
+    const link = next.get(source.id)!
+    const node = nodes.get(link.target)!
+    steps.push({ node, inputStem: source.stems?.[link.sourceSlot] || '' })
+    source = node
+  }
+  if (steps.length !== nodes.size - 2 || !savedSources.includes(source.id)) return
+  return { steps, saved: save.stems }
+}
+
 function buildSimplePreview(definition: Record<string, unknown>, t: Translate): WorkflowPreview {
   const draft = hydrateSimpleWorkflow(definition)
   const graph: WorkflowPreview = { nodes: [], links: [] }
@@ -85,9 +160,11 @@ function buildSimplePreview(definition: Record<string, unknown>, t: Translate): 
   const sources = new Map<string, { id: string; slot: number }>([['input', { id: input.id, slot: 0 }]])
   const saved: string[] = []
   for (const step of draft.steps) {
-    const node = makeNode(`step:${step.id}`, step.model || t('workflows.previewModelUnassigned'), step.stems.join(' · '), 'separate')
+    const title = step.modelPath || step.model.trim() || t('workflows.previewModelUnassigned')
+    const node = makeNode(`step:${step.id}`, title, step.stems.join(' · '), 'separate')
     if (simpleStepHasCustomParameters(step.inferenceParams, draft.ui.nativeInferenceSteps?.includes(step.id))) node.customParameters = true
     node.inputs = 1
+    node.stems = step.stems
     node.outputs = step.stems.length
     graph.nodes.push(node)
     step.stems.forEach((stem, slot) => sources.set(outputReference(step.id, stem).toLowerCase(), { id: node.id, slot }))
@@ -99,6 +176,7 @@ function buildSimplePreview(definition: Record<string, unknown>, t: Translate): 
       : t('workflows.ensembleNode')
     const node = makeNode(`ensemble:${ensemble.id}`, title, ensemble.outputStem, 'process')
     node.inputs = ensemble.inputs.length
+    node.stems = [ensemble.outputStem]
     node.outputs = 1
     graph.nodes.push(node)
     sources.set(outputReference(ensemble.id, ensemble.outputStem).toLowerCase(), { id: node.id, slot: 0 })
@@ -112,8 +190,10 @@ function buildSimplePreview(definition: Record<string, unknown>, t: Translate): 
   draft.steps.forEach(step => connect(step.input, `step:${step.id}`, 0))
   draft.ensembles.forEach(ensemble => ensemble.inputs.forEach((value, slot) => connect(value.source, `ensemble:${ensemble.id}`, slot)))
   if (saved.length) {
-    const output = makeNode('save', t('workflows.generatedOutputs'), saved.map(source => source.slice(source.indexOf('.') + 1)).join(' · '), 'output')
+    const stems = saved.map(source => source.slice(source.indexOf('.') + 1))
+    const output = makeNode('save', t('workflows.generatedOutputs'), stems.join(' · '), 'output')
     output.inputs = saved.length
+    output.stems = stems
     graph.nodes.push(output)
     saved.forEach((source, slot) => connect(source, output.id, slot))
   }
@@ -128,6 +208,7 @@ function buildSimplePreview(definition: Record<string, unknown>, t: Translate): 
     }
   }
   layoutNodes(graph, positions)
+  graph.sequence = simpleSequence(graph)
   return graph
 }
 
@@ -150,7 +231,9 @@ function buildGraphPreview(definition: Record<string, unknown>, t: Translate): W
           : spec?.category === 'pymss/params' || spec?.category === 'pymss/string' ? 'other' : 'process'
     const widgets = Array.isArray(raw.widgets_values) ? raw.widgets_values : []
     const modelIndex = spec?.widgets.findIndex(widget => widget.name === 'model_name') ?? -1
-    const detail = modelIndex >= 0 && typeof widgets[modelIndex] === 'string' ? String(widgets[modelIndex]) : raw.type
+    const detail = kind === 'separate' && typeof raw.model_path === 'string' && raw.model_path.trim()
+      ? raw.model_path.trim()
+      : modelIndex >= 0 && typeof widgets[modelIndex] === 'string' ? String(widgets[modelIndex]) : raw.type
     const node = makeNode(id, title, detail, kind)
     if (graphNodeHasCustomParameters(raw.type, isRecord(raw.properties) ? raw.properties.studioInferenceOverrides : undefined, i => widgets[i])) {
       node.customParameters = true

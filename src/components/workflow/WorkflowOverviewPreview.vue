@@ -2,11 +2,11 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { AddOutline, RemoveOutline, ScanOutline } from '@vicons/ionicons5'
-import { buildWorkflowPreview, type WorkflowPreviewNode } from '@/workflows/preview'
+import type { WorkflowPreview, WorkflowPreviewNode } from '@/workflows/preview'
 
-const props = defineProps<{ definition: Record<string, unknown> }>()
+const props = defineProps<{ graph: WorkflowPreview }>()
 const { t } = useI18n()
-const graph = computed(() => buildWorkflowPreview(props.definition, key => t(key)))
+const graph = computed(() => props.graph)
 const canvas = ref<SVGSVGElement | null>(null)
 const viewport = ref<HTMLElement | null>(null)
 const size = ref({ width: 640, height: 360 })

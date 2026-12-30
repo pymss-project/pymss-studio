@@ -4,7 +4,8 @@ import { useDialog, useMessage, type DropdownOption } from 'naive-ui'
 import { useI18n } from 'vue-i18n'
 import {
   AlertCircleOutline,
-  CheckmarkCircle,
+  CheckmarkOutline,
+  FolderOpenOutline,
   CubeOutline,
   DownloadOutline,
   EllipsisHorizontalOutline,
@@ -12,10 +13,8 @@ import {
   InformationCircleOutline,
   ListOutline,
   MusicalNotesOutline,
-  OpenOutline,
-  PlayOutline,
   SearchOutline,
-  SettingsOutline,
+  OptionsOutline,
 } from '@vicons/ionicons5'
 import { invoke } from '@tauri-apps/api/core'
 import packageMeta from '../../package.json'
@@ -28,6 +27,7 @@ import WorkflowDescriptionPreview from '@/components/workflow/WorkflowDescriptio
 import WorkflowDescriptionEditor from '@/components/workflow/WorkflowDescriptionEditor.vue'
 import { useModelStore, type ModelEntry } from '@/stores/model'
 import { useTaskStore } from '@/stores/task'
+import { useSettingsStore } from '@/stores/settings'
 import { useWorkflowNodeStore } from '@/stores/workflowNodes'
 import {
   WorkflowGuidConflictError,
@@ -44,6 +44,8 @@ import {
 import { WorkflowEditorInUseError } from '@/utils/workflowEditorState'
 import { formatDateTime, formatRecentTime } from '@/utils/time'
 import { hasInvalidSimpleStructure, isGraphWorkflowDefinition, isSimpleWorkflowDefinition } from '@/workflows/formats'
+import { findWorkflowModel, workflowParameterTargets } from '@/workflows/inferencePolicy'
+import { buildWorkflowPreview, workflowPreviewModels, type WorkflowModelItem } from '@/workflows/preview'
 import { litegraphToComfy } from '@/litegraph/graphAdapter'
 import { buildComfyWorkflowExport, ComfyParameterExportError } from '@/workflows/comfyExport'
 import { createWorkflowMetadata, legacyWorkflowDescription, parseWorkflowFile, resolveWorkflowDescription, serializeWorkflowFile, type WorkflowMetadata } from '@/workflows/metadata'
@@ -52,6 +54,8 @@ import { workflowDeviceOptions } from '@/utils/accelerators'
 import {
   countWorkflowSaveOutputs,
   getWorkflowDefinitionIssue,
+  resolveWorkflowRuntimeDefaults,
+  workflowOutputFormats,
 } from '@/workflows/runtimeDefinition'
 
 const { t, locale } = useI18n()
@@ -61,6 +65,7 @@ const clockTimer = setInterval(() => { clockNow.value = Date.now() }, 60_000)
 const message = useMessage()
 const dialog = useDialog()
 const workflow = useWorkflowStore()
+const settings = useSettingsStore()
 const model = useModelStore()
 const workflowNodes = useWorkflowNodeStore()
 void workflowNodes.load().catch(() => undefined)
@@ -162,40 +167,32 @@ const filteredWorkflows = computed(() => {
   })
 })
 
-const workflowGroups = computed(() => [
-  {
-    kind: 'simple' as const,
-    label: t('workflows.typeSimple'),
-    items: filteredWorkflows.value.filter(item => workflowKind(item) === 'simple'),
-  },
-  {
-    kind: 'advanced' as const,
-    label: t('workflows.typeAdvanced'),
-    items: filteredWorkflows.value.filter(item => workflowKind(item) === 'advanced'),
-  },
-  {
-    kind: 'invalid' as const,
-    label: t('workflows.typeInvalid'),
-    items: filteredWorkflows.value.filter(item => workflowKind(item) === 'invalid'),
-  },
-].filter(group => group.items.length))
+const workflowList = ref<HTMLElement | null>(null)
+const selectionHidden = computed(() => selectedWorkflow.value && !filteredWorkflows.value.some(item => item.id === selectedWorkflowId.value))
 
-const workflowListMetaMap = computed(() => Object.fromEntries(workflows.value.map((item) => {
-  if (isGraphWorkflowDefinition(item.definition)) {
-    const overview = analyzeComfyOverview(item.definition, workflowNodes.saveNodeTypes)
-    return [item.id, overview
-      ? t('workflows.listMetaAdvanced', { nodes: overview.nodeCount, outputs: overview.outputCount })
-      : t('workflows.typeAdvanced')]
+async function revealSelection() {
+  query.value = ''
+  typeFilter.value = 'all'
+  await nextTick()
+  const row = workflowList.value?.querySelector<HTMLElement>('.wf-row--active')
+  row?.focus({ preventScroll: true })
+  row?.scrollIntoView({ block: 'nearest' })
+}
+
+const workflowListMetaMap = computed(() => Object.fromEntries(workflows.value.map(item => {
+  const definition = item.definition
+  const parts: string[] = []
+  if (isGraphWorkflowDefinition(definition)) {
+    const nodes = analyzeComfyOverview(definition, workflowNodes.saveNodeTypes)?.nodeCount
+    if (nodes) parts.push(t('workflows.libraryNodes', nodes))
+  } else if (isSimpleWorkflowDefinition(definition)) {
+    const draft = hydrateSimpleWorkflow(definition)
+    const steps = draft.steps.length + draft.ensembles.length
+    if (steps) parts.push(t('workflows.librarySteps', steps))
   }
-  if (isSimpleWorkflowDefinition(item.definition)) {
-    const draft = hydrateSimpleWorkflow(item.definition)
-    return [item.id, t('workflows.listMetaSimple', {
-      steps: draft.steps.length,
-      ensembles: draft.ensembles.length,
-      outputs: countWorkflowSaveOutputs(item.definition, workflowNodes.saveNodeTypes),
-    })]
-  }
-  return [item.id, t('workflows.workflowValidationTitle')]
+  const outputs = countWorkflowSaveOutputs(definition, workflowNodes.saveNodeTypes)
+  if (outputs) parts.push(t('workflows.libraryOutputs', outputs))
+  return [item.id, parts.join(' · ') || workflowTypeLabel(item)]
 })))
 
 function workflowListMeta(item: WorkflowEntry) {
@@ -221,7 +218,7 @@ function setWorkflowTypeFilter(value: WorkflowTypeFilter) {
   typeFilter.value = value
 }
 
-const isNodeEditorOpen = computed(() => Boolean(workflow.editorFor(selectedWorkflowId.value)))
+const selectedEditor = computed(() => workflow.editorFor(selectedWorkflowId.value))
 const isAnyEditorOpen = computed(() => workflow.hasAnyEditorOpen)
 
 function workflowDefinitionError(definition: Record<string, unknown>): string {
@@ -252,18 +249,17 @@ function workflowMenuOptionsFor(current: WorkflowEntry | null): DropdownOption[]
   if (!current) return []
   const isSimpleDefinition = isSimpleWorkflowDefinition(current.definition)
   const canEditSimple = isSimpleDefinition && analyzeSimpleWorkflow(current.definition).editable
-  const definitionError = workflowDefinitionError(current.definition)
   const locked = Boolean(workflow.editorFor(current.id))
   const options: DropdownOption[] = [
     {
       key: 'edit',
-      label: isSimpleDefinition ? t('workflows.simpleMode') : t('workflows.openAdvancedEditor'),
-      disabled: locked || (isSimpleDefinition && !canEditSimple),
+      label: editorLabel(current),
+      disabled: locked || (!canEditSimple && !isGraphWorkflowDefinition(current.definition)),
     },
   ]
   if (current.metadata) options.push({ key: 'info', label: t('workflows.workflowInfo') })
   if (resolveWorkflowDescription(current) || legacyWorkflowDescription(current)) options.push({ key: 'view-description', label: t('workflows.viewFullDescription') })
-  options.push({ key: 'notes', label: t('workflows.editDescription') })
+  options.push({ key: 'notes', label: t('workflows.editDescription'), disabled: locked })
   options.push(
     { type: 'divider', key: 'workflow-actions-divider' },
     { key: 'duplicate', label: t('workflows.duplicate') },
@@ -289,38 +285,31 @@ const selectedPublicationPreview = computed(() => {
 const selectedComfyOverview = computed(() => analyzeComfyOverview(selectedWorkflow.value?.definition, workflowNodes.saveNodeTypes))
 const isComfyWorkflow = computed(() => isGraphWorkflowDefinition(selectedWorkflow.value?.definition))
 const isSimpleWorkflow = computed(() => isSimpleWorkflowDefinition(selectedWorkflow.value?.definition))
-const selectedWorkflowKind = computed<WorkflowKind>(() => selectedWorkflow.value
-  ? workflowKind(selectedWorkflow.value)
-  : 'invalid')
 const selectedDraft = computed(() =>
   isSimpleWorkflowDefinition(selectedWorkflow.value?.definition)
     ? hydrateSimpleWorkflow(selectedWorkflow.value?.definition)
     : null)
+const workflowDefaults = computed(() => resolveWorkflowRuntimeDefaults(selectedWorkflow.value?.definition ?? {}, {
+  device: 'auto', outputFormat: settings.defaultFormat || 'wav', modelDir: settings.modelDir || null,
+}))
+const defaultOutputFormat = computed(() => workflowDefaults.value.outputFormat)
+const previewOutputFormat = computed(() => {
+  const formats = workflowOutputFormats(selectedWorkflow.value?.definition ?? {}, defaultOutputFormat.value, workflowNodes.saveNodeTypes)
+  if (!formats) return t('separate.workflowDefinedFormat')
+  return formats.length > 1 ? t('separate.multipleOutputFormats') : formats[0]?.toUpperCase() || t('common.notSet')
+})
 const selectedSummary = computed((): { error: string } | null =>
   selectedWorkflow.value ? { error: workflowDefinitionError(selectedWorkflow.value.definition) } : null)
-type WorkflowModelItem = { name: string; entry: ModelEntry | null; downloaded: boolean }
 const deviceOptions = computed(() => workflowDeviceOptions(selectedDraft.value?.defaultDevice))
 
 function workflowModelEntry(name: string) {
-  return model.models.find(item => item.name === name)
-    || model.models.find(item => item.aliases?.includes(name)) || null
+  return findWorkflowModel(model.models, { model: name }) || null
 }
 
-const selectedModels = computed<WorkflowModelItem[]>(() => {
-  const names = isComfyWorkflow.value
-    ? selectedComfyOverview.value?.models || []
-    : selectedDraft.value?.steps.map(step => step.model.trim()) || []
-  const seen = new Set<string>()
-  const list: WorkflowModelItem[] = []
-  for (const name of names) {
-    const entry = workflowModelEntry(name)
-    const key = entry?.name || name
-    if (!name || seen.has(key)) continue
-    seen.add(key)
-    list.push({ name, entry, downloaded: Boolean(entry?.supported && entry.downloaded) })
-  }
-  return list
-})
+const selectedModelTargets = computed(() => workflowParameterTargets(selectedWorkflow.value?.definition ?? {}))
+const selectedModels = computed(() => workflowPreviewModels(
+  selectedModelTargets.value, model.models, workflowDefaults.value.modelDir, settings.modelDir || model.modelDir,
+))
 
 function workflowModelDownloadTask(item: WorkflowModelItem) {
   return model.downloadTasks[item.entry?.name || item.name]
@@ -331,11 +320,11 @@ function workflowModelDownloadBusy(item: WorkflowModelItem) {
     || ['preparing', 'downloading'].includes(workflowModelDownloadTask(item)?.status || '')
 }
 
-function workflowModelDownloadBlocked(item: WorkflowModelItem) {
-  if (item.entry?.source === 'user') return t('models.customFilesMissing')
-  if (item.entry && !item.entry.supported) return item.entry.unsupportedReason || t('models.unsupported')
-  if (item.entry && model.deleteTasks[item.entry.name]?.status === 'deleting') return t('models.deleting')
-  if (!item.entry && model.modelsLoaded) return t('workflows.modelDownloadUnavailable')
+function workflowModelDownloadBlocked(entry: ModelEntry | null) {
+  if (entry?.source === 'user') return t('models.customFilesMissing')
+  if (entry && !entry.supported) return entry.unsupportedReason || t('models.unsupported')
+  if (entry && model.deleteTasks[entry.name]?.status === 'deleting') return t('models.deleting')
+  if (!entry && model.modelsLoaded) return t('workflows.modelDownloadUnavailable')
   return ''
 }
 
@@ -363,7 +352,7 @@ function workflowModelDownloadAction(item: WorkflowModelItem) {
 }
 
 async function downloadWorkflowModel(item: WorkflowModelItem) {
-  if (workflowModelDownloadBusy(item)) return
+  if (item.downloaded !== false || workflowModelDownloadBusy(item)) return
   pendingModelDownloads.value.add(item.name)
   try {
     let entry = workflowModelEntry(item.name)
@@ -373,8 +362,7 @@ async function downloadWorkflowModel(item: WorkflowModelItem) {
       entry = workflowModelEntry(item.name)
     }
     if (entry?.supported && entry.downloaded) return
-    const current = { name: item.name, entry, downloaded: Boolean(entry?.downloaded) }
-    const blocked = workflowModelDownloadBlocked(current)
+    const blocked = workflowModelDownloadBlocked(entry)
     if (blocked) {
       message.error(`${item.name}: ${blocked}`)
       return
@@ -389,11 +377,52 @@ async function downloadWorkflowModel(item: WorkflowModelItem) {
   }
 }
 const selectedError = computed(() => selectedSummary.value?.error || '')
-const missingModelCount = computed(() => selectedModels.value.filter(item => !item.downloaded).length)
-const selectedReady = computed(() => Boolean(selectedWorkflow.value) && !selectedError.value)
+const missingModelCount = computed(() => selectedModels.value.filter(item => item.downloaded === false).length)
+const hasUnverifiedModels = computed(() => selectedModels.value.some(item => item.downloaded === null))
+const modelStatusKnown = computed(() => selectedModels.value.length > 0 && model.modelsLoaded)
+const missingAssignment = computed(() => selectedComfyOverview.value?.missingModelAssignment
+  ?? selectedModelTargets.value.some(target => !target.model && !target.modelPath))
+const selectedReady = computed(() => !selectedError.value && !missingAssignment.value && modelStatusKnown.value
+  && selectedModels.value.every(item => item.downloaded))
 const selectedSimpleAnalysis = computed(() => selectedWorkflow.value
   ? analyzeSimpleWorkflow(selectedWorkflow.value.definition)
   : null)
+const previewGraph = computed(() => buildWorkflowPreview(selectedWorkflow.value?.definition || {}, key => t(key)))
+const showGraph = ref(false)
+const stemKeys: Record<string, string> = {
+  vocals: 'editor.stemVocals', instrumental: 'editor.stemAccompaniment', dry: 'workflows.dryStem',
+  bass: 'editor.stemBass', drums: 'editor.stemDrums', other: 'editor.stemOther',
+}
+function stemLabel(stem: string) {
+  const key = stem.trim().toLowerCase()
+  return Object.hasOwn(stemKeys, key) ? t(stemKeys[key]) : stem
+}
+
+const previewSteps = computed(() => {
+  const { sequence } = previewGraph.value
+  if (!sequence || !selectedSimpleAnalysis.value?.editable) return null
+  const separator = locale.value === 'zh-CN' ? '、' : ', '
+  const steps = sequence.steps.map(({ node, inputStem }) => {
+    const entry = node.kind === 'separate' ? workflowModelEntry(node.title) : null
+    const stems = node.stems || []
+    const output = stems.map(stemLabel).join(separator)
+    let title = node.title
+    if (entry?.secondaryCategory === 'vocal_instrumental_dual') title = t('workflows.vocalSeparation')
+    if (entry?.secondaryCategory === 'dereverb_deecho' && inputStem.toLowerCase() === 'vocals') title = t('workflows.vocalDereverb')
+    return {
+      id: node.id, title, customParameters: node.customParameters,
+      detail: title === node.title ? output : node.title,
+      hint: inputStem ? t('workflows.processStem', { stem: stemLabel(inputStem) })
+        : title !== node.title && output ? t('workflows.outputStems', { stems: output }) : '',
+    }
+  })
+  return { steps, saved: sequence.saved.map(stemLabel).join(separator) }
+})
+
+function editorLabel(item: WorkflowEntry) {
+  return isSimpleWorkflowDefinition(item.definition) ? t('workflows.openSimple') : t('workflows.openNodes')
+}
+
 const selectedSimpleReasons = computed(() => selectedSimpleAnalysis.value?.reasonCodes || [])
 
 const simpleReasonKeys: Record<SimpleWorkflowReasonCode, string> = {
@@ -430,7 +459,7 @@ async function flushWorkflowDefaultsQueue() {
         ? definition.defaults as Record<string, unknown>
         : {}
       defaults.device = patch.defaultDevice ?? draft.defaultDevice
-      defaults.output_format = patch.defaultFormat ?? draft.defaultFormat
+      if (patch.defaultFormat !== undefined) defaults.output_format = patch.defaultFormat
       const inference = defaults.inference_params && typeof defaults.inference_params === 'object' && !Array.isArray(defaults.inference_params)
         ? { ...(defaults.inference_params as Record<string, unknown>) }
         : {}
@@ -467,7 +496,7 @@ async function flushWorkflowDefaultsQueue() {
 
 async function updateSelectedWorkflowDefaults(patch: WorkflowDefaultsPatch) {
   const current = selectedWorkflow.value
-  if (!current || !selectedDraft.value || !selectedSimpleAnalysis.value?.editable || isNodeEditorOpen.value) return
+  if (!current || !selectedDraft.value || !selectedSimpleAnalysis.value?.editable || selectedEditor.value) return
   if (!await saveMeta() || selectedWorkflowId.value !== current.id) return
   const pending = pendingWorkflowDefaults.get(current.id)
   if (!pending) workflowDefaultsQueue.push(current.id)
@@ -516,7 +545,7 @@ function saveWorkflowName(): Promise<boolean> {
 
 async function persistWorkflowName() {
   const current = selectedWorkflow.value
-  if (!current || isNodeEditorOpen.value) return true
+  if (!current || selectedEditor.value) return true
   const targetId = current.id
   const trimmedName = name.value.trim()
   if (!trimmedName) {
@@ -565,7 +594,21 @@ function handleSettingsShow(show: boolean) {
   if (!show) void closeWorkflowSettings()
 }
 
-async function focusDescriptionEditor() {
+const modelSection = ref<HTMLElement | null>(null)
+let modelFocusRequested = false
+function viewMissingModels() {
+  modelFocusRequested = true
+  settingsOpen.value = true
+}
+
+async function focusSettings() {
+  if (modelFocusRequested) {
+    modelFocusRequested = false
+    const target = modelSection.value?.querySelector<HTMLElement>('.wf-chip--warn')
+    target?.focus({ preventScroll: true })
+    target?.scrollIntoView({ block: 'center' })
+    return
+  }
   if (!descriptionFocusRequested) return
   await descriptionEditor.value?.focus()
   descriptionFocusRequested = false
@@ -671,10 +714,10 @@ function openWorkflowEditor(item: WorkflowEntry) {
 }
 
 function reopenActiveEditor() {
-  const editor = workflow.editorFor(selectedWorkflowId.value) || workflow.openedEditors.at(-1)
+  const editor = selectedEditor.value
   if (!editor) return
   if (editor.kind === 'simple') void openSimpleEditor({ workflowId: editor.workflowId, forceNew: !editor.workflowId })
-  else void openNodeEditor({ workflowId: editor.workflowId, forceNew: !editor.workflowId })
+  else void openNodeEditor({ workflowId: editor.workflowId, forceNew: !editor.workflowId, skipWarning: true })
 }
 
 function handleWorkflowMenuSelect(key: string | number, current: WorkflowEntry | null) {
@@ -872,6 +915,10 @@ function openWorkflowDescription(current: WorkflowEntry, editing = false) {
   overviewInfoOpen.value = false
   contextInfoOpen.value = false
   closeWorkflowContextMenu()
+  if (editing && workflow.editorFor(current.id)) {
+    message.warning(t('workflows.editorInUseHint'))
+    return
+  }
   if (editing) {
     if (descriptionDialogOpen.value) {
       pendingDescriptionEdit = current.id
@@ -891,7 +938,7 @@ async function openDescriptionSettings(current: WorkflowEntry) {
   if (selectedWorkflowId.value !== current.id) editWorkflow(current)
   await nextTick()
   descriptionFocusRequested = true
-  if (settingsOpen.value) await focusDescriptionEditor()
+  if (settingsOpen.value) await focusSettings()
   else settingsOpen.value = true
 }
 
@@ -977,6 +1024,7 @@ async function exportWorkflowEntry(current: WorkflowEntry) {
 }
 
 watch(selectedWorkflowId, () => {
+  showGraph.value = false
   settingsOpen.value = false
   overviewInfoOpen.value = false
   contextInfoOpen.value = false
@@ -1020,14 +1068,14 @@ watch([() => selectedWorkflow.value?.id, () => selectedWorkflow.value?.name], ()
       @change="handleImportWorkflow"
     >
 
-    <header class="page-header-compact">
-      <div>
+    <header class="page-header-compact workflows-page__header">
+      <div class="workflows-page__heading">
         <h1>{{ t('workflows.title') }}</h1>
-        <p>{{ t('workflows.subtitle') }}</p>
+        <span class="workflows-page__count">{{ t('workflows.libraryCount', workflows.length) }}</span>
       </div>
       <div class="workflows-page__header-actions" data-guide="workflow-actions">
         <n-button secondary @click="triggerImportWorkflow">
-          <template #icon><n-icon :component="OpenOutline" /></template>
+          <template #icon><n-icon :component="DownloadOutline" /></template>
           {{ t('workflows.importWorkflow') }}
         </n-button>
         <n-button
@@ -1062,48 +1110,41 @@ watch([() => selectedWorkflow.value?.id, () => selectedWorkflow.value?.name], ()
               <small>{{ option.count }}</small>
             </button>
           </div>
+          <n-button v-if="selectionHidden" text type="primary" @click="revealSelection">{{ t('workflows.revealCurrent') }}</n-button>
         </div>
-        <div class="wf-list-scroll">
+        <div ref="workflowList" class="wf-list-scroll">
           <div v-if="filteredWorkflows.length" class="wf-list">
-            <section v-for="group in workflowGroups" :key="group.kind" class="wf-list-group">
-              <header class="wf-list-group__head">
-                <span>{{ group.label }}</span>
-                <small>{{ group.items.length }}</small>
-              </header>
-              <button
-                v-for="item in group.items"
-                :key="item.id"
-                type="button"
-                class="wf-row"
-                :class="[
-                  `wf-row--${workflowKind(item)}`,
-                  { 'wf-row--active': item.id === selectedWorkflowId },
-                ]"
-                @click="selectWorkflowFromList(item)"
-                @contextmenu.stop.prevent="openWorkflowContextMenu($event, item)"
-              >
-                <span class="wf-row__icon">
-                  <n-icon :component="workflowKind(item) === 'simple' ? ListOutline : GitNetworkOutline" />
-                </span>
-                <span class="wf-row__main">
-                  <strong>{{ item.name }}</strong>
-                  <span class="wf-row__meta">
-                    <small v-if="workflowKind(item) === 'invalid'" class="wf-row__type">{{ workflowTypeLabel(item) }}</small>
-                    <small class="wf-row__summary">{{ workflowListMeta(item) }}</small>
-                  </span>
-                </span>
-                <span class="wf-row__aside">
-                  <time v-if="item.updatedAt > 0" class="wf-row__time" :datetime="new Date(item.updatedAt).toISOString()" :title="workflowUpdatedTitle(item)">{{ workflowUpdatedLabel(item) }}</time>
-                  <span
-                    v-if="isWorkflowBlocked(item)"
-                    class="wf-row__dot wf-row__dot--warn"
-                    role="img"
-                    :aria-label="t('workflows.workflowValidationTitle')"
-                    :title="t('workflows.workflowValidationTitle')"
-                  />
-                </span>
-              </button>
-            </section>
+            <button
+              v-for="item in filteredWorkflows"
+              :aria-current="item.id === selectedWorkflowId"
+              :key="item.id"
+              type="button"
+              class="wf-row"
+              :class="[
+                `wf-row--${workflowKind(item)}`,
+                { 'wf-row--active': item.id === selectedWorkflowId },
+              ]"
+              @click="selectWorkflowFromList(item)"
+              @contextmenu.stop.prevent="openWorkflowContextMenu($event, item)"
+            >
+              <span class="wf-row__icon" role="img" :aria-label="workflowTypeLabel(item)" :title="workflowTypeLabel(item)">
+                <n-icon :component="workflowKind(item) === 'simple' ? ListOutline : GitNetworkOutline" />
+              </span>
+              <span class="wf-row__main">
+                <strong>{{ item.name }}</strong>
+                <small class="wf-row__summary">{{ workflowListMeta(item) }}</small>
+              </span>
+              <span class="wf-row__aside">
+                <time v-if="item.updatedAt > 0" class="wf-row__time" :datetime="new Date(item.updatedAt).toISOString()" :title="workflowUpdatedTitle(item)">{{ workflowUpdatedLabel(item) }}</time>
+                <span
+                  v-if="isWorkflowBlocked(item)"
+                  class="wf-row__dot wf-row__dot--warn"
+                  role="img"
+                  :aria-label="t('workflows.workflowValidationTitle')"
+                  :title="t('workflows.workflowValidationTitle')"
+                />
+              </span>
+            </button>
           </div>
           <div v-else-if="workflows.length" class="wf-empty">
             <n-icon :component="SearchOutline" />
@@ -1134,24 +1175,23 @@ watch([() => selectedWorkflow.value?.id, () => selectedWorkflow.value?.name], ()
         </div>
 
         <template v-else>
-          <div class="wf-overview">
+          <div class="wf-overview" :inert="!!selectedEditor">
             <div class="wf-overview__top">
               <div class="wf-overview__heading">
-                <span class="wf-overview__icon" :class="`wf-overview__icon--${selectedWorkflowKind}`">
-                  <n-icon :component="isSimpleWorkflow ? ListOutline : GitNetworkOutline" />
-                </span>
                 <h2 class="wf-overview__name" :title="selectedWorkflow.name">{{ selectedWorkflow.name }}</h2>
-                <span class="wf-kind-badge" :class="`wf-kind-badge--${selectedWorkflowKind}`">
-                  <n-icon :component="isSimpleWorkflow ? ListOutline : GitNetworkOutline" />
-                  {{ selectedWorkflow ? workflowTypeLabel(selectedWorkflow) : '' }}
+                <span v-if="selectedReady" class="wf-status wf-status--ok">
+                  <n-icon :component="CheckmarkOutline" />{{ t('workflows.statusReady') }}
                 </span>
-                <span
-                  class="wf-status"
-                  :class="selectedReady ? 'wf-status--ok' : 'wf-status--warn'"
-                >
-                  <n-icon :component="selectedReady ? CheckmarkCircle : AlertCircleOutline" />
-                  {{ selectedReady ? t('workflows.statusReady') : t('workflows.workflowValidationTitle') }}
+                <span v-else-if="selectedError || missingAssignment" class="wf-status wf-status--warn">
+                  <n-icon :component="AlertCircleOutline" />{{ selectedError ? t('workflows.workflowValidationTitle') : t('workflows.previewModelUnassigned') }}
                 </span>
+                <span v-else-if="hasUnverifiedModels" class="wf-status">{{ t('workflows.localModelUnverified') }}</span>
+                <span v-else-if="!modelStatusKnown" class="wf-status">{{ t('workflows.structureValid') }}</span>
+                <button v-if="modelStatusKnown && missingModelCount" class="wf-model-warning" type="button" @click="viewMissingModels">
+                  <n-icon :component="AlertCircleOutline" />
+                  {{ t('workflows.missingModels', missingModelCount) }}
+                  <span>{{ t('workflows.viewMissing') }}</span>
+                </button>
               </div>
               <n-popover v-if="selectedWorkflow.metadata" v-model:show="overviewInfoOpen" trigger="click" placement="bottom-start"
                 :show-arrow="false" to="body">
@@ -1170,18 +1210,37 @@ watch([() => selectedWorkflow.value?.id, () => selectedWorkflow.value?.name], ()
                   @view-description="openWorkflowDescription(selectedWorkflow)" />
               </n-popover>
               <WorkflowDescriptionPreview v-if="selectedDescriptionPreview" class="wf-overview__description" :text="selectedDescriptionPreview" @view="openWorkflowDescription(selectedWorkflow)" />
-              <n-button class="wf-settings-button" secondary :disabled="isNodeEditorOpen" @click="settingsOpen = true">
-                <template #icon><n-icon :component="SettingsOutline" /></template>
-                {{ t('workflows.settingsTitle') }}
-              </n-button>
             </div>
 
-            <WorkflowOverviewPreview :key="selectedWorkflow.id" :definition="selectedWorkflow.definition" />
-
-            <button v-if="missingModelCount" class="wf-model-warning" type="button" @click="settingsOpen = true">
-              <n-icon :component="AlertCircleOutline" />
-              <span>{{ t('workflows.modelsMissingCount', { count: missingModelCount }) }}</span>
-            </button>
+            <div v-if="previewSteps" class="wf-mode">
+              <div class="wf-type-filter" role="group" :aria-label="t('workflows.previewTitle')">
+                <button type="button" :class="{ active: !showGraph }" :aria-pressed="!showGraph" @click="showGraph = false">{{ t('workflows.stepsView') }}</button>
+                <button type="button" :class="{ active: showGraph }" :aria-pressed="showGraph" @click="showGraph = true">{{ t('workflows.graphView') }}</button>
+              </div>
+              <span>{{ workflowListMeta(selectedWorkflow) }}</span>
+            </div>
+            <ol v-if="previewSteps && !showGraph" :key="selectedWorkflow.id" class="wf-steps">
+              <li>
+                <span class="wf-mark"><n-icon :component="MusicalNotesOutline" /></span>
+                <div><strong>{{ t('workflows.previewInputLabel') }}</strong><small>{{ t('workflows.chooseAtRun') }}</small></div>
+                <small>{{ t('workflows.inputHint') }}</small>
+              </li>
+              <li v-for="(step, index) in previewSteps.steps" :key="step.id">
+                <span class="wf-mark">{{ index + 1 }}</span>
+                <div>
+                  <strong :title="step.title">{{ step.title }}</strong>
+                  <small v-if="step.detail" :title="step.detail">{{ step.detail }}</small>
+                  <small v-if="step.customParameters">{{ t('workflows.inferenceWorkflowCustom') }}</small>
+                </div>
+                <small :title="step.hint">{{ step.hint }}</small>
+              </li>
+              <li>
+                <span class="wf-mark"><n-icon :component="FolderOpenOutline" /></span>
+                <div><strong>{{ t('workflows.stepSave') }}</strong><small :title="previewSteps.saved">{{ previewSteps.saved }}</small></div>
+                <small>{{ previewOutputFormat }}</small>
+              </li>
+            </ol>
+            <WorkflowOverviewPreview v-else :key="`graph-${selectedWorkflow.id}`" :graph="previewGraph" />
 
             <div v-if="selectedError" class="wf-validation">
               <n-icon :component="AlertCircleOutline" />
@@ -1196,32 +1255,34 @@ watch([() => selectedWorkflow.value?.id, () => selectedWorkflow.value?.name], ()
             </section>
           </div>
 
-          <footer class="wf-actionbar">
-            <div class="wf-actionbar__primary">
-              <n-button v-if="selectedSimpleAnalysis?.editable || isComfyWorkflow" type="primary" size="large" @click="openWorkflowEditor(selectedWorkflow)">
-                <template #icon><n-icon :component="selectedSimpleAnalysis?.editable ? ListOutline : GitNetworkOutline" /></template>
-                {{ t('workflows.openEditorAction') }}
-              </n-button>
-            </div>
+          <footer class="wf-actionbar" :inert="!!selectedEditor">
+            <n-button class="wf-settings-button" quaternary @click="settingsOpen = true">
+              <template #icon><n-icon :component="OptionsOutline" /></template>
+              {{ t('workflows.librarySettings') }}
+            </n-button>
             <div ref="moreActionsElement" class="wf-actionbar__more">
               <n-dropdown :key="selectedWorkflow.id" trigger="click" placement="top-end" to="body"
                 :options="selectedWorkflowMenuOptions" @select="(key: string | number) => handleWorkflowMenuSelect(key, selectedWorkflow)">
                 <n-button quaternary @click="closeWorkflowContextMenu">
                   <template #icon><n-icon :component="EllipsisHorizontalOutline" /></template>
-                  {{ t('workflows.moreActions') }}
+                  {{ t('workflows.libraryMore') }}
                 </n-button>
               </n-dropdown>
             </div>
+            <n-button v-if="selectedSimpleAnalysis?.editable || isComfyWorkflow" class="wf-actionbar__primary" type="primary" @click="openWorkflowEditor(selectedWorkflow)">
+              <template #icon><n-icon :component="isSimpleWorkflow ? ListOutline : GitNetworkOutline" /></template>
+              {{ editorLabel(selectedWorkflow) }}
+            </n-button>
           </footer>
 
         </template>
 
-        <div v-if="isNodeEditorOpen" class="wf-lock">
+        <div v-if="selectedEditor" class="wf-lock">
           <div class="wf-lock__card">
-            <n-icon :component="GitNetworkOutline" />
-            <strong>{{ t('workflows.nodeEditorOpenedTitle') }}</strong>
-            <span>{{ t('workflows.nodeEditorOpenedHint') }}</span>
-            <n-button secondary @click="reopenActiveEditor">{{ t('workflows.backToNodeEditor') }}</n-button>
+            <n-icon :component="selectedEditor.kind === 'simple' ? ListOutline : GitNetworkOutline" />
+            <strong>{{ selectedWorkflow?.name }}</strong>
+            <span>{{ t('workflows.editorInUseHint') }}</span>
+            <n-button secondary @click="reopenActiveEditor">{{ t('workflows.returnEditor') }}</n-button>
           </div>
         </div>
       </div>
@@ -1289,7 +1350,7 @@ watch([() => selectedWorkflow.value?.id, () => selectedWorkflow.value?.name], ()
 
     <n-modal :show="settingsOpen" preset="card" class="wf-settings-modal" :title="t('workflows.settingsTitle')"
       :mask-closable="!settingsClosing" :close-on-esc="!settingsClosing" :closable="!settingsClosing"
-      @update:show="handleSettingsShow" @after-enter="focusDescriptionEditor"
+      @update:show="handleSettingsShow" @after-enter="focusSettings"
       style="width: min(640px, calc(100vw - 48px)); max-height: calc(100dvh - 112px)"
       :content-style="{ minHeight: 0, overflow: 'auto' }"
       :bordered="false" role="dialog" aria-modal="true" :aria-label="t('workflows.settingsTitle')">
@@ -1297,39 +1358,41 @@ watch([() => selectedWorkflow.value?.id, () => selectedWorkflow.value?.name], ()
           <p class="wf-muted">{{ t('workflows.settingsAutosave') }}</p>
           <section class="wf-section">
             <label for="workflow-settings-name">{{ t('workflows.settingsName') }}</label>
-            <n-input :input-props="{ id: 'workflow-settings-name' }" v-model:value="name" :disabled="isNodeEditorOpen || updatingWorkflowDefaults || settingsClosing || nameSaving"
+            <n-input :input-props="{ id: 'workflow-settings-name' }" v-model:value="name" :disabled="!!selectedEditor || updatingWorkflowDefaults || settingsClosing || nameSaving"
               :placeholder="t('workflows.untitled')" @blur="saveMeta" @keydown.enter="(event: KeyboardEvent) => (event.target as HTMLElement)?.blur()" />
-            <WorkflowDescriptionEditor v-if="settingsOpen" :key="selectedWorkflow.id" ref="descriptionEditor" :workflow-id="selectedWorkflow.id" :disabled="settingsClosing" @keep-draft="closeWorkflowSettings(true)" />
+            <WorkflowDescriptionEditor v-if="settingsOpen" :key="selectedWorkflow.id" ref="descriptionEditor" :workflow-id="selectedWorkflow.id" :disabled="!!selectedEditor || settingsClosing" @keep-draft="closeWorkflowSettings(true)" />
           </section>
           <section v-if="selectedDraft && selectedSimpleAnalysis?.editable" class="wf-section">
             <h3>{{ t('workflows.runParams') }}</h3>
             <div class="wf-param-grid">
               <div class="wf-param">
                 <label>{{ t('workflows.defaultDevice') }}</label>
-                <AppSelect :value="selectedDraft.defaultDevice" :options="deviceOptions" :to="true" :disabled="isNodeEditorOpen || updatingWorkflowDefaults"
+                <AppSelect :value="selectedDraft.defaultDevice" :options="deviceOptions" :to="true" :disabled="!!selectedEditor || updatingWorkflowDefaults"
                   :loading="updatingWorkflowDefaults" :aria-label="t('workflows.defaultDevice')" @update:value="updateSelectedDefaultDevice" />
               </div>
               <div class="wf-param">
                 <label>{{ t('workflows.defaultFormat') }}</label>
-                <AppSelect :value="selectedDraft.defaultFormat" :options="formatOptions" :to="true" :disabled="isNodeEditorOpen || updatingWorkflowDefaults"
+                <AppSelect :value="defaultOutputFormat" :options="formatOptions" :to="true" :disabled="!!selectedEditor || updatingWorkflowDefaults"
                   :loading="updatingWorkflowDefaults" :aria-label="t('workflows.defaultFormat')" @update:value="updateSelectedDefaultFormat" />
               </div>
               <div v-if="selectedDraft.defaultNormalize != null" class="wf-param">
                 <label>{{ t('workflows.defaultNormalize') }}</label>
-                <AppSelect :value="normalizeMode(selectedDraft.defaultNormalize)" :options="normalizeOptions" :to="true" :disabled="isNodeEditorOpen || updatingWorkflowDefaults"
+                <AppSelect :value="normalizeMode(selectedDraft.defaultNormalize)" :options="normalizeOptions" :to="true" :disabled="!!selectedEditor || updatingWorkflowDefaults"
                   :loading="updatingWorkflowDefaults" :aria-label="t('workflows.defaultNormalize')" @update:value="updateSelectedDefaultNormalize" />
               </div>
             </div>
           </section>
           <p v-else-if="isComfyWorkflow" class="wf-muted">{{ t('workflows.comfyReadOnlyHint') }}</p>
-          <section class="wf-section">
+          <section ref="modelSection" class="wf-section">
             <h3>{{ t('workflows.modelsUsed') }}</h3>
             <div v-if="selectedModels.length" class="wf-chips">
-              <span v-for="item in selectedModels" :key="item.name" class="wf-chip" :class="{ 'wf-chip--warn': !item.downloaded }" :title="item.name">
+              <span v-for="item in selectedModels" :key="item.key" class="wf-chip" tabindex="-1" :class="{ 'wf-chip--warn': item.downloaded === false }"
+                :title="item.location ? `${item.name}\n${item.location}` : item.name">
                 <n-icon :component="CubeOutline" />
                 <span class="wf-chip__name">{{ item.name }}</span>
-                <template v-if="!item.downloaded">
-                  <small v-if="workflowModelDownloadBlocked(item)" :title="workflowModelDownloadBlocked(item)">{{ workflowModelDownloadLabel(item) }}</small>
+                <small v-if="item.downloaded === null">{{ t('workflows.localModelUnverified') }}</small>
+                <template v-else-if="!item.downloaded">
+                  <small v-if="workflowModelDownloadBlocked(item.entry)" :title="workflowModelDownloadBlocked(item.entry)">{{ workflowModelDownloadLabel(item) }}</small>
                   <button v-else class="wf-chip__download" type="button" :disabled="workflowModelDownloadBusy(item)"
                     :aria-busy="workflowModelDownloadBusy(item)"
                     :aria-label="`${workflowModelDownloadAction(item)} ${item.name}`"
@@ -1378,37 +1441,50 @@ watch([() => selectedWorkflow.value?.id, () => selectedWorkflow.value?.name], ()
   display: none;
 }
 
+.page-header-compact.workflows-page__header {
+  flex: none;
+  flex-wrap: wrap;
+  gap: 8px 16px;
+  min-height: 34px;
+  margin-bottom: 12px;
+}
+.workflows-page__header .workflows-page__heading {
+  display: flex;
+  align-items: center;
+  gap: 6px 12px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+.workflows-page__header h1 {
+  font-size: 19px;
+  line-height: 1.35;
+  letter-spacing: normal;
+}
+.workflows-page__header .workflows-page__count {
+  color: var(--on-surface-muted);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
 .workflows-page__header-actions {
   display: flex;
   align-items: center;
-  gap: 10px;
-  flex: 0 0 auto;
+  gap: 8px;
 }
 
-.workflow-create-button {
-  --n-border-radius: 9px;
-  font-weight: 650;
-  letter-spacing: 0.01em;
-  box-shadow: 0 5px 14px color-mix(in srgb, var(--primary) 22%, transparent);
-  transition: transform 160ms ease, box-shadow 160ms ease, filter 160ms ease;
+.workflows-page__header-actions .n-button,
+.wf-actionbar .n-button {
+  height: 34px;
+  padding-inline: 11px;
+  font-size: 13px;
+  border-radius: 9px;
 }
 
-.workflow-create-button:hover {
-  transform: translateY(-1px);
-  filter: saturate(1.06);
-  box-shadow: 0 8px 18px color-mix(in srgb, var(--primary) 28%, transparent);
+.workflows-page__header-actions .n-button--default-type:not(:hover) {
+  background: var(--surface-2);
+  box-shadow: inset 0 0 0 1px var(--outline);
 }
-
-.workflow-create-button:active {
-  transform: translateY(1px) scale(0.985);
-  box-shadow: 0 3px 9px color-mix(in srgb, var(--primary) 18%, transparent);
-}
-
-.dark-theme .workflow-create-button,
-.dark-theme .workflow-create-button:hover,
-.dark-theme .workflow-create-button:active {
-  box-shadow: none;
-}
+.workflow-create-button { font-weight: 650; }
 
 .workflow-create-button__mark {
   position: relative;
@@ -1416,7 +1492,7 @@ watch([() => selectedWorkflow.value?.id, () => selectedWorkflow.value?.name], ()
   flex: 0 0 14px;
   width: 16px;
   height: 14px;
-  margin-right: 1px;
+  margin-right: 10px;
   color: currentColor;
 }
 
@@ -1439,58 +1515,68 @@ watch([() => selectedWorkflow.value?.id, () => selectedWorkflow.value?.name], ()
 
 /* ============ Console grid ============ */
 .console {
-  flex: 1 1 auto;
+  --line: color-mix(in srgb, var(--outline) 80%, transparent);
+  --inset: 22px;
+  flex: 1;
   min-height: 0;
   display: grid;
-  grid-template-columns: minmax(300px, 360px) minmax(0, 1fr);
-  gap: 16px;
+  grid-template-columns: clamp(272px, 26vw, 338px) minmax(0, 1fr);
+  gap: 15px;
+  font-size: 13px;
+  line-height: 1.45;
+  font-variant-numeric: tabular-nums;
 }
 
-/* ============ Rail (list) ============ */
-.console__rail {
+.console__rail,
+.console__stage {
   min-height: 0;
+  min-width: 0;
+  overflow: hidden;
+  background: color-mix(in srgb, var(--surface-1) 90%, transparent);
+  border: 1px solid var(--line);
+  border-radius: 15px;
+}
+
+.console__rail {
   display: grid;
   grid-template-rows: auto minmax(0, 1fr);
-  gap: 12px;
-  padding: 15px 14px;
-  border-radius: 18px;
-  background: color-mix(in srgb, var(--surface-1) 78%, transparent);
-  box-shadow:
-    inset 0 0 0 1px color-mix(in srgb, var(--outline) 80%, transparent),
-    var(--shadow-panel);
+  gap: 10px;
+  padding: 13px 9px;
 }
 
 .wf-list-head {
   display: grid;
-  gap: 10px;
+  gap: 9px;
+  padding: 0 4px;
 }
 
+.wf-list-head .n-input { height: 34px; font-size: 13px; background: var(--surface-1); }
+.wf-list-head :deep(.n-input__prefix) { color: var(--on-surface-muted); margin-right: 8px; }
+.wf-list-head :deep(.n-input__placeholder) { color: var(--on-surface-muted); }
 .wf-type-filter {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 4px;
-  padding: 4px;
-  border-radius: 11px;
-  background: color-mix(in srgb, var(--surface-2) 46%, transparent);
-  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--outline) 58%, transparent);
+  display: flex;
+  gap: 1px;
+  padding: 3px;
+  border-radius: 9px;
+  border: 1px solid var(--outline);
+  background: var(--surface-2);
 }
 
 .wf-type-filter button {
-  min-width: 0;
-  height: 30px;
+  flex: 1;
+  height: 26px;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 5px;
+  gap: 4px;
   border: 0;
-  border-radius: 8px;
+  border-radius: 6px;
   background: transparent;
   color: var(--on-surface-muted);
   cursor: pointer;
   font: inherit;
-  font-size: 11px;
-  font-weight: 600;
-  transition: background 150ms ease, color 150ms ease, transform 150ms ease;
+  font-size: 12px;
+  font-weight: 500;
 }
 
 .wf-type-filter button:hover {
@@ -1509,184 +1595,50 @@ watch([() => selectedWorkflow.value?.id, () => selectedWorkflow.value?.name], ()
 
 .wf-type-filter button.active {
   color: var(--on-surface);
-  background: var(--segment-active);
-  box-shadow: 0 2px 8px color-mix(in srgb, var(--primary) 10%, transparent);
+  background: var(--surface-1);
+  box-shadow: 0 1px 3px #101d3926;
 }
 
-.wf-type-filter small {
-  min-width: 15px;
-  color: inherit;
-  font-size: 10px;
-  font-variant-numeric: tabular-nums;
-  opacity: 0.72;
-}
+.wf-type-filter small { font-size: inherit; }
 
-.wf-list-scroll {
+.wf-list-scroll, .wf-steps {
   min-height: 0;
   overflow: auto;
-  margin: 0 -4px;
-  padding: 0 4px;
   overscroll-behavior: contain;
-  scrollbar-gutter: stable;
   scrollbar-width: thin;
-  scrollbar-color: color-mix(in srgb, var(--on-surface-muted) 44%, transparent) transparent;
-}
-
-@supports selector(::-webkit-scrollbar) {
-  .wf-list-scroll {
-    scrollbar-width: auto;
-    scrollbar-color: auto;
-  }
-}
-
-.wf-list-scroll::-webkit-scrollbar {
-  width: 9px;
-  height: 9px;
-}
-
-.wf-list-scroll::-webkit-scrollbar-track {
-  border-radius: 999px;
-  background: transparent;
-}
-
-.wf-list-scroll::-webkit-scrollbar-thumb {
-  min-height: 28px;
-  border: 2px solid transparent;
-  border-radius: 999px;
-  background: color-mix(in srgb, var(--on-surface-muted) 44%, transparent) padding-box;
-}
-
-.wf-list-scroll::-webkit-scrollbar-thumb:hover {
-  background: color-mix(in srgb, var(--primary) 64%, transparent) padding-box;
-}
-
-.wf-list-scroll::-webkit-scrollbar-button,
-.wf-list-scroll::-webkit-scrollbar-corner {
-  display: none;
-  width: 0;
-  height: 0;
-  background: transparent;
-}
-
-.wf-list {
-  display: grid;
-  gap: 14px;
-}
-
-.wf-list-group {
-  display: grid;
-  gap: 6px;
-}
-
-.wf-list-group__head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  padding: 0 5px;
-  color: var(--on-surface-muted);
-  font-size: 11px;
-  font-weight: 650;
-}
-
-.wf-list-group__head small {
-  font-size: 10px;
-  font-variant-numeric: tabular-nums;
-  opacity: 0.72;
+  scrollbar-color: var(--outline-strong) transparent;
 }
 
 .wf-row {
   display: grid;
-  grid-template-columns: 30px minmax(0, 1fr) auto;
+  grid-template-columns: 18px minmax(0, 1fr) max-content;
   align-items: center;
-  gap: 10px;
+  gap: 9px;
   width: 100%;
-  padding: 10px;
-  border: 1px solid transparent;
-  border-radius: 13px;
-  background: color-mix(in srgb, var(--surface-2) 38%, transparent);
-  color: var(--on-surface);
-  cursor: pointer;
+  height: 58px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: 9px;
+  background: transparent;
+  color: var(--on-surface-muted);
   text-align: left;
   font: inherit;
-  transition: background 140ms ease, border-color 140ms ease;
+  cursor: pointer;
 }
 
-.wf-row:hover {
-  background: color-mix(in srgb, var(--surface-2) 60%, transparent);
-}
-
-.wf-row--active {
-  border-color: color-mix(in srgb, var(--primary) 40%, var(--outline));
-  background:
-    linear-gradient(180deg, color-mix(in srgb, var(--primary-soft) 26%, transparent), transparent 74%),
-    color-mix(in srgb, var(--surface-2) 62%, transparent);
-  box-shadow: inset 3px 0 0 color-mix(in srgb, var(--primary) 78%, transparent);
-}
-
-.wf-row__icon {
-  display: grid;
-  place-items: center;
-  width: 30px;
-  height: 30px;
-  border-radius: 9px;
-  color: color-mix(in srgb, var(--primary-strong) 76%, var(--on-surface-muted));
-  background: color-mix(in srgb, var(--primary-soft) 32%, var(--surface-2));
-}
-
-.wf-row--advanced .wf-row__icon {
-  color: color-mix(in srgb, var(--primary-strong) 88%, var(--on-surface));
-  background: color-mix(in srgb, var(--surface-1) 70%, transparent);
-  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--primary) 24%, var(--outline));
-}
-
-.wf-row--invalid .wf-row__icon {
-  color: var(--warning);
-  background: color-mix(in srgb, var(--warning) 12%, var(--surface-2));
-}
-
-.wf-row__main {
-  min-width: 0;
-  display: grid;
-  gap: 2px;
-}
-
-.wf-row__main strong {
+.wf-row:hover { background: var(--primary-softer); }
+.wf-row:focus-visible { outline: 2px solid var(--primary); outline-offset: -2px; }
+.wf-row--active { background: var(--primary-soft); }
+.wf-row__icon { display: flex; font-size: 16px; }
+.wf-row--invalid .wf-row__icon { color: var(--warning); }
+.wf-row__main, .wf-steps li > div { display: grid; min-width: 0; gap: 3px; }
+.wf-row__main strong, .wf-steps strong { font-size: 13.5px; font-weight: 500; color: var(--on-surface); }
+.wf-row--active strong, .wf-row--active .wf-row__icon { color: var(--primary-strong); font-weight: 650; }
+.wf-row__summary, .wf-steps small { color: var(--on-surface-muted); font-size: 12px; }
+.wf-row__main > *, .wf-steps strong, .wf-steps small {
   overflow: hidden;
-  text-overflow: ellipsis;
   white-space: nowrap;
-  font-size: 13px;
-  font-weight: 600;
-}
-
-.wf-row__meta {
-  min-width: 0;
-  display: flex;
-  align-items: center;
-  gap: 6px;
-}
-
-.wf-row__type {
-  flex: 0 0 auto;
-  padding: 1px 5px;
-  border-radius: 5px;
-  color: color-mix(in srgb, var(--primary-strong) 82%, var(--on-surface));
-  background: color-mix(in srgb, var(--primary-soft) 40%, transparent);
-  font-size: 9px;
-  font-weight: 700;
-}
-
-.wf-row--invalid .wf-row__type {
-  color: var(--warning);
-  background: color-mix(in srgb, var(--warning) 12%, transparent);
-}
-
-.wf-row__summary {
-  min-width: 0;
-  overflow: hidden;
   text-overflow: ellipsis;
-  white-space: nowrap;
-  color: var(--on-surface-muted);
-  font-size: 10px;
 }
 
 .wf-row__dot {
@@ -1704,7 +1656,7 @@ watch([() => selectedWorkflow.value?.id, () => selectedWorkflow.value?.name], ()
 
 .wf-row__time {
   color: var(--on-surface-muted);
-  font-size: 10px;
+  font-size: 11px;
   white-space: nowrap;
 }
 
@@ -1742,22 +1694,9 @@ watch([() => selectedWorkflow.value?.id, () => selectedWorkflow.value?.name], ()
 /* ============ Stage (overview) ============ */
 .console__stage {
   position: relative;
-  min-height: 0;
-  min-width: 0;
   display: flex;
   flex-direction: column;
-  border-radius: 18px;
-  background: color-mix(in srgb, var(--surface-1) 78%, transparent);
-  box-shadow:
-    inset 0 0 0 1px color-mix(in srgb, var(--outline) 80%, transparent),
-    var(--shadow-panel);
-  overflow: hidden;
-}
-
-.dark-theme .console__rail,
-.dark-theme .console__stage {
-  background: var(--surface-1);
-  box-shadow: inset 0 0 0 1px var(--outline);
+  padding: 20px var(--inset) 16px;
 }
 
 .wf-overview-empty {
@@ -1788,40 +1727,33 @@ watch([() => selectedWorkflow.value?.id, () => selectedWorkflow.value?.name], ()
 }
 
 .wf-overview {
-  flex: 1 1 auto;
+  flex: 1;
   min-height: 0;
   overflow: auto;
   display: flex;
   flex-direction: column;
-  gap: 18px;
-  padding: 22px;
 }
 
-/* --- heading + meta edit --- */
 .wf-overview__top {
-  flex: 0 0 auto;
+  flex: none;
   display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
-  gap: 10px;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 7px;
+  margin-bottom: 20px;
 }
+
+.wf-overview__description :deep(p) { line-height: 1.45; }
 
 .wf-overview__name {
-  flex: 1;
   min-width: 0;
   margin: 0;
-  font-size: 22px;
-  line-height: 1.4;
-  letter-spacing: -0.02em;
+  font-size: 17px;
+  font-weight: 650;
   display: -webkit-box;
   -webkit-box-orient: vertical;
   -webkit-line-clamp: 2;
-  max-height: 2.8em;
   overflow: hidden;
   overflow-wrap: anywhere;
-}
-
-.wf-overview__description {
-  grid-column: 1 / -1;
 }
 
 .wf-overview__publication {
@@ -1855,7 +1787,6 @@ watch([() => selectedWorkflow.value?.id, () => selectedWorkflow.value?.name], ()
 .wf-overview__publication:hover { color: var(--primary-strong); }
 .wf-overview__publication:focus-visible { outline: 2px solid var(--primary); outline-offset: 4px; border-radius: 2px; }
 
-.wf-settings-button { grid-column: 2; grid-row: 1; align-self: start; margin-top: 3px; }
 .wf-settings-modal .wf-param-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 .wf-settings-modal .wf-param:last-child { grid-column: 1 / -1; }
 .wf-settings { display: grid; gap: 28px; }
@@ -1864,93 +1795,65 @@ watch([() => selectedWorkflow.value?.id, () => selectedWorkflow.value?.name], ()
 .wf-model-warning:hover { text-decoration: underline; }
 .wf-model-warning:focus-visible { outline: 2px solid var(--primary); outline-offset: 4px; }
 
-.wf-overview__heading {
-  grid-column: 1;
-  grid-row: 1;
+
+.wf-overview__heading, .wf-status, .wf-mode {
   display: flex;
   align-items: center;
-  gap: 12px;
-  min-width: 0;
+  gap: 6px 16px;
   flex-wrap: wrap;
 }
+.wf-status { gap: 5px; color: var(--on-surface-muted); font-size: 12px; }
+.wf-status .n-icon { font-size: 14px; }
+.wf-status--ok { color: var(--primary-strong); }
+.wf-status--warn { color: var(--warning); }
+.wf-model-warning span { text-decoration: underline; text-underline-offset: 3px; }
+.wf-chip:focus { outline: 2px solid var(--warning); outline-offset: 2px; }
 
-.wf-overview__icon {
+.wf-mode {
+  flex: none;
+  justify-content: space-between;
+  border-top: 1px solid var(--line);
+  padding-top: 14px;
+  margin-bottom: 5px;
+  font-size: 12px;
+  color: var(--on-surface-muted);
+}
+.wf-mode .wf-type-filter { gap: 8px; }
+.wf-mode > span { word-spacing: 2px; }
+.wf-mode button { flex: none; padding: 0 12px; }
+.wf-steps { flex: 1; margin: 0; padding: 0; list-style: none; }
+.wf-steps li {
+  display: grid;
+  position: relative;
+  grid-template-columns: 34px minmax(0, 1fr) max-content;
+  gap: 14px;
+  align-items: center;
+  min-height: 72px;
+  padding: 0 4px;
+}
+.wf-steps li:not(:last-child)::after {
+  content: '';
+  position: absolute;
+  top: calc(50% + 21px);
+  left: 20px;
+  width: 1px;
+  height: calc(100% - 42px);
+  background: var(--outline-strong);
+}
+.wf-steps strong { font-weight: 550; }
+.wf-steps li > small { max-width: 120px; }
+.wf-mark {
   display: grid;
   place-items: center;
-  width: 38px;
-  height: 38px;
-  flex: 0 0 auto;
-  border-radius: 12px;
-  font-size: 20px;
-  color: color-mix(in srgb, var(--primary-strong) 82%, var(--on-surface));
-  background: color-mix(in srgb, var(--primary-soft) 34%, var(--surface-2));
-}
-
-.wf-overview__icon--advanced {
-  background: color-mix(in srgb, var(--surface-2) 68%, transparent);
-  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--primary) 24%, var(--outline));
-}
-
-.wf-overview__icon--invalid {
-  color: var(--warning);
-  background: color-mix(in srgb, var(--warning) 12%, var(--surface-2));
-}
-
-.wf-kind-badge {
-  flex: 0 0 auto;
-  height: 25px;
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  padding: 0 9px;
-  border-radius: 7px;
-  color: color-mix(in srgb, var(--primary-strong) 84%, var(--on-surface));
-  background: color-mix(in srgb, var(--primary-soft) 38%, transparent);
-  font-size: 10px;
-  font-weight: 700;
-}
-
-.wf-kind-badge .n-icon {
-  font-size: 13px;
-}
-
-.wf-kind-badge--advanced {
-  background: transparent;
-  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--primary) 30%, var(--outline));
-}
-
-.wf-kind-badge--invalid {
-  color: var(--warning);
-  background: color-mix(in srgb, var(--warning) 12%, transparent);
-}
-
-.wf-status {
-  flex: 0 0 auto;
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  height: 26px;
-  padding: 0 12px;
-  border-radius: 999px;
-  font-size: 12px;
+  height: 34px;
+  border-radius: 50%;
+  border: 1px solid var(--outline);
+  background: var(--surface-2);
+  color: var(--primary-strong);
   font-weight: 600;
 }
+.wf-mark .n-icon { font-size: 16px; }
 
-.wf-status .n-icon {
-  font-size: 15px;
-}
-
-.wf-status--ok {
-  color: color-mix(in srgb, var(--success) 75%, var(--on-surface));
-  background: color-mix(in srgb, var(--success) 15%, transparent);
-}
-
-.wf-status--warn {
-  color: color-mix(in srgb, var(--warning) 70%, var(--on-surface));
-  background: color-mix(in srgb, var(--warning) 15%, transparent);
-}
-
-/* --- sections --- */
 .wf-section {
   display: grid;
   gap: 10px;
@@ -2085,6 +1988,7 @@ watch([() => selectedWorkflow.value?.id, () => selectedWorkflow.value?.name], ()
   font-weight: 600;
 }
 
+.wf-validation, .wf-simple-blockers { margin-block: 10px; flex: none; }
 .wf-validation {
   display: flex;
   align-items: flex-start;
@@ -2129,23 +2033,20 @@ watch([() => selectedWorkflow.value?.id, () => selectedWorkflow.value?.name], ()
 
 /* --- action bar --- */
 .wf-actionbar {
-  flex: 0 0 auto;
+  flex: none;
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  gap: 16px;
+  gap: 8px;
   flex-wrap: wrap;
-  padding: 14px 22px;
-  border-top: 1px solid color-mix(in srgb, var(--outline) 60%, transparent);
-  background: color-mix(in srgb, var(--surface-2) 40%, transparent);
+  padding-top: 14px;
+  border-top: 1px solid var(--line);
 }
-
-.wf-actionbar__primary,
-.wf-actionbar__more {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  flex-wrap: wrap;
+.wf-actionbar .n-button { color: var(--on-surface-muted); }
+.wf-actionbar .wf-actionbar__primary {
+  color: var(--n-text-color);
+  height: 38px;
+  margin-left: auto;
+  font-weight: 600;
 }
 
 /* --- node editor lock --- */
@@ -2178,6 +2079,7 @@ watch([() => selectedWorkflow.value?.id, () => selectedWorkflow.value?.name], ()
 }
 
 .wf-lock__card strong {
+  overflow-wrap: anywhere;
   font-size: 15px;
 }
 
@@ -2189,21 +2091,18 @@ watch([() => selectedWorkflow.value?.id, () => selectedWorkflow.value?.name], ()
 
 /* ============ Responsive ============ */
 @media (max-width: 1100px) {
-  .console { grid-template-columns: minmax(240px, 280px) minmax(0, 1fr); }
+  .console { --inset: 16px; gap: 12px; }
+  .console__stage { padding-top: 16px; }
+  .wf-overview__top { margin-bottom: 12px; }
+  .wf-mode { padding-top: 11px; }
+  .wf-steps li { min-height: 64px; }
+  .wf-actionbar { padding-top: 10px; }
+  .wf-mode button { padding: 0 9px; }
 }
 
 @media (max-width: 960px) {
-  .console {
-    grid-template-columns: minmax(230px, 30%) minmax(0, 1fr);
-  }
-  .wf-overview__top { padding-right: 0; }
-  .wf-settings-button { position: static; justify-self: start; }
-  .wf-overview { padding: 18px; }
-  .wf-overview__name { font-size: 19px; }
-
-  .wf-param-grid {
-    grid-template-columns: 1fr;
-  }
+  .console { grid-template-columns: minmax(230px, 30%) minmax(0, 1fr); }
+  .wf-param-grid { grid-template-columns: 1fr; }
 }
 @media (max-width: 680px) {
   .console { display: flex; flex-direction: column; overflow: auto; }
