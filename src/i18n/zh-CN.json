@@ -89,6 +89,7 @@
     "categoryEdit": "编辑",
     "categoryPlugins": "其他工具",
     "pluginToolUnavailable": "此工具插件尚未就绪、已禁用或已卸载，请前往插件页面管理。",
+    "inventoryFailed": "无法读取工具列表",
     "noInstalledTools": "尚未安装工具",
     "noAvailableTools": "暂无可用工具",
     "enableToolsHint": "启用已安装的工具，或从官方插件目录安装所需工具。",

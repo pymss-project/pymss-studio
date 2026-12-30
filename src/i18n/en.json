@@ -89,6 +89,7 @@
     "categoryEdit": "Edit",
     "categoryPlugins": "Other tools",
     "pluginToolUnavailable": "This tool plugin is not ready, disabled, or uninstalled. Manage it on the Plugins page.",
+    "inventoryFailed": "Could not load the tool list",
     "noInstalledTools": "No tools installed",
     "noAvailableTools": "No tools available",
     "enableToolsHint": "Enable an installed tool or browse the official plugin catalog to add one.",

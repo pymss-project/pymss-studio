@@ -502,9 +502,8 @@ onBeforeUnmount(() => {
 .plugin-view-frame--overlay { position: fixed; inset: 0; z-index: 3000; width: 100vw !important; }
 .plugin-view-frame { display: block; width: 100%; border: 0; background: transparent; opacity: 0; }
 .plugin-view-frame:not(.plugin-view-frame--loaded) { pointer-events: none; }
-.plugin-view-frame--loaded { opacity: 1; animation: plugin-frame-enter 180ms ease-out; }
-@keyframes plugin-frame-enter { from { opacity: 0; } to { opacity: 1; } }
-@media (prefers-reduced-motion: reduce) { .plugin-view-frame--loaded { animation: none; } }
+.plugin-view-frame--loaded { opacity: 1; transition: opacity var(--page-enter-motion); }
+@media (prefers-reduced-motion: reduce) { .plugin-view-frame--loaded { transition: none; } }
 /* Match the child document so the browser keeps its canvas transparent. */
 .plugin-view-frame { color-scheme: light; }
 :global(.dark-theme .plugin-view-frame) { color-scheme: dark; }

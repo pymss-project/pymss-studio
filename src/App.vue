@@ -45,9 +45,17 @@ const workflow = useWorkflowStore()
 const route = useRoute()
 const ToolsView = defineAsyncComponent(() => import('@/views/ToolsView.vue'))
 const toolsOpened = ref(false)
-watch(() => route.name, name => {
-  if (name === 'tools') toolsOpened.value = true
+// Keep the tool iframe attached. While a route is leaving for Tools, hold
+// both entrances until it finishes, even if another sidebar item is clicked.
+const pageOwner = ref<'router' | 'leaving' | 'tools'>('router')
+watch(() => route.name, (name, previous) => {
+  if (name !== 'tools') return
+  toolsOpened.value = true
+  if (pageOwner.value === 'router') pageOwner.value = previous ? 'leaving' : 'tools'
 }, { immediate: true })
+function afterPageLeave() {
+  pageOwner.value = route.name === 'tools' ? 'tools' : 'router'
+}
 const { t, locale } = useI18n()
 const updateInstallTitle = computed(() => {
   if (updates.repairing) return t(updates.status === 'failed' ? 'settings.applicationRepairFailed' : 'settings.applicationRepairProgress')
@@ -159,6 +167,7 @@ const routeWarmupLoaders = [
   () => import('@/views/WorkflowSimpleEditorView.vue'),
   () => import('@/views/ResultsView.vue'),
   () => import('@/views/ToolsView.vue'),
+  () => import('@/views/PluginsView.vue'),
   () => import('@/views/SettingsView.vue'),
   () => import('@/views/DebugView.vue'),
 ]
@@ -333,12 +342,13 @@ const themeOverrides = computed(() => {
           <div class="app-body" :inert="showStartupOnboarding || beginnerGuide.demoActive || undefined">
             <SideNav v-if="!isStandaloneRoute" />
             <main id="main-content" ref="mainContent" class="app-content" tabindex="-1" :aria-label="pageTitle || undefined">
-              <!-- Keep the iframe document attached so navigation preserves running plugin tasks. -->
-              <ToolsView v-if="toolsOpened" v-show="route.name === 'tools'" />
+              <transition v-if="toolsOpened" name="page" @after-leave="afterPageLeave">
+                <ToolsView v-show="pageOwner === 'tools' && route.name === 'tools'" />
+              </transition>
               <router-view v-slot="{ Component, route }">
                 <component v-if="isWorkflowEditorRoute" :is="Component" :key="route.fullPath" />
-                <transition v-else name="page" mode="out-in">
-                  <component v-if="route.name !== 'tools'" :is="Component" :key="route.path" />
+                <transition v-else name="page" mode="out-in" @after-leave="afterPageLeave">
+                  <component v-if="pageOwner === 'router'" :is="Component" :key="route.path" />
                 </transition>
               </router-view>
             </main>

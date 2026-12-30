@@ -6,6 +6,19 @@ import platform
 import sys
 
 
+def use_windows_platform_fallback() -> None:
+    """Keep dependency markers and Torch imports off blocking WMI calls."""
+    if sys.platform != "win32" or not hasattr(platform, "_wmi_query"):
+        return
+
+    # CPython handles OSError here by reading Windows version and architecture
+    # locally. Only affect platform in this worker, leaving direct WMI users alone.
+    def unavailable(*_keys):
+        raise OSError("WMI unavailable")
+
+    platform._wmi_query = unavailable
+
+
 def machine() -> str:
     if sys.platform == "win32":
         # Match platform.machine's native-architecture fallback, including WOW64.

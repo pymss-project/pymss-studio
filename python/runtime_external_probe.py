@@ -58,6 +58,10 @@ def device_list(module, count):
 
 
 def probe_torch(result):
+    # This script runs in a fresh interpreter outside the Studio worker.
+    if sys.platform == "win32":
+        from worker_platform import use_windows_platform_fallback
+        use_windows_platform_fallback()
     import torch
 
     result["torchVersion"] = str(torch.__version__)

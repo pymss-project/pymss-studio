@@ -243,7 +243,7 @@ onMounted(async () => {
 </script>
 
 <template>
-  <div class="page tools-page audio-tools-page" :class="{ 'audio-tools-page--active': route.name === 'tools' }">
+  <div class="page tools-page audio-tools-page">
     <div class="page-header-compact">
       <div><h1>{{ t('tools.title') }}</h1><p>{{ t('tools.subtitle') }}</p></div>
     </div>
@@ -254,7 +254,17 @@ onMounted(async () => {
         {{ t('common.refresh') }}
       </n-button>
     </n-alert>
-    <div v-if="!inventoryLoading && !pluginTools.length && !unavailableToolId" class="plugin-tool-empty">
+    <div v-if="!inventoryLoading && !pluginMarket.snapshot.value && pluginMarket.error.value" class="plugin-tool-empty">
+      <n-alert type="warning" :bordered="false" :title="t('tools.inventoryFailed')">
+        {{ pluginMarket.error.value }}
+      </n-alert>
+      <n-space justify="center">
+        <n-button type="primary" :disabled="pluginMarket.busy.value" @click="pluginMarket.refreshInventory()">
+          {{ t('common.retry') }}
+        </n-button>
+      </n-space>
+    </div>
+    <div v-else-if="!inventoryLoading && !pluginTools.length && !unavailableToolId" class="plugin-tool-empty">
       <n-alert v-if="pluginMarket.error.value" type="warning" :bordered="false">{{ pluginMarket.error.value }}</n-alert>
       <n-empty :description="t(hasInstalledPlugins ? 'tools.noAvailableTools' : 'tools.noInstalledTools')">
         <template #extra>

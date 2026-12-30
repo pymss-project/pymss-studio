@@ -6,6 +6,7 @@ import os
 import sys
 
 from worker_cancel import TaskCancelled, cancellation_requested, finish_device_work, watch as watch_cancellation
+from worker_platform import use_windows_platform_fallback
 from worker_protocol import (
     bind_request_id, debug_log, emit, emit_error, is_request_reusable, load_payload,
     protocol_logging, reset_request_reusable,
@@ -301,6 +302,7 @@ def serve() -> int:
 
 
 def main(argv: list[str]) -> int:
+    use_windows_platform_fallback()
     if len(argv) > 1 and argv[1] == "serve":
         return serve()
     args = parse_args(argv)

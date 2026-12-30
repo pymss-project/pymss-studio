@@ -547,6 +547,7 @@ a { color: inherit; text-decoration: none; }
      browser default and did not match the separation log. */
   --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
   --page-max-width: 1800px;
+  --page-enter-motion: 140ms cubic-bezier(.4,0,.2,1);
   /* Forms and descriptions, where a long line is harder to read rather than more informative. */
   --page-max-width-reading: 1180px;
   --modal-gutter: clamp(16px, 3vmin, 32px);
@@ -572,9 +573,11 @@ a { color: inherit; text-decoration: none; }
 }
 
 /* ===== Page Transitions ===== */
-.page-enter-active { transition: 140ms cubic-bezier(.4,0,.2,1); }
-.page-leave-active { transition: 80ms cubic-bezier(.4,0,.2,1); }
-.page-enter-from, .page-leave-to { opacity: 0; transform: translateY(6px); }
+@media (prefers-reduced-motion: no-preference) {
+  .page-enter-active { transition: var(--page-enter-motion); }
+  .page-leave-active { transition: 80ms cubic-bezier(.4,0,.2,1); }
+  .page-enter-from, .page-leave-to { opacity: 0; transform: translateY(6px); }
+}
 
 ::view-transition-old(root),
 ::view-transition-new(root) {

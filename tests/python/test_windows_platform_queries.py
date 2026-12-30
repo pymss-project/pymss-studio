@@ -1,3 +1,4 @@
+import json
 import os
 import platform
 import subprocess
@@ -10,15 +11,67 @@ from unittest import mock
 
 from . import test_worker_bootstrap as bootstrap_cases
 
+import worker
 import worker_bootstrap
 import worker_models
 import worker_plugin_contract
 import worker_operation_metadata
 import worker_optional_packages
+import runtime_external_probe
 from worker_runtime_lock import runtime_lock
 
 
 class WindowsPlatformQueryTests(unittest.TestCase):
+    def test_external_probe_applies_platform_fallback_before_torch(self):
+        original_import = __import__
+        torch = SimpleNamespace(__version__="2.7.1", version=SimpleNamespace(hip=None, cuda=None, xpu=None))
+
+        def probe_import(name, *args, **kwargs):
+            if name == "torch":
+                with self.assertRaises(OSError):
+                    platform._wmi_query("OS", "Version")
+                return torch
+            return original_import(name, *args, **kwargs)
+
+        with mock.patch.object(sys, "platform", "win32"), \
+                mock.patch.object(platform, "_wmi_query", side_effect=AssertionError("WMI queried"), create=True), \
+                mock.patch("worker_accelerators.accelerator_inventory", return_value=[]), \
+                mock.patch("builtins.__import__", probe_import):
+            result = {}
+            runtime_external_probe.probe_torch(result)
+            self.assertEqual(result["torchBackend"], "cpu")
+
+    def test_plugin_inventory_evaluates_dependency_markers_without_wmi(self):
+        from worker_plugins import _validate_requirements
+
+        def validate(*_):
+            _validate_requirements(plugin)
+            return 0
+
+        with tempfile.TemporaryDirectory() as directory:
+            plugin = Path(directory)
+            (plugin / "pyproject.toml").write_text(
+                """[project]\ndependencies = ["missing-studio-test; python_version < '2'"]\n""",
+                encoding="utf-8",
+            )
+            with mock.patch.object(sys, "platform", "win32"), \
+                    mock.patch.object(platform, "_wmi_query", side_effect=AssertionError("WMI queried"), create=True), \
+                    mock.patch.object(platform, "_uname_cache", None, create=True), \
+                    mock.patch.object(worker, "run_protocol_command", side_effect=validate):
+                self.assertEqual(worker.main(["worker.py", "plugin_marketplace"]), 0)
+
+    def test_runtime_probe_uses_platform_fallback_before_importing_torch(self):
+        with mock.patch.object(worker_bootstrap, "_manifest", return_value=bootstrap_cases.MANIFEST), \
+                mock.patch.object(worker_bootstrap.subprocess, "check_output",
+                                  return_value=json.dumps(bootstrap_cases.probe_result())) as probe:
+            worker_bootstrap._probe_python_runtime(Path(sys.executable))
+        script = probe.call_args.args[0][2]
+        with mock.patch.object(sys, "platform", "win32"), \
+                mock.patch.object(platform, "_wmi_query", side_effect=AssertionError("WMI queried"), create=True):
+            exec(script.split("packages = json.loads", 1)[0], {})
+            with self.assertRaises(OSError):
+                platform._wmi_query("OS", "Version")
+
     def test_plugin_compatibility_does_not_query_wmi(self):
         with mock.patch.object(sys, "platform", "win32"), \
                 mock.patch.dict(os.environ, {"PROCESSOR_ARCHITECTURE": "AMD64", "PROCESSOR_ARCHITEW6432": ""}), \

@@ -1,6 +1,4 @@
 .audio-tools-page { max-width: 1540px; }
-.audio-tools-page--active { animation: tool-page-enter 180ms ease-out; }
-@keyframes tool-page-enter { from { opacity: 0; } to { opacity: 1; } }
 .audio-tools-workspace { display: grid; grid-template-columns: 190px minmax(0, 1fr); gap: 16px; align-items: start; }
 .audio-tools-nav { position: sticky; top: 0; display: grid; gap: 8px; padding: 12px; border: 1px solid var(--outline); border-radius: 14px; background: var(--surface-1); box-shadow: var(--shadow-panel); }
 .audio-tools-group-items { display: grid; gap: 4px; padding-top: 2px; }
@@ -19,15 +17,16 @@
 .audio-tools-content { min-width: 0; }
 .audio-tool-panel { min-width: 0; }
 /* Mounted tools that are not shown keep their size, so their pages are not resized. */
-.audio-tool-instances > .audio-tool-panel:not(.audio-tool-panel--hidden) { animation: tool-panel-in 140ms ease-out; }
-.audio-tool-panel--hidden { height: 0; overflow: hidden; visibility: hidden; pointer-events: none; }
-@keyframes tool-panel-in { from { opacity: 0; } to { opacity: 1; } }
+.audio-tool-instances > .audio-tool-panel:not(.audio-tool-panel--hidden) { transition: opacity 140ms ease-out; }
+.audio-tool-panel--hidden { height: 0; overflow: hidden; visibility: hidden; opacity: 0; pointer-events: none; }
 .tool-panel-enter-active { transition: opacity 140ms ease-out; }
 .tool-panel-leave-active { transition: opacity 80ms ease-in; pointer-events: none; }
 .tool-panel-enter-from, .tool-panel-leave-to { opacity: 0; }
 .plugin-tool-empty { display: grid; gap: 20px; padding: 60px 20px; border: 1px solid var(--outline); border-radius: 14px; background: var(--surface-1); }
 .plugin-tool-empty p { max-width: 480px; color: var(--on-surface-muted); font-size: 13px; line-height: 1.7; }
 .audio-tools-content > .plugin-view-host { min-width: 0; }
+/* The page is already fading in when the initial tool reports readiness. */
+.audio-tools-page.page-enter-active .plugin-view-frame--loaded { transition: none; }
 .audio-tools-mobile-select { display: none; margin-bottom: 12px; }
 .plugin-tool-loading { min-height: 320px; display: grid; place-items: center; gap: 12px; }
 .plugin-tool-loading p { margin: 0; color: var(--on-surface-muted); font-size: 12px; }
@@ -38,8 +37,7 @@
 .plugin-tool-unavailable .n-button { margin-right: 8px; }
 @media (max-width: 900px) { .audio-tools-mobile-select { display: block; }.audio-tools-workspace { grid-template-columns: 1fr; }.audio-tools-nav { display: none; } }
 @media (prefers-reduced-motion: reduce) {
-  .audio-tools-page--active { animation: none; }
   .tool-panel-enter-active, .tool-panel-leave-active { transition: none; }
-  .audio-tool-instances > .audio-tool-panel:not(.audio-tool-panel--hidden) { animation: none; }
+  .audio-tool-instances > .audio-tool-panel:not(.audio-tool-panel--hidden) { transition: none; }
   .audio-tools-nav .audio-tools-group-chevron { transition: none; }
 }

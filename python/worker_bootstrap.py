@@ -873,8 +873,12 @@ def _probe_python_runtime(
     extras = extras or []
     package_names = list(_manifest()["common"].keys()) + extras
     script = """
-import importlib.util, json, platform
+import importlib.util, json, platform, sys
 from importlib import metadata
+if sys.platform == "win32":
+    # This interpreter runs without the Studio worker directory on sys.path.
+    import runpy
+    runpy.run_path(%PLATFORM_HELPER%)["use_windows_platform_fallback"]()
 packages = json.loads(%PACKAGES%)
 mapping = json.loads(%MAPPING%)
 accelerator_names = json.loads(%ACCELERATOR_NAMES%)
@@ -928,7 +932,8 @@ if importlib.util.find_spec('torch') is not None:
     except Exception as exc:
         result['torchBackend'] = f'error:{exc}'
 print(chr(10) + %RESULT_MARKER% + json.dumps(result, ensure_ascii=False), flush=True)
-""".replace("%PACKAGES%", repr(json.dumps(package_names))) \
+""".replace("%PLATFORM_HELPER%", repr(str(Path(__file__).with_name("worker_platform.py")))) \
+   .replace("%PACKAGES%", repr(json.dumps(package_names))) \
    .replace("%MAPPING%", repr(json.dumps(PACKAGE_IMPORT_NAMES))) \
    .replace("%ACCELERATOR_NAMES%", repr(json.dumps(BASE_ACCELERATOR_PACKAGES))) \
    .replace("%ACCELERATOR_PREFIXES%", repr(json.dumps(BASE_ACCELERATOR_PREFIXES))) \
